@@ -34,6 +34,7 @@ from ....utils._agent_mode import AgentMode
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..core._utils import as_llm_agent
 from ..core._utils import require_agent_name
+from ..core._utils import resolve_model_async
 from ..extensions._agent_transfer import get_transfer_targets
 
 if TYPE_CHECKING:
@@ -70,7 +71,11 @@ class _OutputSchemaRequestProcessor(BaseLlmRequestProcessor):
     if (
         not agent.output_schema
         or not _has_function_tools(agent)
-        or agent.canonical_model.capabilities.output_schema_and_tools
+        or (
+            await resolve_model_async(
+                agent, invocation_context, llm_request=llm_request
+            )
+        ).capabilities.output_schema_and_tools
         or getattr(agent, 'mode', None) == AgentMode.TASK
     ):
       return

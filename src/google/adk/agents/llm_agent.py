@@ -1055,14 +1055,11 @@ class LlmAgent(BaseAgent, abc.ABC):
     """Find the agent this agent transferred to, by name."""
     from ..flows.llm_flows.extensions._agent_transfer import get_transfer_targets
 
-    # Prefer this agent's own declared targets, so that resuming a transfer
-    # cannot run a same-named agent from an unrelated branch of the tree.
     for target in get_transfer_targets(self):
       if target.name == agent_name:
         return target
 
-    agent_to_run = self.root_agent.find_agent(agent_name)
-    if not agent_to_run:
+    if not self.root_agent.find_agent(agent_name):
       available = self._get_available_agent_names()
       error_msg = (
           f"Agent '{agent_name}' not found.\n"
@@ -1077,7 +1074,10 @@ class LlmAgent(BaseAgent, abc.ABC):
           '  - Ensure agents are created before being referenced'
       )
       raise ValueError(error_msg)
-    return agent_to_run
+
+    raise ValueError(
+        f'Agent {self.name} is not allowed to transfer to agent {agent_name}.'
+    )
 
   def _get_available_agent_names(self) -> list[str]:
     """Helper to get all agent names in the tree for error reporting.

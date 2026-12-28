@@ -25,6 +25,8 @@ from ....events.event import Event
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..core._utils import as_llm_agent
 from ..core._utils import require_agent_name
+from ..core._utils import resolve_model_async
+from ..core._utils import supplies_model
 
 if TYPE_CHECKING:
   from ....agents.invocation_context import InvocationContext
@@ -120,7 +122,13 @@ class InteractionsRequestProcessor(BaseLlmRequestProcessor):
     from ....models.google_llm import Gemini
 
     agent = as_llm_agent(invocation_context)
-    model = getattr(agent, 'canonical_model', None)
+    model = (
+        await resolve_model_async(
+            agent, invocation_context, llm_request=llm_request
+        )
+        if supplies_model(agent)
+        else None
+    )
 
     # Only process if using Gemini with interactions API
     if not isinstance(model, Gemini) or not model.use_interactions_api:

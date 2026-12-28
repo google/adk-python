@@ -94,6 +94,7 @@ from google.genai.interactions import ToolParam
 from google.genai.interactions import UnknownStepDeltaData
 from google.genai.interactions import URLCitation
 from google.genai.interactions import Usage
+from google.genai.interactions import UserInputStep
 from google.genai.interactions import UserInputStepParam
 from google.genai.interactions import VideoContentParam
 from google.genai.interactions import VideoDelta
@@ -1040,6 +1041,83 @@ class _StreamState:
   # Set once a status update reported an unsuccessful status, so the completed
   # event that follows it does not report the same error again.
   has_status_error: bool = False
+  # Step ``index`` of each part created from a ``TextDelta`` or
+  # ``ThoughtSummaryDelta``, keyed by ``id(part)``. The final response merges
+  # the deltas of one step back into a single part; parts without an entry are
+  # never merged. ``parts`` keeps every keyed part alive, so ids stay unique.
+  text_part_step_index: dict[int, int] = dataclasses.field(default_factory=dict)
+
+
+def _append_text_part(
+    part: types.Part, state: _StreamState, index: int | None
+) -> None:
+  """Appends a streamed text or thought part and records its step index."""
+  state.parts.append(part)
+  if index is not None:
+    state.text_part_step_index[id(part)] = index
+
+
+def _merge_text_block(block: list[types.Part]) -> types.Part:
+  """Joins consecutive text parts of one step into a single part."""
+  if len(block) == 1:
+    return block[0]
+  merged = types.Part(
+      text=''.join(part.text or '' for part in block), thought=block[0].thought
+  )
+  signature = next(
+      (part.thought_signature for part in block if part.thought_signature),
+      None,
+  )
+  if signature:
+    merged.thought_signature = signature
+  return merged
+
+
+def _coalesce_text_parts(state: _StreamState) -> list[types.Part]:
+  """Returns ``state.parts`` with each step's text deltas merged into one part.
+
+  Streaming keeps one part per ``TextDelta`` / ``ThoughtSummaryDelta`` so every
+  delta can be yielded as a partial response. The final response should carry
+  one part per block instead, as the non-streaming conversion does. Adjacent
+  parts are merged only when they come from the same step and are both thought
+  or both regular text. Two parts that each carry a ``thought_signature`` are
+  never merged, so no signature is dropped. Every other part, including a
+  delta that arrived without a step index, is kept as-is.
+
+  The streamed parts were already yielded in partial responses, so they are
+  never mutated; a merged block is always a new part.
+
+  Args:
+    state: The stream state holding the parts collected so far.
+
+  Returns:
+    A new list of parts for the final response.
+  """
+  coalesced: list[types.Part] = []
+  block: list[types.Part] = []
+  block_key: tuple[int, bool] | None = None
+  block_has_signature = False
+  for part in state.parts:
+    step_index = state.text_part_step_index.get(id(part))
+    key = None if step_index is None else (step_index, bool(part.thought))
+    if block and (
+        key != block_key
+        or (block_has_signature and part.thought_signature is not None)
+    ):
+      coalesced.append(_merge_text_block(block))
+      block = []
+      block_has_signature = False
+    if key is None:
+      coalesced.append(part)
+      continue
+    block.append(part)
+    block_key = key
+    block_has_signature = (
+        block_has_signature or part.thought_signature is not None
+    )
+  if block:
+    coalesced.append(_merge_text_block(block))
+  return coalesced
 
 
 def _partial_part_response(
@@ -1067,13 +1145,16 @@ def _partial_grounding_response(
 
 
 def _handle_text(
-    delta: TextDelta, state: _StreamState, interaction_id: str | None
+    delta: TextDelta,
+    state: _StreamState,
+    interaction_id: str | None,
+    index: int | None = None,
 ) -> LlmResponse | None:
   text = delta.text
   if not text:
     return None
   part = types.Part.from_text(text=text)
-  state.parts.append(part)
+  _append_text_part(part, state, index)
   return _partial_part_response(part, interaction_id)
 
 
@@ -1175,14 +1256,17 @@ def _handle_unknown_delta(
 
 
 def _handle_thought_summary(
-    delta: ThoughtSummaryDelta, state: _StreamState, interaction_id: str | None
+    delta: ThoughtSummaryDelta,
+    state: _StreamState,
+    interaction_id: str | None,
+    index: int | None = None,
 ) -> LlmResponse | None:
   content = delta.content
   text = content.text if isinstance(content, TextContent) else None
   if not text:
     return None
   part = types.Part(text=text, thought=True)
-  state.parts.append(part)
+  _append_text_part(part, state, index)
   return _partial_part_response(part, interaction_id)
 
 
@@ -1405,9 +1489,9 @@ def convert_interaction_event_to_llm_response(
     # declare the one delta it reads. A renamed class fails at import; a renamed
     # tag string would leave a branch that silently never matches.
     if isinstance(delta, TextDelta):
-      return _handle_text(delta, state, interaction_id)
+      return _handle_text(delta, state, interaction_id, event.index)
     elif isinstance(delta, ThoughtSummaryDelta):
-      return _handle_thought_summary(delta, state, interaction_id)
+      return _handle_thought_summary(delta, state, interaction_id, event.index)
     elif isinstance(delta, ThoughtSignatureDelta):
       return _handle_thought_signature(delta, state, interaction_id)
     elif isinstance(delta, (ImageDelta, AudioDelta, VideoDelta, DocumentDelta)):
@@ -1484,7 +1568,7 @@ def convert_interaction_event_to_llm_response(
         state.parts or grounding_metadata is not None
     ):
       content = (
-          types.Content(role='model', parts=state.parts)
+          types.Content(role='model', parts=_coalesce_text_parts(state))
           if state.parts
           else None
       )
@@ -1758,6 +1842,14 @@ Tools:
 """
 
 
+_MAX_LOGGED_TEXT_CHARS = 300
+
+
+def _truncate_for_log(text: str, limit: int = _MAX_LOGGED_TEXT_CHARS) -> str:
+  """Shortens text so one long output cannot flood the log."""
+  return text if len(text) <= limit else text[:limit] + '...'
+
+
 def build_interactions_response_log(interaction: Interaction) -> str:
   """Build a log string for an interactions API response.
 
@@ -1785,6 +1877,14 @@ def build_interactions_response_log(interaction: Interaction) -> str:
         name = getattr(step, 'name', '')
         args = getattr(step, 'arguments', {})
         outputs_logs.append(f'  function_call: {name}({json.dumps(args)})')
+      elif output_type == 'model_output':
+        for content in getattr(step, 'content', None) or []:
+          content_type = getattr(content, 'type', 'unknown')
+          if content_type == 'text':
+            text = _truncate_for_log(getattr(content, 'text', '') or '')
+            outputs_logs.append(f'  text: "{text}"')
+          else:
+            outputs_logs.append(f'  {content_type}: ...')
       else:
         outputs_logs.append(f'  {output_type}: ...')
 
@@ -1851,13 +1951,34 @@ def build_interactions_event_log(event: InteractionSSEEvent) -> str:
       else:
         details.append(f'{delta_type}: ...')
 
-  elif event_type in ('interaction.completed', 'interaction.requires_action'):
-    status = getattr(event, 'status', 'unknown')
+  elif event_type in (
+      'interaction.completed',
+      'interaction.requires_action',
+      'interaction.status_update',
+  ):
+    # Lifecycle events nest the status under ``interaction``; status updates
+    # carry it at the top level.
+    interaction = getattr(event, 'interaction', None)
+    status = (
+        getattr(interaction, 'status', None)
+        or getattr(event, 'status', None)
+        or 'unknown'
+    )
     details.append(f'status: {status}')
 
-  elif event_type == 'interaction.error':
-    code = getattr(event, 'code', 'unknown')
-    message = getattr(event, 'message', 'unknown')
+  elif event_type in ('error', 'interaction.error'):
+    # The SDK's ErrorEvent nests code and message under ``error``.
+    error = getattr(event, 'error', None)
+    code = (
+        getattr(error, 'code', None)
+        or getattr(event, 'code', None)
+        or 'unknown'
+    )
+    message = (
+        getattr(error, 'message', None)
+        or getattr(event, 'message', None)
+        or 'unknown'
+    )
     details.append(f'error: {code} - {message}')
 
   details_str = ', '.join(details) if details else ''
@@ -1988,8 +2109,44 @@ async def _wait_for_interaction(
   logger.info(
       'Interaction %s reached status %s.', interaction.id, interaction.status
   )
-  logger.debug(build_interactions_response_log(interaction))
+  if logger.isEnabledFor(logging.DEBUG):
+    logger.debug(build_interactions_response_log(interaction))
   return interaction
+
+
+def _drop_echoed_input_steps(interaction: Interaction) -> Interaction:
+  """Strip the request's own input steps from a polled interaction.
+
+  ``interactions.get`` lists the steps the request sent (``user_input``,
+  ``function_result``) ahead of the model's output, while
+  ``interactions.create`` returns the output alone. Converting the echoed
+  ``function_result`` would put a ``function_response`` part on the model's
+  reply, so the turn never reads as final and the agent calls the model
+  again on every turn.
+
+  Keeps only the steps after the last input step. Locating the boundary by
+  step type rather than by counting the sent steps keeps this correct when
+  the API echoes only some of them (e.g. not the thought signature).
+
+  Args:
+    interaction: The interaction as read back by ``interactions.get``.
+
+  Returns:
+    The interaction holding only the model's output steps; the same object
+    when it carries no input steps.
+  """
+  steps = interaction.steps or []
+  last_input = max(
+      (
+          i
+          for i, step in enumerate(steps)
+          if isinstance(step, (UserInputStep, FunctionResultStep))
+      ),
+      default=None,
+  )
+  if last_input is None:
+    return interaction
+  return interaction.model_copy(update={'steps': steps[last_input + 1 :]})
 
 
 async def _create_interactions(
@@ -2040,7 +2197,8 @@ async def _create_interactions(
     )
     state = _StreamState()
     async for event in responses:
-      logger.debug(build_interactions_event_log(event))
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(build_interactions_event_log(event))
       interaction_id = _extract_stream_interaction_id(event)
       if interaction_id:
         current_interaction_id = interaction_id
@@ -2058,7 +2216,8 @@ async def _create_interactions(
         **create_kwargs, stream=False, **request_kwargs
     )
     logger.info('Interaction response received.')
-    logger.debug(build_interactions_response_log(interaction))
+    if logger.isEnabledFor(logging.DEBUG):
+      logger.debug(build_interactions_response_log(interaction))
     if interaction.status in _PENDING_INTERACTION_STATUSES:
       interaction = await _wait_for_interaction(
           api_client,
@@ -2066,6 +2225,7 @@ async def _create_interactions(
           extra_headers=extra_headers,
           api_version=resolved_api_version,
       )
+      interaction = _drop_echoed_input_steps(interaction)
     llm_response = convert_interaction_to_llm_response(interaction)
     llm_response.environment_id = interaction.environment_id
     yield llm_response
@@ -2137,17 +2297,20 @@ async def generate_content_via_interactions(
       previous_interaction_id,
   )
 
-  logger.debug(
-      build_interactions_request_log(
-          model=llm_request.model or '',
-          input_steps=input_steps,
-          system_instruction=system_instruction,
-          tools=interaction_tools if interaction_tools else None,
-          generation_config=generation_config if generation_config else None,
-          previous_interaction_id=previous_interaction_id,
-          stream=stream,
-      )
-  )
+  if logger.isEnabledFor(logging.DEBUG):
+    logger.debug(
+        build_interactions_request_log(
+            model=llm_request.model or '',
+            input_steps=input_steps,
+            system_instruction=system_instruction,
+            tools=interaction_tools if interaction_tools else None,
+            generation_config=(
+                generation_config if generation_config else None
+            ),
+            previous_interaction_id=previous_interaction_id,
+            stream=stream,
+        )
+    )
 
   # Assemble the create() kwargs for the model path and delegate the
   # transport + conversion loop to the shared helper.

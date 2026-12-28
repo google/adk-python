@@ -2416,3 +2416,25 @@ async def test_halving_cancels_round_2_siblings_when_finalist_raises() -> None:
     )
 
   assert r2_cancelled >= 1
+
+
+async def test_time_to_first_response_token_v1_excluded_from_quality_and_rejected() -> (
+    None
+):
+  """time_to_first_response_token_v1 is excluded from quality averaging and rejected as quality_metric."""
+  with pytest.raises(ValueError, match="time_to_first_response_token_v1"):
+    GridSearchAgentOptimizerConfig(
+        param_grid={"model": ["gemini-2.5-flash"]},
+        quality_metric="time_to_first_response_token_v1",
+    )
+
+  sampler = _ScriptedSampler(
+      lambda model, uid: [
+          _metric("quality", 0.9),
+          _metric("time_to_first_response_token_v1", 0.35),
+      ]
+  )
+  result = await GridSearchAgentOptimizer(
+      GridSearchAgentOptimizerConfig(param_grid={"model": ["gemini-2.5-flash"]})
+  ).optimize(LlmAgent(name="Worker", model="gemini-2.5-flash"), sampler)
+  assert result.optimized_agents[0].overall_score == pytest.approx(0.9)

@@ -24,6 +24,7 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 import copy
+import datetime
 from enum import Enum
 import inspect
 import json
@@ -907,6 +908,15 @@ def _find_enum_member(enum_type: type[Enum], value: object) -> Enum | None:
   return None
 
 
+# Types the declaration describes as an ISO 8601 string.
+_ISO_8601_TYPES = (
+    datetime.datetime,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+)
+
+
 def preprocess_args(
     args: dict[str, Any],
     signature: inspect.Signature | None,
@@ -917,7 +927,9 @@ def preprocess_args(
   Converts dictionary values to Pydantic model instances where the function
   signature expects a BaseModel subclass, an Optional or list of one, raw
   values to the member where it expects an Enum, Optional[Enum] or
-  list[Enum], and integral floats to int where it expects int or list[int].
+  list[Enum], ISO 8601 strings to the value where it expects a datetime, date,
+  time or timedelta, and integral floats to int where it expects int or
+  list[int].
 
   Args:
     args: The incoming argument dictionary to preprocess.
@@ -927,7 +939,7 @@ def preprocess_args(
 
   Returns:
     A copy of args with applicable values converted to Pydantic model
-    instances, Enum members or ints.
+    instances, Enum members, dates and times, or ints.
   """
   converted_args = args.copy()
   if signature is None:
@@ -995,6 +1007,25 @@ def preprocess_args(
               )
             else:
               converted_args[param_name] = member
+          continue
+
+        # The declaration describes these types as ISO 8601 strings, so the
+        # model sends a string back. Parse it into the declared type. Only the
+        # scalar and Optional forms are parsed; a list of them is left as is.
+        if target_type in _ISO_8601_TYPES:
+          if isinstance(args[param_name], str):
+            try:
+              converted_args[param_name] = TypeAdapter(
+                  target_type
+              ).validate_python(args[param_name])
+            except Exception as e:
+              logger.warning(
+                  "Failed to convert argument '%s' to %s: %s; passing it"
+                  " through unchanged.",
+                  param_name,
+                  target_type.__name__,
+                  e,
+              )
           continue
 
         # Some session stores persist call args as a proto `Struct`, whose

@@ -45,6 +45,7 @@ from .metric_info_providers import RubricBasedFinalResponseQualityV1EvaluatorMet
 from .metric_info_providers import RubricBasedMultiTurnTrajectoryMetricInfoProvider
 from .metric_info_providers import RubricBasedToolUseV1EvaluatorMetricInfoProvider
 from .metric_info_providers import SafetyEvaluatorV1MetricInfoProvider
+from .metric_info_providers import TimeToFirstResponseTokenV1MetricInfoProvider
 from .metric_info_providers import TokenUsageV1MetricInfoProvider
 from .metric_info_providers import ToolCallCountV1MetricInfoProvider
 from .metric_info_providers import ToolParameterMatchEvaluatorMetricInfoProvider
@@ -277,6 +278,10 @@ def _register_standard_metrics(
   metric_evaluator_registry.register_evaluator(
       metric_info=InvocationDurationV1MetricInfoProvider().get_metric_info(),
       evaluator=_efficiency_evaluators.InvocationDurationV1Evaluator,
+  )
+  metric_evaluator_registry.register_evaluator(
+      metric_info=TimeToFirstResponseTokenV1MetricInfoProvider().get_metric_info(),
+      evaluator=_efficiency_evaluators.TimeToFirstResponseTokenV1Evaluator,
   )
 
 

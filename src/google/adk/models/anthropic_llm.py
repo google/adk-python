@@ -60,6 +60,7 @@ from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._dependency import missing_extra
 from ..utils._google_client_headers import get_tracking_headers
+from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._schema_utils import lowercase_schema_types
 from ..utils._schema_utils import schema_to_json_schema
 from .base_llm import BaseLlm
@@ -1410,12 +1411,17 @@ def _anthropic_sdk_major_version() -> int | None:
 
 
 def _extract_anthropic_version_header(
-    client: AsyncAnthropic,
+    client: AsyncAnthropic | None,
+    request_headers: Mapping[str, str] | None = None,
 ) -> str | None:
-  """Returns the client's effective anthropic-version header, if set."""
-  # _custom_headers holds caller overrides ahead of the SDK's lowercase default.
-  for attr in ("_custom_headers", "default_headers"):
-    headers = getattr(client, attr, None)
+  """Returns the request's effective anthropic-version header, if set."""
+  # Per-request headers override the client's; _custom_headers holds caller
+  # overrides ahead of the SDK's lowercase default.
+  for headers in (
+      request_headers,
+      getattr(client, "_custom_headers", None),
+      getattr(client, "default_headers", None),
+  ):
     if not isinstance(headers, Mapping):
       continue
     found = False
@@ -1431,11 +1437,12 @@ def _extract_anthropic_version_header(
 
 def _client_rejects_sampling(
     client: AsyncAnthropic | AsyncAnthropicVertex | None,
+    request_headers: Mapping[str, str] | None = None,
 ) -> bool:
-  """Returns whether the client targets API version 2026-10-21 or later."""
+  """Returns whether the request targets API version 2026-10-21 or later."""
   # Vertex sends anthropic_version in the body, not as an HTTP header.
-  if client is not None and not isinstance(client, AsyncAnthropicVertex):
-    api_version = _extract_anthropic_version_header(client)
+  if not isinstance(client, AsyncAnthropicVertex):
+    api_version = _extract_anthropic_version_header(client, request_headers)
     if api_version is not None and _API_VERSION_DATE_RE.match(api_version):
       return api_version >= _SAMPLING_REMOVED_API_VERSION
   major = _anthropic_sdk_major_version()
@@ -1550,6 +1557,9 @@ class AnthropicLlm(BaseLlm):
 
     exclude_sampling = _thinking_is_enabled(thinking) or (effort is not None)
 
+    http_opts = llm_request.config.http_options if llm_request.config else None
+    http_headers = dict(http_opts.headers or {}) if http_opts else {}
+
     if llm_request.config:
       has_sampling = (
           llm_request.config.temperature is not None
@@ -1568,7 +1578,7 @@ class AnthropicLlm(BaseLlm):
               category=UserWarning,
               stacklevel=3,
           )
-        elif _client_rejects_sampling(client):
+        elif _client_rejects_sampling(client, http_headers):
           warnings.warn(
               "Sampling parameters (temperature, top_p, top_k) are ignored "
               "because Claude API version 2026-10-21 removed them.",
@@ -1595,6 +1605,23 @@ class AnthropicLlm(BaseLlm):
         kwargs["max_tokens"] = self.max_tokens
     else:
       kwargs["max_tokens"] = self.max_tokens
+
+    if http_opts:
+      if http_headers:
+        if client is None:
+          client = self._resolved_anthropic_client()
+        # Replacing a Vertex client's default tracking headers would drop them.
+        if isinstance(client, AsyncAnthropicVertex):
+          http_headers = merge_tracking_headers(http_headers)
+        kwargs["extra_headers"] = http_headers
+      if http_opts.timeout is not None:
+        # HttpOptions.timeout is in milliseconds; Anthropic expects seconds.
+        kwargs["timeout"] = http_opts.timeout / 1000
+      if http_opts.extra_body is not None:
+        kwargs["extra_body"] = {
+            **kwargs.get("extra_body", {}),
+            **http_opts.extra_body,
+        }
 
     return kwargs
 

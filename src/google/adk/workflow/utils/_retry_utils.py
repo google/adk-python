@@ -37,21 +37,20 @@ def _should_retry_node(
 
 
 def _delegates_item_retry(node: BaseNode) -> bool:
-  """Returns whether a node leaves its item failures to the item node.
+  """Returns whether a node delegates its retry policy to its item node.
 
   A ``_ParallelWorker`` runs each item of its input as a dynamic child, and a
-  ``Node`` with ``parallel_worker=True`` runs its items through an inner
+  ``Node`` with ``parallel_worker`` enabled runs its items through an inner
   ``_ParallelWorker``. Either way the item node applies the retry policy to
-  each item, so the node itself does not retry an item failure: a retry of the
-  whole node would cancel the items still running and give the failed item a
-  fresh budget.
+  each item, and the outer worker itself is never retried: retrying the whole
+  worker would rerun completed items and give failed items a fresh budget.
 
   Args:
     node: The node to check.
 
   Returns:
     True if ``node`` is a ``_ParallelWorker`` or a ``Node`` with
-    ``parallel_worker=True``.
+    ``parallel_worker`` enabled.
   """
   # Imported here to avoid import cycles with the node modules.
   from .._node import Node

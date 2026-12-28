@@ -207,7 +207,11 @@ def update_credential_with_tokens(
   """
   if auth_credential.oauth2 and tokens:
     auth_credential.oauth2.access_token = tokens.get("access_token")
-    auth_credential.oauth2.refresh_token = tokens.get("refresh_token")
+    # RFC 6749 section 6 leaves issuing a new refresh token optional and
+    # keeps the submitted one valid until one is issued, so a response
+    # without one must not erase the stored token.
+    if tokens.get("refresh_token"):
+      auth_credential.oauth2.refresh_token = tokens.get("refresh_token")
     auth_credential.oauth2.id_token = tokens.get("id_token")
     auth_credential.oauth2.expires_at = (
         int(tokens.get("expires_at")) if tokens.get("expires_at") else None

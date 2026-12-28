@@ -113,8 +113,7 @@ class BaseNode(BaseModel, abc.ABC):
   item: a failed item is retried in place while the other items keep
   running, and the worker itself is not retried for an item's failure. The
   policy does not cover a failure of the worker as a whole, such as its
-  ``timeout``, except on a ``Node`` subclass with ``parallel_worker=True``,
-  which keeps the policy on the worker as well.
+  ``timeout``.
 
   ``None`` means the node is not retried (the default).
   """

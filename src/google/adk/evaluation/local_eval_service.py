@@ -27,8 +27,10 @@ import uuid
 from typing_extensions import override
 
 from ..apps.app import App
+from ..artifacts import artifact_util
 from ..artifacts.base_artifact_service import BaseArtifactService
 from ..artifacts.in_memory_artifact_service import InMemoryArtifactService
+from ..errors.input_validation_error import InputValidationError
 from ..errors.not_found_error import NotFoundError
 from ..memory.base_memory_service import BaseMemoryService
 from ..sessions.base_session_service import BaseSessionService
@@ -38,6 +40,8 @@ from ..utils._client_labels_utils import EVAL_CLIENT_LABEL
 from ..utils._sync_runner import is_async_callable as _is_async_callable
 from ..workflow._base_node import BaseNode
 from ._eval_case_result_multi_run_aggregator import summarize_eval_case_results
+from ._sse_streaming_utils import sse_streaming_kwargs
+from ._sse_streaming_utils import validate_enable_sse_streaming
 from .base_eval_service import BaseEvalService
 from .base_eval_service import EvaluateConfig
 from .base_eval_service import EvaluateRequest
@@ -78,6 +82,17 @@ def _get_session_id() -> str:
   return f"{EVAL_SESSION_ID_PREFIX}{str(uuid.uuid4())}"
 
 
+def _validate_sse_streaming(
+    *, use_live: bool, enable_sse_streaming: bool
+) -> None:
+  """Validates SSE streaming config before scheduling inference tasks."""
+  validate_enable_sse_streaming(enable_sse_streaming)
+  if use_live and enable_sse_streaming:
+    raise ValueError(
+        "Cannot combine use_live=True with enable_sse_streaming=True."
+    )
+
+
 def _parallelism_semaphore(parallelism: int) -> asyncio.Semaphore:
   """Returns a semaphore bounding concurrency to `parallelism`.
 
@@ -106,7 +121,7 @@ def _without_pinned_session_id(
     return eval_case
   logger.warning(
       "Eval case %s pins session %s, but num_runs is %d, so each run starts a"
-      " fresh session and the pinned session is not used.",
+      " fresh session with a copy of the pinned session's artifacts.",
       eval_case.eval_id,
       eval_case.session_input.session_id,
       num_runs,
@@ -118,6 +133,74 @@ def _without_pinned_session_id(
           )
       }
   )
+
+
+async def _copy_session_artifacts(
+    artifact_service: BaseArtifactService,
+    *,
+    app_name: str,
+    user_id: str,
+    from_session_id: str,
+    to_session_id: str,
+) -> None:
+  """Copies the session-scoped artifacts of one session into another.
+
+  An eval case that pins a session may rely on files saved under that session
+  before the eval. When each run gets a fresh session instead, copying them
+  keeps them loadable. Every version is copied, oldest first, so version
+  numbers match, along with its custom metadata. `user:` artifacts are shared
+  by the user's sessions and are not copied. A `user:` artifact that is an
+  `artifact://` reference into the pinned session cannot be loaded from a
+  run's fresh session, because a session-scoped reference must stay within its
+  own session.
+
+  Args:
+    artifact_service: The artifact service the eval runs use.
+    app_name: The app name of both sessions.
+    user_id: The user id of both sessions.
+    from_session_id: The pinned session to copy from.
+    to_session_id: The fresh session of one run.
+  """
+  try:
+    filenames = await artifact_service.list_artifact_keys(
+        app_name=app_name, user_id=user_id, session_id=from_session_id
+    )
+  except InputValidationError:
+    # A scope the artifact service rejects cannot hold artifacts to copy.
+    return
+  for filename in filenames:
+    if filename.startswith("user:"):
+      continue
+    artifact_versions = await artifact_service.list_artifact_versions(
+        app_name=app_name,
+        user_id=user_id,
+        filename=filename,
+        session_id=from_session_id,
+    )
+    for artifact_version in sorted(
+        artifact_versions, key=lambda artifact_version: artifact_version.version
+    ):
+      artifact = await artifact_service.load_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          filename=filename,
+          session_id=from_session_id,
+          version=artifact_version.version,
+      )
+      await artifact_service.save_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          filename=filename,
+          # A version that loads as absent, such as a rewind tombstone, stays
+          # absent, so a removed artifact does not load as an older version.
+          artifact=(
+              artifact
+              if artifact is not None
+              else artifact_util._new_rewind_tombstone()
+          ),
+          session_id=to_session_id,
+          custom_metadata=artifact_version.custom_metadata,
+      )
 
 
 def _accepts_multi_run_case_summaries(
@@ -295,9 +378,18 @@ class LocalEvalService(BaseEvalService):
     semaphore = _parallelism_semaphore(
         inference_request.inference_config.parallelism
     )
+    enable_sse_streaming = (
+        inference_request.inference_config.enable_sse_streaming
+    )
+    _validate_sse_streaming(
+        use_live=inference_request.inference_config.use_live,
+        enable_sse_streaming=enable_sse_streaming,
+    )
 
     async def run_inference(
-        eval_case: EvalCase, repetition_index: int
+        eval_case: EvalCase,
+        repetition_index: int,
+        artifact_source_session_id: str | None,
     ) -> InferenceResult:
       async with semaphore:
         return await self._perform_inference_single_eval_item(
@@ -308,24 +400,36 @@ class LocalEvalService(BaseEvalService):
             use_live=inference_request.inference_config.use_live,
             live_timeout_seconds=inference_request.inference_config.live_timeout_seconds,
             repetition_index=repetition_index,
+            artifact_source_session_id=artifact_source_session_id,
+            **sse_streaming_kwargs(enable_sse_streaming),
         )
 
     # Each eval case is inferenced `num_runs` times. Running the repeats here
     # (rather than in the caller) lets the parallelism semaphore above cover the
     # repeated runs as well.
     num_runs = inference_request.inference_config.num_runs
+    # Each eval case with the session its runs copy artifacts from, if any.
+    cases_to_run: list[tuple[EvalCase, str | None]] = [
+        (eval_case, None) for eval_case in eval_cases
+    ]
     if num_runs > 1:
       # A pinned session id would make every repeat after the first reuse the
       # session left behind by an earlier run, skipping `initial_session.state`.
-      # Drop the pin so each repeat starts from a fresh session. Each eval case
-      # is handled once here, so a dropped pin is reported once, not per run.
-      eval_cases = [
-          _without_pinned_session_id(eval_case, num_runs=num_runs)
+      # Drop the pin so each repeat starts from a fresh session, and copy the
+      # pinned session's artifacts into it. Each eval case is handled once
+      # here, so a dropped pin is reported once, not per run.
+      cases_to_run = [
+          (
+              _without_pinned_session_id(eval_case, num_runs=num_runs),
+              eval_case.session_input.session_id
+              if eval_case.session_input
+              else None,
+          )
           for eval_case in eval_cases
       ]
     inference_results = [
-        run_inference(eval_case, repetition_index)
-        for eval_case in eval_cases
+        run_inference(eval_case, repetition_index, artifact_source_session_id)
+        for eval_case, artifact_source_session_id in cases_to_run
         for repetition_index in range(num_runs)
     ]
     # Results are yielded in completion order, so the runs of one eval case can
@@ -729,7 +833,12 @@ class LocalEvalService(BaseEvalService):
       live_timeout_seconds: int,
       *,
       repetition_index: int = 0,
+      artifact_source_session_id: str | None = None,
+      enable_sse_streaming: bool = False,
   ) -> InferenceResult:
+    _validate_sse_streaming(
+        use_live=use_live, enable_sse_streaming=enable_sse_streaming
+    )
     initial_session = eval_case.session_input
     pinned_session_id = initial_session.session_id if initial_session else None
     # Only a fallback: the generator reads a pinned id from `initial_session`.
@@ -746,6 +855,17 @@ class LocalEvalService(BaseEvalService):
     )
 
     try:
+      if artifact_source_session_id and generated_session_id:
+        app_name_for_session, user_id = _get_eval_session_app_name_and_user_id(
+            initial_session
+        )
+        await _copy_session_artifacts(
+            self._artifact_service,
+            app_name=app_name_for_session,
+            user_id=user_id,
+            from_session_id=artifact_source_session_id,
+            to_session_id=generated_session_id,
+        )
       with client_label_context(EVAL_CLIENT_LABEL):
         if use_live:
           inferences = await EvaluationGenerator._generate_inferences_from_root_agent_live(
@@ -760,6 +880,7 @@ class LocalEvalService(BaseEvalService):
               app=self._app,
           )
         else:
+          streaming_kwargs = sse_streaming_kwargs(enable_sse_streaming)
           inferences = (
               await EvaluationGenerator._generate_inferences_from_root_agent(
                   root_agent=root_agent,
@@ -772,6 +893,7 @@ class LocalEvalService(BaseEvalService):
                   artifact_service=self._artifact_service,
                   memory_service=self._memory_service,
                   app=self._app,
+                  **streaming_kwargs,
               )
           )
 

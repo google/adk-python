@@ -125,6 +125,7 @@ This directory contains specific developer guides for the ADK Python implementat
 * [ReflectAndRetryModelPlugin](plugins/reflect_retry_model_plugin/index.md) - Self-healing, concurrent-safe error recovery for model failures.
 * [ReflectAndRetryToolPlugin](plugins/reflect_retry_tool_plugin/index.md) - Self-healing, concurrent-safe error recovery for tool failures.
 * [ToolCallIntegrityPlugin](plugins/tool_call_integrity_plugin/index.md) - Optional HMAC integrity check for stored function call arguments.
+* [ToolOutputClippingPlugin](plugins/tool_output_clipping_plugin/index.md) - Clipping oversized tool outputs in `after_tool_callback` with optional offload to `ArtifactService`.
 
 ### Runners
 * [Runner and InMemoryRunner](runners/runner/index.md) - Managing session lifecycles, state resolution, and streaming agent execution events.
