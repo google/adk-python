@@ -12697,6 +12697,21 @@ def test_convert_reasoning_value_to_parts_skips_redacted_blocks():
   assert parts[0].text == "visible"
 
 
+def test_convert_reasoning_value_to_parts_keeps_redacted_thinking_blocks():
+  """Claude's redacted_thinking blocks are kept as thought parts, in order."""
+  thinking_blocks = [
+      {"type": "thinking", "thinking": "", "signature": "c2lnMQ=="},
+      {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"},
+  ]
+  parts = _convert_reasoning_value_to_parts(thinking_blocks)
+  assert len(parts) == 2
+  assert parts[0].text == ""
+  assert parts[0].thought_signature == b"sig1"
+  assert parts[1].thought is True
+  assert parts[1].text is None
+  assert parts[1].thought_signature == b"EmwKAhgBEgy3va3pzix"
+
+
 def test_convert_reasoning_value_to_parts_preserves_signature_only_blocks():
   """Signature-only blocks (empty text) are preserved for streaming aggregation.
 
@@ -12993,7 +13008,9 @@ async def test_content_to_message_param_anthropic_skips_none_text_opaque_signatu
           types.Part(
               text=None,
               thought=True,
-              thought_signature=b"opaque_other_provider",
+              # Binary, so not a Claude redacted_thinking blob (those are
+              # text and are sent back; see the redacted_thinking tests).
+              thought_signature=b"\xff\xfeopaque_other_provider",
           ),
           types.Part(text="Answer"),
       ],
@@ -13025,6 +13042,42 @@ async def test_content_to_message_param_non_anthropic_uses_reasoning_content():
   assert result["role"] == "assistant"
   assert result.get("reasoning_content") == "thinking text"
   assert "thinking_blocks" not in result
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_anthropic_sends_redacted_thinking_back():
+  """A tool call turn goes back with its thinking and redacted_thinking blocks.
+
+  The Messages API wants every thinking and redacted_thinking block of the
+  turn back with the tool result, in order. Keeping the thinking block and
+  dropping the redacted one leaves the turn incomplete.
+  """
+  response_message = {
+      "role": "assistant",
+      "content": "",
+      "thinking_blocks": [
+          {"type": "thinking", "thinking": "", "signature": "c2lnX2E="},
+          {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"},
+      ],
+  }
+  parts = _convert_reasoning_value_to_parts(
+      _extract_reasoning_value(response_message)
+  )
+  content = types.Content(
+      role="model",
+      parts=parts
+      + [types.Part.from_function_call(name="add", args={"a": 1, "b": 2})],
+  )
+
+  msg = await _content_to_message_param(
+      content, model="anthropic/claude-sonnet-5-6"
+  )
+
+  assert msg["thinking_blocks"] == [
+      {"type": "thinking", "thinking": "", "signature": "c2lnX2E="},
+      {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"},
+  ]
+  assert msg["tool_calls"][0]["function"]["name"] == "add"
 
 
 @pytest.mark.asyncio
@@ -14049,6 +14102,48 @@ async def test_streaming_reasoning_keeps_thinking_block_boundaries(
   assert parts[0].thought_signature == b"sig-one"
   assert parts[1].text == "Block two."
   assert parts[1].thought_signature == b"sig-two"
+
+
+@pytest.mark.asyncio
+async def test_streaming_reasoning_keeps_redacted_thinking_block(
+    mock_completion, lite_llm_instance
+):
+  # A redacted_thinking block arrives whole in one delta. It must stay its own
+  # thought part, after the signed block before it, so it can be sent back.
+  mock_completion.return_value = iter(
+      _reasoning_stream_chunks([
+          {"thinking_blocks": [{"type": "thinking", "thinking": "Block one."}]},
+          {
+              "thinking_blocks": [{
+                  "type": "thinking",
+                  "thinking": "",
+                  "signature": "c2lnLW9uZQ==",
+              }]
+          },
+          {
+              "thinking_blocks": [
+                  {"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix"}
+              ]
+          },
+      ])
+  )
+
+  responses = [
+      r
+      async for r in lite_llm_instance.generate_content_async(
+          LLM_REQUEST_WITH_FUNCTION_DECLARATION, stream=True
+      )
+  ]
+
+  aggregated = [r for r in responses if not r.partial]
+  assert len(aggregated) == 1
+  parts = aggregated[0].content.parts
+  assert len(parts) == 2
+  assert parts[0].text == "Block one."
+  assert parts[0].thought_signature == b"sig-one"
+  assert parts[1].thought is True
+  assert parts[1].text is None
+  assert parts[1].thought_signature == b"EmwKAhgBEgy3va3pzix"
 
 
 @pytest.mark.asyncio
