@@ -124,11 +124,16 @@ def _normalize_tuple_schema_for_genai_schema(
   if not isinstance(json_schema, dict):
     return json_schema
 
-  normalized_schema = {
-      key: _normalize_tuple_schema_for_genai_schema(value)
-      for key, value in json_schema.items()
-      if key != 'unevaluatedItems'
-  }
+  normalized_schema: dict[str, Any] = {}
+  for key, value in json_schema.items():
+    if key == 'properties' and isinstance(value, dict):
+      # Property names are user-defined, even when they match schema keywords.
+      normalized_schema[key] = {
+          name: _normalize_tuple_schema_for_genai_schema(schema)
+          for name, schema in value.items()
+      }
+    elif key != 'unevaluatedItems':
+      normalized_schema[key] = _normalize_tuple_schema_for_genai_schema(value)
 
   prefix_items = normalized_schema.pop('prefixItems', None)
   if isinstance(prefix_items, list):
