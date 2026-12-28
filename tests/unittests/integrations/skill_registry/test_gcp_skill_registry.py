@@ -357,6 +357,25 @@ async def test_search_skills_skips_entry_whose_name_is_not_a_string(
 
 
 @pytest.mark.asyncio
+async def test_get_headers_requests_cloud_platform_scope():
+  """Default credentials are requested with the cloud-platform scope."""
+  mock_creds = mock.MagicMock()
+  mock_creds.valid = True
+  mock_creds.token = "scoped-token"
+  mock_creds.quota_project_id = None
+  with mock.patch(
+      "google.auth.default", return_value=(mock_creds, "test-project")
+  ) as mock_default:
+    registry = gcp_skill_registry.GCPSkillRegistry()
+    headers = await registry._get_headers()
+
+  mock_default.assert_called_once_with(
+      scopes=["https://www.googleapis.com/auth/cloud-platform"]
+  )
+  assert headers["Authorization"] == "Bearer scoped-token"
+
+
+@pytest.mark.asyncio
 async def test_registry_requests_identify_adk():
   """Registry calls carry the ADK client label.
 
