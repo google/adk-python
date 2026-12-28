@@ -1884,6 +1884,7 @@ def _completion_usage(
         pytest.param(100, 50, 150, 60, 0, 50, id="reasoning_above_completion"),
         pytest.param(100, 50, 149, -1, 50, 0, id="negative_reasoning"),
         pytest.param(100, -1, 99, 5, 0, 0, id="negative_completion"),
+        pytest.param(100, 50, 200, 20, 30, 20, id="total_above_all_counts"),
         # Gemini on Vertex AI and xAI count reasoning outside
         # completion_tokens, and their total includes it.
         pytest.param(

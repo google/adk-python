@@ -756,9 +756,11 @@ async def test_max_output_tokens_caps_response(case):
   usage = responses[0].usage_metadata
   assert usage is not None
   assert usage.candidates_token_count is not None
-  assert (
-      usage.candidates_token_count + (usage.thoughts_token_count or 0) <= budget
-  )
+  output_tokens = usage.candidates_token_count
+  if case.usage_exact:
+    # Grok may not count reasoning tokens toward max_tokens.
+    output_tokens += usage.thoughts_token_count or 0
+  assert output_tokens <= budget
 
 
 @pytest.mark.asyncio
