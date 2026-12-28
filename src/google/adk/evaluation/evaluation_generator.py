@@ -1522,10 +1522,12 @@ class EvaluationGenerator:
             actual_tool_uses.append(
                 {"tool_name": call.name, "tool_input": call.args}
             )
-          # Match inference: the answer is the visible text of the last final
-          # response, without thought parts.
+          # The answer is the visible text of the last final response that has
+          # any, so a trailing thought-only or binary-only event keeps it.
           if event.author != _USER_AUTHOR and event.is_final_response():
-            response = extract_text_from_content(content, splitter="\n") or None
+            text = extract_text_from_content(content, splitter="\n")
+            if text and text.strip():
+              response = text
 
       eval_entry["actual_tool_use"] = actual_tool_uses
       eval_entry["response"] = response

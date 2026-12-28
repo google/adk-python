@@ -2676,6 +2676,22 @@ def _response(name: str) -> types.Part:
             ],
             id="calls_across_events_with_text_and_responses",
         ),
+        pytest.param(
+            [
+                [_call("read_sales"), _call("read_costs")],
+                [types.Part(text="Revenue exceeded costs.")],
+                [types.Part(text="Answer given.", thought=True)],
+            ],
+            id="thought_only_final_after_answer",
+        ),
+        pytest.param(
+            [
+                [_call("read_sales"), _call("read_costs")],
+                [types.Part(text="Revenue exceeded costs.")],
+                [types.Part.from_bytes(data=b"PNG", mime_type="image/png")],
+            ],
+            id="binary_only_final_after_answer",
+        ),
     ],
 )
 def test_generate_responses_from_session_reads_every_part(tmp_path, agent_turn):
@@ -2695,6 +2711,28 @@ def test_generate_responses_from_session_reads_every_part(tmp_path, agent_turn):
       {"tool_name": "read_costs", "tool_input": {}},
   ]
   assert results[0][0]["response"] == "Revenue exceeded costs."
+
+
+def test_generate_responses_from_session_keeps_callback_text_with_user_role(
+    tmp_path,
+):
+  """An agent callback may return content with role "user"; keep its text."""
+  query = "Summarize the quarter."
+  events = [
+      _build_event("user", [types.Part(text=query)], "inv1"),
+      _build_event(
+          "agent",
+          [types.Part(text="Answered by callback.")],
+          "inv1",
+          role="user",
+      ),
+  ]
+
+  results = EvaluationGenerator.generate_responses_from_session(
+      _write_session_file(tmp_path, events), [[{"query": query}]]
+  )
+
+  assert results[0][0]["response"] == "Answered by callback."
 
 
 _real_open = builtins.open
