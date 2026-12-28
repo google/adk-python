@@ -2717,6 +2717,101 @@ async def test_compaction_span_records_usage_of_discarded_summary(
 
 
 @pytest.mark.asyncio
+async def test_concurrent_compactions_keep_discarded_usage_per_session(
+    span_exporter: InMemorySpanExporter,
+):
+  """A shared summarizer must not mix discarded usage across sessions.
+
+  One summarizer instance serves every session, and two sessions can
+  compact at once. Session A's usage-only chunk lands first, session B's
+  whole call runs, then A's discarded summary arrives without usage of
+  its own -- A's span must still carry A's tokens, not B's.
+  """
+  mock_llm = AsyncMock(spec=BaseLlm)
+  mock_llm.model = 'summarizer-model'
+  release_a = asyncio.Event()
+
+  async def _generate(llm_request, stream=False):
+    prompt = llm_request.contents[0].parts[0].text
+    if 'session-a-marker' in prompt:
+      yield LlmResponse(
+          usage_metadata=types.GenerateContentResponseUsageMetadata(
+              prompt_token_count=200,
+              candidates_token_count=50,
+          ),
+      )
+      await release_a.wait()
+      yield LlmResponse(
+          content=Content(role='model', parts=[Part(text='cut off')]),
+          finish_reason=types.FinishReason.MAX_TOKENS,
+      )
+    else:
+      # Set before yielding: the consumer breaks on content and closes
+      # this generator, so code after the yield would never run.
+      release_a.set()
+      yield LlmResponse(
+          content=Content(role='model', parts=[Part(text='cut off')]),
+          finish_reason=types.FinishReason.MAX_TOKENS,
+          usage_metadata=types.GenerateContentResponseUsageMetadata(
+              prompt_token_count=300,
+              candidates_token_count=60,
+          ),
+      )
+
+  mock_llm.generate_content_async.side_effect = _generate
+  config = EventsCompactionConfig(
+      summarizer=LlmEventSummarizer(llm=mock_llm),
+      compaction_interval=2,
+      overlap_size=0,
+  )
+
+  async def _compact(session_id: str, marker: str):
+    events = [
+        _create_trace_test_event(
+            timestamp=1.0, invocation_id='inv1', text=marker
+        ),
+        _create_trace_test_event(
+            timestamp=2.0, invocation_id='inv2', text='e2'
+        ),
+    ]
+    return await compaction_module._summarize_events_with_trace(
+        session=Session(app_name='app', user_id='user', id=session_id),
+        config=config,
+        events=events,
+        events_to_compact=events,
+        trigger='sliding_window',
+    )
+
+  results = await asyncio.gather(
+      _compact('session-a', 'session-a-marker'),
+      _compact('session-b', 'session-b-marker'),
+  )
+
+  assert results == [None, None]
+  spans = {
+      span.attributes['gen_ai.conversation.id']: span
+      for span in span_exporter.get_finished_spans()
+      if span.name == 'compact_events sliding_window'
+  }
+  assert (
+      spans['session-a'].attributes['gen_ai.compaction.usage.input_tokens']
+      == 200
+  )
+  assert (
+      spans['session-a'].attributes['gen_ai.compaction.usage.output_tokens']
+      == 50
+  )
+  assert (
+      spans['session-b'].attributes['gen_ai.compaction.usage.input_tokens']
+      == 300
+  )
+  assert (
+      spans['session-b'].attributes['gen_ai.compaction.usage.output_tokens']
+      == 60
+  )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('summarized', [True, False])
 async def test_summarize_events_with_trace_counts_only_a_produced_summary(
     monkeypatch: pytest.MonkeyPatch, summarized: bool

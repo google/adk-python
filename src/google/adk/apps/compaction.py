@@ -41,6 +41,7 @@ from ..utils._function_call_names import CLIENT_FUNCTION_CALL_NAMES as _CLIENT_F
 from ..workflow import BaseNode
 from .app import App
 from .app import EventsCompactionConfig
+from .llm_event_summarizer import _capture_discarded_usage
 from .llm_event_summarizer import LlmEventSummarizer
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -180,7 +181,8 @@ async def _summarize_events_with_trace(
   with tracer.start_as_current_span(f'compact_events {trigger}') as span:
     span.set_attributes(attributes)
     try:
-      compaction_event = await _maybe_summarize_with_abort()
+      with _capture_discarded_usage() as discarded_usage:
+        compaction_event = await _maybe_summarize_with_abort()
     except Exception as e:  # pylint: disable=broad-exception-caught
       # The full history is still usable, so a failure must not end the turn.
       # Nothing unwinds past the span, so without an explicit status it would
@@ -202,9 +204,7 @@ async def _summarize_events_with_trace(
     span.set_attributes(
         _build_compaction_result_attributes(
             compaction_event,
-            discarded_usage_metadata=getattr(
-                config.summarizer, '_last_usage_metadata', None
-            ),
+            discarded_usage_metadata=discarded_usage.get('usage_metadata'),
         )
     )
     if compaction_event is not None:
