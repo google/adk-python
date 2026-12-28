@@ -167,8 +167,8 @@ class _Case:
   # -- see module docstring; true for a non-reasoning OPENAI_MODELS override on
   # Chat Completions).
   supports_stop: bool
-  # Whether total == prompt + candidates (reasoning tokens are inside the
-  # completion count). Grok counts them only in the total, so it is >= there.
+  # Whether total == prompt + candidates + thoughts. Grok counts hidden reasoning
+  # tokens only in the total, so it is >= there.
   usage_exact: bool
 
   def make_llm(self, **overrides) -> BaseLlm:
@@ -514,18 +514,17 @@ async def test_usage_metadata_populated(llm, case):
   assert usage.candidates_token_count > 0
   if is_reasoning_model(case.model):
     # OpenAI reports reasoning tokens on both surfaces; they are surfaced as
-    # thoughts_token_count (and are also included in candidates_token_count).
+    # thoughts_token_count and excluded from candidates_token_count.
     assert usage.thoughts_token_count is not None
-    assert 0 <= usage.thoughts_token_count <= usage.candidates_token_count
+    assert usage.thoughts_token_count >= 0
+  output_tokens = usage.candidates_token_count + (
+      usage.thoughts_token_count or 0
+  )
   if case.usage_exact:
-    assert usage.total_token_count == (
-        usage.prompt_token_count + usage.candidates_token_count
-    )
+    assert usage.total_token_count == usage.prompt_token_count + output_tokens
   else:
     # Grok 4.6 counts hidden reasoning tokens only in the total.
-    assert usage.total_token_count >= (
-        usage.prompt_token_count + usage.candidates_token_count
-    )
+    assert usage.total_token_count >= usage.prompt_token_count + output_tokens
 
 
 @pytest.mark.asyncio
@@ -757,7 +756,9 @@ async def test_max_output_tokens_caps_response(case):
   usage = responses[0].usage_metadata
   assert usage is not None
   assert usage.candidates_token_count is not None
-  assert usage.candidates_token_count <= budget
+  assert (
+      usage.candidates_token_count + (usage.thoughts_token_count or 0) <= budget
+  )
 
 
 @pytest.mark.asyncio
