@@ -463,3 +463,60 @@ class TestOAuth2Discovery:
       )
 
     assert result is None
+
+  @patch("httpx.AsyncClient.get")
+  @pytest.mark.asyncio
+  async def test_discover_auth_server_metadata_path_trailing_slash(
+      self, mock_get, mock_failed_response
+  ):
+    """Trailing slash in issuer path must not produce double-slash well-known URLs."""
+    issuer_url = "https://auth.example.com/tenant/"
+    metadata = AuthorizationServerMetadata(
+        issuer="https://auth.example.com/tenant/",
+        authorization_endpoint="https://auth.example.com/tenant/authorize",
+        token_endpoint="https://auth.example.com/tenant/token",
+    )
+    mock_get.side_effect = [
+        mock_failed_response,
+        mock_failed_response,
+        self.mock_success_response(metadata),
+    ]
+
+    result = await OAuth2DiscoveryManager().discover_auth_server_metadata(
+        issuer_url
+    )
+
+    assert result == metadata
+    assert mock_get.call_args_list == [
+        call(
+            "https://auth.example.com/.well-known/oauth-authorization-server/tenant",
+            timeout=5,
+        ),
+        call(
+            "https://auth.example.com/.well-known/openid-configuration/tenant",
+            timeout=5,
+        ),
+        call(
+            "https://auth.example.com/tenant/.well-known/openid-configuration",
+            timeout=5,
+        ),
+    ]
+
+  @patch("httpx.AsyncClient.get")
+  @pytest.mark.asyncio
+  async def test_discover_resource_metadata_trailing_slash_in_metadata(
+      self, mock_get
+  ):
+    """Resource metadata whose resource identifier has a trailing slash should match."""
+    resource_url = "https://resource.example.com/"
+    metadata = ProtectedResourceMetadata(
+        resource="https://resource.example.com/",
+        authorization_servers=["https://auth.example.com"],
+    )
+    mock_get.return_value = self.mock_success_response(metadata)
+
+    result = await OAuth2DiscoveryManager().discover_resource_metadata(
+        resource_url
+    )
+
+    assert result == metadata
