@@ -33,6 +33,10 @@ if TYPE_CHECKING:
 
 _MAX_SEARCH_RESULTS = 10
 
+# Each hidden event or invocation maps to the rewind ids that a later
+# snapshot must resolve before it can restore the event or invocation.
+_RewindsById = dict[str, frozenset[str]]
+
 
 def _user_key(app_name: str, user_id: str) -> tuple[str, str]:
   return (app_name, user_id)
@@ -75,12 +79,52 @@ def _anchor(event: Event) -> Event:
   return Event(id=event.id, invocation_id=event.invocation_id)
 
 
+def _record_rewinds(
+    by_id: _RewindsById, key: str, rewind_ids: frozenset[str]
+) -> None:
+  """Keeps a stale replay from forgetting a more recent rewind."""
+  previous = by_id.get(key)
+  # Reuse the shared set when either history contains the other.
+  if previous is None or previous <= rewind_ids:
+    by_id[key] = rewind_ids
+  elif not rewind_ids <= previous:
+    by_id[key] = previous | rewind_ids
+
+
+def _release_live_ids(
+    events: Sequence[Event],
+    rewound_ids: _RewindsById,
+    rewound_invocation_ids: _RewindsById,
+) -> None:
+  """Restores ids only when the incoming history resolves their rewinds."""
+  # A num_recent_events window can contain a rewind without its target.
+  # get_active_events then leaves later turns in the window looking live.
+  resolved_ids: set[str] = set()
+  seen_invocation_ids: set[str] = set()
+  for event in events:
+    target = event.actions.rewind_before_invocation_id
+    if target and target in seen_invocation_ids:
+      resolved_ids.add(event.id)
+    seen_invocation_ids.add(event.invocation_id)
+
+  if not resolved_ids:
+    return
+  for event in get_active_events(list(events)):
+    for by_id, key in (
+        (rewound_ids, event.id),
+        (rewound_invocation_ids, event.invocation_id),
+    ):
+      rewound_by = by_id.get(key)
+      if rewound_by and rewound_by <= resolved_ids:
+        del by_id[key]
+
+
 def _merge_events(
     stored_events: list[Event],
     events: Sequence[Event],
     deleted_ids: set[str],
-    rewound_ids: set[str],
-    rewound_invocation_ids: set[str],
+    rewound_ids: _RewindsById,
+    rewound_invocation_ids: _RewindsById,
 ) -> list[Event]:
   """Appends events to stored_events and returns the ones rewinds left live.
 
@@ -88,31 +132,36 @@ def _merge_events(
   is kept as an anchor only when it starts its invocation, so a later rewind
   can still find where that invocation began.
 
-  The ids of the events a rewind takes back are added to rewound_ids, and the
-  invocation ids of those events and of a rewind's target, when none of that
-  invocation's events are live, to rewound_invocation_ids. A snapshot taken
-  before the rewind then cannot bring back any event of a rewound invocation,
-  including one this service never saw, not even as an anchor that a replayed
-  rewind would cut from.
+  Remember whole invocations as well as individual events so a stale read
+  cannot restore an unseen part of a rewound turn. A later snapshot can
+  restore a live id if it includes all the rewinds that removed it together
+  with their targets, for example after an undo.
   """
   # Stored events are already copies or anchors, so they are kept as they are.
   stored_ids = {id(event) for event in stored_events}
   all_events = [*stored_events, *events]
   active_events = get_active_events(all_events)
-  active_ids = {event.id for event in active_events}
-  active_invocation_ids = {event.invocation_id for event in active_events}
-  for event in all_events:
-    target = event.actions.rewind_before_invocation_id
-    if target:
-      if target not in active_invocation_ids:
-        rewound_invocation_ids.add(target)
-    elif event.id not in active_ids:
-      rewound_ids.add(event.id)
-      if (
-          event.invocation_id
-          and event.invocation_id not in active_invocation_ids
-      ):
-        rewound_invocation_ids.add(event.invocation_id)
+  rewinds = [
+      event for event in events if event.actions.rewind_before_invocation_id
+  ]
+  if rewinds:
+    if rewound_ids or rewound_invocation_ids:
+      _release_live_ids(events, rewound_ids, rewound_invocation_ids)
+    rewind_ids = frozenset(event.id for event in rewinds)
+    active_ids = {event.id for event in active_events}
+    active_invocation_ids = {event.invocation_id for event in active_events}
+    for event in all_events:
+      invocation_id = event.actions.rewind_before_invocation_id
+      if not invocation_id:
+        if event.id in active_ids:
+          continue
+        _record_rewinds(rewound_ids, event.id, rewind_ids)
+        invocation_id = event.invocation_id
+      if invocation_id and invocation_id not in active_invocation_ids:
+        _record_rewinds(rewound_invocation_ids, invocation_id, rewind_ids)
+    # An undo targets the rewind's own invocation. It has no turn to hide.
+    for rewind in rewinds:
+      rewound_invocation_ids.pop(rewind.invocation_id, None)
   merged: list[Event] = []
   payload_ids: set[str] = set()
   invocation_ids: set[str] = set()
@@ -163,36 +212,18 @@ class InMemoryMemoryService(BaseMemoryService):
     (event IDs) to prevent re-ingestion from subsequent session additions.
     """
     self._rewound_ids: dict[
-        tuple[str, str, str | None], tuple[set[str], set[str]]
+        tuple[str, str, str | None], tuple[_RewindsById, _RewindsById]
     ] = {}
-    """Keys are (app_name, user_id, session_id). Values are the event ids and
-    the invocation ids a rewind took back, so that a session snapshot taken
-    before the rewind does not restore them when it is added afterwards.
-    """
+    """Rewinds by event id and invocation id for sessions with hidden turns."""
 
   @override
   async def add_session_to_memory(self, session: Session) -> None:
-    user_key = _user_key(session.app_name, session.user_id)
-
-    with self._lock:
-      deleted_ids = self._deleted_memory_ids.get(user_key, set())
-      self._session_events[user_key] = self._session_events.get(user_key, {})
-      # Merged into what is stored, so turns outside a session loaded with
-      # num_recent_events are kept. Stored copies of session events are left
-      # out, so rewinds walk the session order and cannot drop a live turn.
-      session_ids = {event.id for event in session.events}
-      self._session_events[user_key][session.id] = _merge_events(
-          [
-              event
-              for event in self._session_events[user_key].get(session.id, [])
-              if event.id not in session_ids
-          ],
-          session.events,
-          deleted_ids,
-          *self._rewound_ids.setdefault(
-              (session.app_name, session.user_id, session.id), (set(), set())
-          ),
-      )
+    self._add_events(
+        _user_key(session.app_name, session.user_id),
+        session.id,
+        session.events,
+        is_snapshot=True,
+    )
 
   @override
   async def add_events_to_memory(
@@ -205,20 +236,43 @@ class InMemoryMemoryService(BaseMemoryService):
       custom_metadata: Mapping[str, object] | None = None,
   ) -> None:
     _ = custom_metadata
-    user_key = _user_key(app_name, user_id)
-    scoped_session_id = session_id or None
+    self._add_events(
+        _user_key(app_name, user_id),
+        session_id or None,
+        events,
+        is_snapshot=False,
+    )
 
+  def _add_events(
+      self,
+      user_key: tuple[str, str],
+      session_id: str | None,
+      events: Sequence[Event],
+      *,
+      is_snapshot: bool,
+  ) -> None:
+    """Updates a session's events and rewind history under the same lock."""
     with self._lock:
-      deleted_ids = self._deleted_memory_ids.get(user_key, set())
-      self._session_events[user_key] = self._session_events.get(user_key, {})
-      self._session_events[user_key][scoped_session_id] = _merge_events(
-          self._session_events[user_key].get(scoped_session_id, []),
+      sessions = self._session_events.setdefault(user_key, {})
+      stored = sessions.get(session_id, [])
+      if is_snapshot:
+        # Keep turns outside the window, but let rewinds walk the snapshot's
+        # order for any events that are also stored.
+        session_ids = {event.id for event in events}
+        stored = [event for event in stored if event.id not in session_ids]
+      key = (*user_key, session_id)
+      rewound_ids, rewound_invocation_ids = self._rewound_ids.get(key, ({}, {}))
+      sessions[session_id] = _merge_events(
+          stored,
           events,
-          deleted_ids,
-          *self._rewound_ids.setdefault(
-              (app_name, user_id, scoped_session_id), (set(), set())
-          ),
+          self._deleted_memory_ids.get(user_key, set()),
+          rewound_ids,
+          rewound_invocation_ids,
       )
+      if rewound_ids or rewound_invocation_ids:
+        self._rewound_ids[key] = (rewound_ids, rewound_invocation_ids)
+      else:
+        self._rewound_ids.pop(key, None)
 
   @override
   async def search_memory(
