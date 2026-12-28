@@ -296,18 +296,24 @@ def _usage_metadata(
   )
 
 
-def _tool_call_parts(message: ChatCompletionMessage) -> list[types.Part]:
-  """Converts OpenAI tool calls on a message to ADK function-call parts."""
+def _tool_call_parts(
+    message: ChatCompletionMessage, *, cut_off: bool
+) -> tuple[list[types.Part], list[str]]:
+  """Converts OpenAI tool calls on a message to ADK function-call parts.
+
+  Also returns the names of the calls left out for malformed arguments.
+  """
   parts: list[types.Part] = []
+  malformed_calls: list[str] = []
   for message_tool_call in message.tool_calls or []:
     # Only function tools are sent, so the model returns only function calls.
     tool_call = cast(ChatCompletionMessageFunctionToolCall, message_tool_call)
-    args = {}
-    if tool_call.function.arguments:
-      try:
-        args = json.loads(tool_call.function.arguments)
-      except json.JSONDecodeError:
-        logger.warning("Failed to parse tool call arguments as JSON.")
+    args = _openai_common.parse_tool_arguments(
+        tool_call.function.arguments, cut_off=cut_off
+    )
+    if args is None:
+      malformed_calls.append(tool_call.function.name)
+      continue
     parts.append(
         types.Part(
             function_call=types.FunctionCall(
@@ -315,7 +321,7 @@ def _tool_call_parts(message: ChatCompletionMessage) -> list[types.Part]:
             )
         )
     )
-  return parts
+  return parts, malformed_calls
 
 
 def _response_to_llm_response(response: ChatCompletion) -> LlmResponse:
@@ -334,15 +340,21 @@ def _response_to_llm_response(response: ChatCompletion) -> LlmResponse:
   choice = response.choices[0]
   message = choice.message
 
-  parts = []
-  if message.content:
-    parts.append(types.Part.from_text(text=message.content))
-  parts.extend(_tool_call_parts(message))
-
   raw_finish_reason = getattr(choice, "finish_reason", None)
   finish_reason = _map_finish_reason(raw_finish_reason)
 
-  if not parts and finish_reason not in (None, types.FinishReason.STOP):
+  parts = []
+  if message.content:
+    parts.append(types.Part.from_text(text=message.content))
+  cut_off = _openai_common.is_cut_off(finish_reason)
+  tool_call_parts, malformed_calls = _tool_call_parts(message, cut_off=cut_off)
+  parts.extend(tool_call_parts)
+
+  if (
+      not parts
+      and not malformed_calls
+      and finish_reason not in (None, types.FinishReason.STOP)
+  ):
     # No usable content and the model stopped for an abnormal reason (e.g.
     # content filtering or hitting the token limit before emitting anything).
     # Mirror LlmResponse.create and surface it as an error. A truncated-but-
@@ -357,10 +369,13 @@ def _response_to_llm_response(response: ChatCompletion) -> LlmResponse:
         usage_metadata=_usage_metadata(usage),
     )
 
-  return LlmResponse(
+  llm_response = LlmResponse(
       content=types.Content(role="model", parts=parts) if parts else None,
       usage_metadata=_usage_metadata(usage),
       finish_reason=finish_reason,
+  )
+  return _openai_common.report_malformed_calls(
+      llm_response, malformed_calls, cut_off=cut_off
   )
 
 
@@ -622,16 +637,20 @@ class OpenAILlm(BaseLlm):
     if text_accumulated:
       parts.append(types.Part.from_text(text=text_accumulated))
 
+    mapped_finish_reason = _map_finish_reason(finish_reason)
+    # A stream that ends without a finish reason was interrupted.
+    cut_off = finish_reason is None or _openai_common.is_cut_off(
+        mapped_finish_reason
+    )
+    malformed_calls: list[str] = []
     for index in sorted(tool_calls_accumulated.keys()):
       acc = tool_calls_accumulated[index]
-      args = {}
-      if acc["arguments"]:
-        try:
-          args = json.loads(acc["arguments"])
-        except json.JSONDecodeError:
-          logger.warning(
-              "Failed to parse accumulated tool call arguments as JSON."
-          )
+      args = _openai_common.parse_tool_arguments(
+          acc["arguments"], cut_off=cut_off
+      )
+      if args is None:
+        malformed_calls.append(acc["name"])
+        continue
 
       parts.append(
           types.Part(
@@ -641,11 +660,10 @@ class OpenAILlm(BaseLlm):
           )
       )
 
-    mapped_finish_reason = _map_finish_reason(finish_reason)
-
-    if not parts and mapped_finish_reason not in (
-        None,
-        types.FinishReason.STOP,
+    if (
+        not parts
+        and not malformed_calls
+        and mapped_finish_reason not in (None, types.FinishReason.STOP)
     ):
       # Nothing was streamed and the model stopped for an abnormal reason (e.g.
       # content filtering, or hitting the token limit before emitting anything).
@@ -667,11 +685,14 @@ class OpenAILlm(BaseLlm):
     # response so the trailing usage-only chunk still delivers usage_metadata to
     # the caller; a None content here would be dropped downstream and the token
     # usage lost. An empty parts list is therefore expected and intentional.
-    yield LlmResponse(
+    llm_response = LlmResponse(
         content=types.Content(role="model", parts=parts),
         partial=False,
         usage_metadata=_usage_metadata(usage),
         finish_reason=mapped_finish_reason,
+    )
+    yield _openai_common.report_malformed_calls(
+        llm_response, malformed_calls, cut_off=cut_off
     )
 
   @cached_property

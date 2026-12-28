@@ -174,19 +174,6 @@ def _serialize_json_value(value: object) -> str:
   return json.dumps(value, default=str)
 
 
-def _loads_json_object(value: str | None) -> dict[str, Any]:
-  if not value:
-    return {}
-  try:
-    parsed = json.loads(value)
-  except json.JSONDecodeError:
-    logger.warning('Failed to parse Responses API function arguments as JSON.')
-    return {}
-  if isinstance(parsed, dict):
-    return parsed
-  return {}
-
-
 # System-instruction serialization is shared with the Chat Completions model;
 # alias it under the private name this module and its tests have historically
 # used.
@@ -640,18 +627,30 @@ def _reasoning_parts(
 
 def _function_call_part(
     item: ResponseFunctionToolCall | Mapping[str, Any],
-) -> types.Part:
+    malformed_calls: list[str],
+    *,
+    cut_off: bool,
+) -> list[types.Part]:
+  """Converts a call, or adds its name to `malformed_calls` if it is unusable."""
   name = _get_value(item, 'name')
   if not name:
     logger.warning('OpenAI Responses function call is missing a name.')
-  arguments = _get_value(item, 'arguments')
-  return types.Part(
-      function_call=types.FunctionCall(
-          name=name or '',
-          args=_loads_json_object(arguments),
-          id=_get_value(item, 'call_id') or _get_value(item, 'id'),
-      )
+  args = _openai_common.parse_tool_arguments(
+      _get_value(item, 'arguments'),
+      cut_off=cut_off or _get_value(item, 'status') == 'incomplete',
   )
+  if args is None:
+    malformed_calls.append(name or '')
+    return []
+  return [
+      types.Part(
+          function_call=types.FunctionCall(
+              name=name or '',
+              args=args,
+              id=_get_value(item, 'call_id') or _get_value(item, 'id'),
+          )
+      )
+  ]
 
 
 def _response_to_llm_response(
@@ -664,6 +663,9 @@ def _response_to_llm_response(
   output_metadata = []
   reasoning_metadata = []
   unmapped_output = []
+  malformed_calls: list[str] = []
+  finish_reason = _map_finish_reason(response)
+  cut_off = _openai_common.is_cut_off(finish_reason)
 
   for item in _get_value(response, 'output', []) or []:
     item_type: str | None
@@ -671,7 +673,7 @@ def _response_to_llm_response(
       parts.extend(_message_content_parts(item))
       item_type = item.type
     elif isinstance(item, ResponseFunctionToolCall):
-      parts.append(_function_call_part(item))
+      parts.extend(_function_call_part(item, malformed_calls, cut_off=cut_off))
       item_type = item.type
     elif isinstance(item, ResponseReasoningItem):
       reasoning, metadata = _reasoning_parts(item)
@@ -684,7 +686,13 @@ def _response_to_llm_response(
       if item_type == 'message':
         parts.extend(_message_content_parts(cast(Mapping[str, Any], item)))
       elif item_type == 'function_call':
-        parts.append(_function_call_part(cast(Mapping[str, Any], item)))
+        parts.extend(
+            _function_call_part(
+                cast(Mapping[str, Any], item),
+                malformed_calls,
+                cut_off=cut_off,
+            )
+        )
       elif item_type == 'reasoning':
         reasoning, metadata = _reasoning_parts(cast(Mapping[str, Any], item))
         parts.extend(reasoning)
@@ -713,7 +721,6 @@ def _response_to_llm_response(
     if unmapped_output:
       custom_metadata['openai_response']['unmapped_output'] = unmapped_output
 
-  finish_reason = _map_finish_reason(response)
   llm_response = LlmResponse(
       content=types.Content(role='model', parts=parts) if parts else None,
       usage_metadata=_usage_metadata(usage),
@@ -728,7 +735,9 @@ def _response_to_llm_response(
     )
     llm_response.error_code = finish_reason
     llm_response.error_message = json.dumps(_to_dict(error)) if error else None
-  return llm_response
+  return _openai_common.report_malformed_calls(
+      llm_response, malformed_calls, cut_off=cut_off
+  )
 
 
 class _StreamAccumulator:
@@ -1039,6 +1048,7 @@ class _StreamAccumulator:
         'name': _get_value(item, 'name') or existing.get('name') or '',
         'call_id': call_id,
         'arguments': arguments if arguments else existing.get('arguments', ''),
+        'status': _get_value(item, 'status'),
         'argument_deltas_emitted': existing.get(
             'argument_deltas_emitted', False
         ),
@@ -1054,6 +1064,7 @@ class _StreamAccumulator:
       )
 
     parts = []
+    malformed_calls: list[str] = []
     for key in self.output_order:
       item = self.output_items[key]
       done_item = item.get('done_item')
@@ -1079,13 +1090,23 @@ class _StreamAccumulator:
         if text:
           parts.append(types.Part.from_text(text=text))
       elif item_type == 'function_call' and key in self.function_calls:
-        parts.append(self._function_call_part_from_accumulator(key))
+        parts.extend(
+            _function_call_part(
+                self.function_calls[key],
+                malformed_calls,
+                cut_off=done_item is None,
+            )
+        )
     for key in self.function_calls:
       if key not in self.output_items:
-        parts.append(self._function_call_part_from_accumulator(key))
-    if not parts:
+        parts.extend(
+            _function_call_part(
+                self.function_calls[key], malformed_calls, cut_off=True
+            )
+        )
+    if not parts and not malformed_calls:
       return None
-    return LlmResponse(
+    llm_response = LlmResponse(
         content=types.Content(role='model', parts=parts),
         partial=False,
         finish_reason=types.FinishReason.STOP,
@@ -1093,15 +1114,9 @@ class _StreamAccumulator:
         model_version=self.model,
         usage_metadata=_usage_metadata(self.usage),
     )
-
-  def _function_call_part_from_accumulator(self, key: int | str) -> types.Part:
-    call = self.function_calls[key]
-    return types.Part(
-        function_call=types.FunctionCall(
-            name=call.get('name') or '',
-            args=_loads_json_object(call.get('arguments')),
-            id=call.get('call_id'),
-        )
+    # Without a closing event, the stream was interrupted.
+    return _openai_common.report_malformed_calls(
+        llm_response, malformed_calls, cut_off=True
     )
 
 

@@ -40,7 +40,6 @@ from google.adk.integrations.openai._openai_responses_llm import _content_to_res
 from google.adk.integrations.openai._openai_responses_llm import _file_data_part_to_response_content
 from google.adk.integrations.openai._openai_responses_llm import _function_declaration_to_response_tool
 from google.adk.integrations.openai._openai_responses_llm import _inline_data_part_to_response_content
-from google.adk.integrations.openai._openai_responses_llm import _loads_json_object
 from google.adk.integrations.openai._openai_responses_llm import _response_to_llm_response
 from google.adk.integrations.openai._openai_responses_llm import _serialize_system_instruction
 from google.adk.integrations.openai._openai_responses_llm import _tool_choice
@@ -2203,14 +2202,6 @@ def test_response_parsing_maps_refusal_to_prefixed_text():
   llm_response = _response_to_llm_response(response)
 
   assert llm_response.content.parts[0].text == 'OpenAI refusal: I cannot help.'
-
-
-def test_loads_json_object_handles_malformed_arguments():
-  """Malformed or non-object function arguments degrade to an empty dict."""
-  assert _loads_json_object('not json') == {}
-  assert _loads_json_object('[1, 2]') == {}
-  assert _loads_json_object('') == {}
-  assert _loads_json_object('{"a": 1}') == {'a': 1}
 
 
 def test_code_parts_handle_missing_inner_fields():
