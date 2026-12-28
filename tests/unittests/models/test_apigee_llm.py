@@ -1809,7 +1809,7 @@ def _assert_usage_once(responses: list[LlmResponse]) -> LlmResponse:
   """Checks that usage is counted once, on the last and only final response."""
   final = responses[-1]
   assert [r for r in responses if not r.partial] == [final]
-  assert [r for r in responses if not r.partial and r.usage_metadata] == [final]
+  assert [r for r in responses if r.usage_metadata] == [final]
   assert final.usage_metadata is not None
   assert final.usage_metadata.total_token_count == 15
   assert final.usage_metadata.thoughts_token_count == 3
@@ -1859,10 +1859,48 @@ async def test_streaming_trailing_usage_frame_attaches_to_final_tool_call() -> (
 @pytest.mark.parametrize(
     'make_chunks', [_text_stream_chunks, _tool_call_stream_chunks]
 )
-async def test_streaming_usage_on_finish_chunk_is_unchanged(
+async def test_streaming_trailing_usage_with_empty_delta_attaches_to_final(
     make_chunks: Any,
 ) -> None:
-  """Usage sent with the finish reason stays on the final response."""
+  """A late usage frame with an empty delta lands on the final response."""
+  chunks = make_chunks() + [
+      {'choices': [{'index': 0, 'delta': {}}], 'usage': _TRAILING_USAGE}
+  ]
+
+  responses = await _stream_responses(chunks)
+
+  final = _assert_usage_once(responses)
+  assert len(responses) == len(chunks)
+  assert all(r.usage_metadata is None for r in responses[:-1])
+  assert final.content is not None
+  assert final.content.parts
+  assert final.finish_reason is not None
+
+
+@pytest.mark.parametrize('stream', [True, False])
+def test_construct_payload_requests_usage_only_when_streaming(
+    stream: bool,
+) -> None:
+  """Streaming requests ask for usage; non-streaming requests are unchanged."""
+  client = CompletionsHTTPClient(base_url='https://apigee.test/v1')
+  request = LlmRequest(model='gpt-4o', contents=[])
+
+  payload = client._construct_payload(request, stream=stream)  # pylint: disable=protected-access
+
+  if stream:
+    assert payload['stream_options'] == {'include_usage': True}
+  else:
+    assert 'stream_options' not in payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'make_chunks', [_text_stream_chunks, _tool_call_stream_chunks]
+)
+async def test_streaming_usage_on_finish_chunk_lands_once(
+    make_chunks: Any,
+) -> None:
+  """Usage sent with the finish reason lands only on the final response."""
   chunks = make_chunks()
   chunks[-1]['usage'] = _TRAILING_USAGE
 
@@ -1986,3 +2024,193 @@ async def test_runner_emits_final_event_before_stream_error() -> None:
       e.author == 'agent' and e.content and e.content.parts[0].text == 'Done'
       for e in session.events
   )
+
+
+def _usage(prompt: int, completion: int) -> dict[str, int]:
+  return {
+      'prompt_tokens': prompt,
+      'completion_tokens': completion,
+      'total_tokens': prompt + completion,
+  }
+
+
+_SIGNATURE_DELTA = {'google': {'thought_signature': 'c2ln'}}
+
+
+def _gemini_text_chunks(prompt: int, completion: int) -> list[dict[str, Any]]:
+  """Text stream shaped like Gemini's OpenAI-compatible endpoint."""
+  return [
+      {
+          'choices': [{
+              'index': 0,
+              'delta': {'role': 'assistant', 'content': 'It is '},
+          }],
+          'usage': _usage(prompt, 3),
+      },
+      {
+          'choices': [
+              {'index': 0, 'delta': {'role': 'assistant', 'content': 'sunny.'}}
+          ],
+          'usage': _usage(prompt, 5),
+      },
+      {
+          'choices': [{
+              'index': 0,
+              'delta': {
+                  'role': 'assistant',
+                  'extra_content': _SIGNATURE_DELTA,
+              },
+              'finish_reason': 'stop',
+          }],
+          'usage': _usage(prompt, completion),
+      },
+  ]
+
+
+def _gemini_tool_call_chunks() -> list[dict[str, Any]]:
+  """Tool-call stream shaped like Gemini's OpenAI-compatible endpoint."""
+  call = {
+      'index': 0,
+      'id': 'call_1',
+      'type': 'function',
+      'function': {'name': 'get_weather', 'arguments': '{"city": "Paris"}'},
+  }
+  return [
+      {
+          'choices': [{
+              'index': 0,
+              'delta': {'role': 'assistant', 'tool_calls': [call]},
+          }],
+          'usage': _usage(88, 16),
+      },
+      {
+          'choices': [{
+              'index': 0,
+              'delta': {'role': 'assistant'},
+              'finish_reason': 'stop',
+          }],
+          'usage': _usage(88, 16),
+      },
+  ]
+
+
+def _with_usage_shape(
+    chunks: list[dict[str, Any]], shape: str
+) -> list[dict[str, Any]]:
+  """Moves the provider's final usage to the given place in the stream."""
+  total = chunks[-1]['usage']
+  if shape == 'every_chunk':
+    return chunks
+  chunks = [{k: v for k, v in c.items() if k != 'usage'} for c in chunks]
+  if shape == 'finish_chunk':
+    chunks[-1]['usage'] = total
+  elif shape == 'trailing_no_choices':
+    chunks.append({'choices': [], 'usage': total})
+  elif shape == 'trailing_empty_delta':
+    chunks.append({'choices': [{'index': 0, 'delta': {}}], 'usage': total})
+  else:
+    raise ValueError(shape)
+  return chunks
+
+
+_USAGE_SHAPES = [
+    'every_chunk',
+    'finish_chunk',
+    'trailing_no_choices',
+    'trailing_empty_delta',
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('shape', _USAGE_SHAPES)
+@pytest.mark.parametrize(
+    ('make_chunks', 'expected_total'),
+    [
+        (lambda: _gemini_text_chunks(23, 7), 30),
+        (_gemini_tool_call_chunks, 104),
+    ],
+    ids=['text', 'tool_call'],
+)
+async def test_streaming_usage_sums_to_provider_total(
+    shape: str, make_chunks: Any, expected_total: int
+) -> None:
+  """Summing usage over streamed responses counts the call exactly once."""
+  responses = await _stream_responses(_with_usage_shape(make_chunks(), shape))
+
+  with_usage = [r for r in responses if r.usage_metadata]
+  finals = [r for r in responses if not r.partial]
+  assert len(finals) == 1
+  assert with_usage == finals
+  assert sum(r.usage_metadata.total_token_count for r in with_usage) == (
+      expected_total
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('shape', _USAGE_SHAPES)
+async def test_runner_persists_streamed_usage_once_per_call(
+    shape: str,
+) -> None:
+  """Streamed and saved usage both equal the provider total for a tool turn."""
+  bodies = [
+      _with_usage_shape(_gemini_tool_call_chunks(), shape),
+      _with_usage_shape(_gemini_text_chunks(134, 16), shape),
+  ]
+
+  def respond(request: httpx.Request) -> httpx.Response:
+    del request
+    chunks = bodies.pop(0)
+    body = ''.join(f'data: {json.dumps(c)}\n\n' for c in chunks)
+    return httpx.Response(
+        200,
+        headers={'Content-Type': 'text/event-stream'},
+        content=body + 'data: [DONE]\n\n',
+    )
+
+  def get_weather(city: str) -> str:
+    """Returns the weather for a city."""
+    return f'Sunny in {city}.'
+
+  events = []
+  async with httpx.AsyncClient(
+      transport=httpx.MockTransport(respond)
+  ) as http_client:
+    with mock.patch(
+        'google.adk.models.apigee_llm.httpx.AsyncClient',
+        return_value=http_client,
+    ):
+      llm = ApigeeLlm(
+          model='apigee/openai/gpt-4o', proxy_url='https://apigee.test/v1'
+      )
+      runner = runners.InMemoryRunner(
+          agent=LlmAgent(name='agent', model=llm, tools=[get_weather])
+      )
+      session = await runner.session_service.create_session(
+          app_name=runner.app_name, user_id='user'
+      )
+      async for event in runner.run_async(
+          user_id='user',
+          session_id=session.id,
+          new_message=types.Content(
+              role='user', parts=[types.Part.from_text(text='weather?')]
+          ),
+          run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+      ):
+        events.append(event)
+      await llm._completions_http_client.aclose()
+
+  assert not bodies
+  streamed = [
+      e.usage_metadata.total_token_count for e in events if e.usage_metadata
+  ]
+  assert streamed == [104, 150]
+  session = await runner.session_service.get_session(
+      app_name=runner.app_name, user_id='user', session_id=session.id
+  )
+  saved = [
+      e.usage_metadata.total_token_count
+      for e in session.events
+      if e.usage_metadata
+  ]
+  assert saved == [104, 150]
+  assert events[-1].content.parts[0].text == 'It is sunny.'

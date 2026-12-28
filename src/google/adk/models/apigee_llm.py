@@ -760,9 +760,9 @@ class CompletionsHTTPClient:
   ) -> AsyncGenerator[LlmResponse, None]:
     """Handles streaming response from OpenAI-compatible API."""
     accumulator = ChatCompletionsResponseHandler()
-    # Some providers send usage in a frame without choices after the finish
-    # reason. Hold final responses until the stream ends so that usage lands
-    # on one final response, as in non-streaming mode.
+    # Some providers send usage in a frame after the finish reason. Hold final
+    # responses until the stream ends so that usage lands on one final
+    # response, as in non-streaming mode.
     final_responses: list[LlmResponse] = []
     try:
       async with self._client.stream(
@@ -788,15 +788,22 @@ class CompletionsHTTPClient:
             logger.warning('Failed to parse JSON chunk: %s', line)
             continue
           for res in self._parse_streaming_line(chunk, accumulator):
-            if final_responses and res.partial and not res.content:
-              if res.usage_metadata:
-                final_responses[0].usage_metadata = res.usage_metadata
+            if not res.partial:
+              final_responses.append(res)
+              continue
+            # Usage is cumulative, so report it only on the first final
+            # response, as LiteLlm does. Summing streamed events then counts
+            # each call once.
+            usage_metadata = res.usage_metadata
+            res.usage_metadata = None
+            # A late usage chunk may carry choices: [] or an empty delta.
+            is_metadata_only = not (res.content and res.content.parts)
+            if final_responses and is_metadata_only:
+              if usage_metadata:
+                final_responses[0].usage_metadata = usage_metadata
               for final_response in final_responses:
                 final_response.model_version = res.model_version
                 final_response.custom_metadata = res.custom_metadata
-              continue
-            if not res.partial:
-              final_responses.append(res)
               continue
             for final_response in final_responses:
               yield final_response
@@ -833,6 +840,10 @@ class CompletionsHTTPClient:
         'messages': messages,
         'stream': stream,
     }
+    if stream:
+      # OpenAI-compatible APIs send streaming usage only when asked, as LiteLlm
+      # does.
+      payload['stream_options'] = {'include_usage': True}
 
     if llm_request.config:
       self._map_config_parameters(llm_request.config, payload)
