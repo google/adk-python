@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING
 from google.genai import types
 
 from ..agents.context_cache_config import ContextCacheConfig
+from ..utils._genai_api_version import default_gemini_api_version as _default_gemini_api_version
+from ..utils._genai_api_version import with_default_api_version as _with_default_api_version
 from .cache_metadata import CacheMetadata
 from .llm_request import LlmRequest
 from .llm_response import LlmResponse
@@ -92,6 +94,54 @@ def _content_union_character_count(value: types.ContentUnion) -> int:
   return len(str(value))
 
 
+def _json_character_count(value: object) -> int:
+  """Returns the length of a value's JSON (else str) encoding, 0 for None."""
+  if value is None:
+    return 0
+  try:
+    return len(json.dumps(value, ensure_ascii=False, default=str))
+  except (TypeError, ValueError):
+    # Non-str keys and circular references are not JSON-encodable.
+    return len(str(value))
+
+
+# Gemini bills a small image, or one PDF page, at 258 tokens. Character counts
+# below assume 4 characters per token.
+_MEDIA_PART_CHARACTER_COUNT = 258 * 4
+
+
+def _part_character_count(part: types.Part) -> int:
+  """Returns a rough size for the part's payload, in text characters.
+
+  Function calls and responses are sent as structured data, but the model
+  tokenizes their names and JSON payloads much like text. In an agent loop they
+  are often most of the prompt, so leaving them out skews any share computed
+  from these counts.
+
+  Media has no character-based size; its token cost depends on resolution or
+  duration, not on byte length. Each media item, including one a tool returned
+  in `FunctionResponse.parts`, counts as one small image. That undercounts
+  larger media but keeps a prefix that holds media from looking empty.
+  """
+  count = len(part.text) if part.text else 0
+  if part.inline_data or part.file_data:
+    count += _MEDIA_PART_CHARACTER_COUNT
+  if part.function_call:
+    count += len(part.function_call.name or "")
+    count += _json_character_count(part.function_call.args)
+  if part.function_response:
+    count += len(part.function_response.name or "")
+    count += _json_character_count(part.function_response.response)
+    for response_part in part.function_response.parts or []:
+      if response_part.inline_data or response_part.file_data:
+        count += _MEDIA_PART_CHARACTER_COUNT
+  if part.executable_code and part.executable_code.code:
+    count += len(part.executable_code.code)
+  if part.code_execution_result and part.code_execution_result.output:
+    count += len(part.code_execution_result.output)
+  return count
+
+
 class GeminiContextCacheManager:
   """Manages context cache lifecycle for Gemini models.
 
@@ -100,13 +150,26 @@ class GeminiContextCacheManager:
   cache compatibility and implements efficient caching strategies.
   """
 
-  def __init__(self, genai_client: Client):
+  def __init__(
+      self,
+      genai_client: Client,
+      *,
+      api_version: str | None = None,
+  ):
     """Initialize cache manager with shared client.
 
     Args:
         genai_client: The GenAI client to use for cache operations.
+        api_version: Optional per-request API version for cache operations.
+            When omitted, default Gemini Developer API clients fall back to
+            ``v1beta``.
     """
     self.genai_client = genai_client
+    self._api_version = (
+        api_version
+        if api_version is not None
+        else _default_gemini_api_version(genai_client)
+    )
 
   async def handle_context_caching(
       self, llm_request: LlmRequest
@@ -525,6 +588,8 @@ class GeminiContextCacheManager:
     base_url = getattr(http_options, "base_url", None)
     if base_url:
       scope["base_url"] = base_url
+    if self._api_version is not None:
+      scope["api_version"] = self._api_version
     return scope
 
   def _estimate_request_tokens(
@@ -534,7 +599,9 @@ class GeminiContextCacheManager:
   ) -> int:
     """Estimate token count for the request (or its cacheable prefix).
 
-    This is a rough estimation based on content text length.
+    This is a rough estimation based on the length of the text, function
+    calls, function responses and code each content carries, plus a fixed
+    size for each media item.
 
     Args:
         llm_request: Request to estimate tokens for
@@ -566,8 +633,7 @@ class GeminiContextCacheManager:
       contents = contents[:cache_contents_count]
     for content in contents:
       for part in content.parts or []:
-        if part.text:
-          total_chars += len(part.text)
+        total_chars += _part_character_count(part)
 
     # Rough estimate: 4 characters per token
     return total_chars // 4
@@ -598,8 +664,8 @@ class GeminiContextCacheManager:
 
     full_estimate = self._estimate_request_tokens(llm_request)
     if full_estimate <= 0:
-      # No text to estimate from (e.g. non-text parts); fall back to the
-      # accurate full count rather than incorrectly skipping the cache.
+      # Nothing countable to estimate from; fall back to the accurate full
+      # count rather than incorrectly skipping the cache.
       return full_tokens
 
     prefix_estimate = self._estimate_request_tokens(
@@ -656,8 +722,12 @@ class GeminiContextCacheManager:
         cache_config.tool_config = llm_request.config.tool_config
 
       # Pass through HTTP options (e.g. timeout) from cache config
-      if cache_request_config.create_http_options:
-        cache_config.http_options = cache_request_config.create_http_options
+      cache_http_options = _with_default_api_version(
+          cache_request_config.create_http_options,
+          self._api_version,
+      )
+      if cache_http_options is not None:
+        cache_config.http_options = cache_http_options
 
       span.set_attribute("cache_contents_count", cache_contents_count)
       span.set_attribute("model", model)
@@ -708,7 +778,15 @@ class GeminiContextCacheManager:
     """
     logger.debug("Attempting to delete cache: %s", cache_name)
     try:
-      await self.genai_client.aio.caches.delete(name=cache_name)
+      if self._api_version is not None:
+        await self.genai_client.aio.caches.delete(
+            name=cache_name,
+            config=types.DeleteCachedContentConfig(
+                http_options=types.HttpOptions(api_version=self._api_version)
+            ),
+        )
+      else:
+        await self.genai_client.aio.caches.delete(name=cache_name)
       logger.info("Cache cleaned up: %s", cache_name)
     except Exception as e:
       logger.warning("Failed to cleanup cache %s: %s", cache_name, e)

@@ -29,6 +29,7 @@ if typing.TYPE_CHECKING:
   from ._plugin import OnResult
   from ._types import Fact
   from ._types import FactChunk
+  from ._types import FactScope
   from ._types import GroundingLimits
   from ._types import GroundingResult
   from ._types import GroundingStatus
@@ -38,6 +39,7 @@ _lazy_imports = {
     'CheckGroundingClient': '._check_grounding_client',
     'Fact': '._types',
     'FactChunk': '._types',
+    'FactScope': '._types',
     'GroundingClient': '._plugin',
     'GroundingLimits': '._types',
     'GroundingPlugin': '._plugin',
@@ -50,6 +52,7 @@ __all__ = [
     'CheckGroundingClient',
     'Fact',
     'FactChunk',
+    'FactScope',
     'GroundingClient',
     'GroundingLimits',
     'GroundingPlugin',

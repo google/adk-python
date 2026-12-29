@@ -35,6 +35,7 @@ from unittest.mock import patch
 from a2a.types import AgentCard
 from google.adk.a2a import _compat
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
+from google.adk.a2a.utils._bounded_task_store import _BoundedTaskStore
 from google.adk.a2a.utils.agent_card_builder import AgentCardBuilder
 from google.adk.a2a.utils.agent_to_a2a import to_a2a
 from google.adk.agents.base_agent import BaseAgent
@@ -1006,6 +1007,16 @@ class TestToA2A:
         pass
 
     runner.close.assert_not_awaited()
+
+  async def test_to_a2a_defaults_to_bounded_task_store(self):
+    """Without a task_store, to_a2a serves tasks from the bounded store."""
+    with patch.object(_compat, "attach_a2a_routes_to_app") as mock_attach:
+      app = to_a2a(self.mock_agent, agent_card=_make_minimal_agent_card())
+      async with app.router.lifespan_context(app):
+        pass
+
+    task_store = mock_attach.call_args.kwargs["task_store"]
+    assert isinstance(task_store, _BoundedTaskStore)
 
   # ---------------------------------------------------------------------------
   # Validation (version-agnostic).

@@ -569,13 +569,15 @@ async def test_node_without_history_skips_rewind_pass():
   ])
 
   with mock.patch.object(
-      _rewind_events, '_apply_rewinds', wraps=_rewind_events._apply_rewinds
-  ) as apply_rewinds:
+      _rewind_events,
+      'get_active_events',
+      wraps=_rewind_events.get_active_events,
+  ) as mock_get_active_events:
     child_ctx = await NodeRunner(
         node=_IdleNode(name='n'), parent_ctx=parent_ctx
     ).run()
 
-  apply_rewinds.assert_not_called()
+  mock_get_active_events.assert_not_called()
   assert not child_ctx.resume_inputs
 
 
@@ -609,13 +611,15 @@ async def test_node_with_answered_interrupt_rehydrates_resume_inputs():
   parent_ctx.session.events.extend([interrupt, answer])
 
   with mock.patch.object(
-      _rewind_events, '_apply_rewinds', wraps=_rewind_events._apply_rewinds
-  ) as apply_rewinds:
+      _rewind_events,
+      'get_active_events',
+      wraps=_rewind_events.get_active_events,
+  ) as mock_get_active_events:
     child_ctx = await NodeRunner(
         node=_IdleNode(name='n'), parent_ctx=parent_ctx
     ).run()
 
-  apply_rewinds.assert_called_once()
+  mock_get_active_events.assert_called_once()
   assert child_ctx.resume_inputs == {'fc-1': {'answer': 'yes'}}
 
 

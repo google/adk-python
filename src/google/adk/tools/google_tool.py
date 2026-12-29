@@ -17,7 +17,6 @@ from __future__ import annotations
 import inspect
 from typing import Any
 from typing import Callable
-from typing import Optional
 
 from google.auth.credentials import Credentials
 from pydantic import BaseModel
@@ -44,8 +43,8 @@ class GoogleTool(FunctionTool):
       self,
       func: Callable[..., Any],
       *,
-      credentials_config: Optional[BaseGoogleCredentialsConfig] = None,
-      tool_settings: Optional[BaseModel] = None,
+      credentials_config: BaseGoogleCredentialsConfig | None = None,
+      tool_settings: BaseModel | None = None,
   ):
     """Initialize the Google API tool.
 
@@ -103,7 +102,7 @@ class GoogleTool(FunctionTool):
           "error_details": str(ex),
       }
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("status") == "ERROR":
       return "TOOL_ERROR"
@@ -111,8 +110,8 @@ class GoogleTool(FunctionTool):
 
   async def _run_async_with_credential(
       self,
-      credentials: Optional[Credentials],
-      tool_settings: Optional[BaseModel],
+      credentials: Credentials | None,
+      tool_settings: BaseModel | None,
       args: dict[str, Any],
       tool_context: ToolContext,
   ) -> Any:

@@ -14,15 +14,13 @@
 
 from __future__ import annotations
 
-from typing import Union
-
 from ..agents.llm_agent import LlmAgent
 from ..models.base_llm import BaseLlm
 from .agent_tool import AgentTool
 from .google_search_tool import google_search
 
 
-def create_google_search_agent(model: Union[str, BaseLlm]) -> LlmAgent:
+def create_google_search_agent(model: str | BaseLlm) -> LlmAgent:
   """Create a sub-agent that only uses google_search tool."""
   return LlmAgent(
       name='google_search_agent',

@@ -26,6 +26,7 @@ from ...tools.base_tool import BaseTool
 from ...tools.base_toolset import BaseToolset
 from ...tools.base_toolset import ToolPredicate
 from ...tools.google_tool import GoogleTool
+from ...utils._sync_runner import wrap_async as _wrap_async
 from .config import PubSubToolConfig
 from .pubsub_credentials import PubSubCredentialsConfig
 
@@ -82,7 +83,7 @@ class PubSubToolset(BaseToolset):
     ]
     all_tools = [
         GoogleTool(
-            func=func,
+            func=_wrap_async(func),
             credentials_config=self._credentials_config,
             tool_settings=self._tool_settings,
         )

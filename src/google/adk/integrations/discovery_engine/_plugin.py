@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable
 from collections.abc import Sequence
+from collections.abc import Set
 import logging
 import re
 from typing import Protocol
@@ -26,12 +27,19 @@ from google.genai import types
 from typing_extensions import override
 
 from ...agents.callback_context import CallbackContext
+from ...agents.context import Context
 from ...features import experimental
 from ...features import FeatureName
 from ...models.llm_response import LlmResponse
 from ...plugins.base_plugin import BasePlugin
+from ._fact_store import add_fact
+from ._fact_store import clear_facts as clear_stored_facts
+from ._fact_store import load_facts
+from ._fact_store import remove_fact
+from ._fact_store import StoredFact
 from ._types import Fact
 from ._types import FactChunk
+from ._types import FactScope
 from ._types import GroundingLimits
 from ._types import GroundingResult
 from ._types import GroundingStatus
@@ -99,12 +107,13 @@ class OnResult(Protocol):
 
 @experimental(FeatureName.CHECK_GROUNDING)
 class GroundingPlugin(BasePlugin):
-  """Verifies final model responses against a fixed set of facts.
+  """Verifies final model responses against facts.
 
   For every final text response, the plugin sends the response and the facts
-  to a ``GroundingClient``, then attaches the returned citations to the
-  response as ``grounding_metadata``. A failed check leaves the response
-  unchanged.
+  in scope to a ``GroundingClient``, then attaches the returned citations to
+  the response as ``grounding_metadata``. Facts in scope are the current
+  invocation's turn facts, then the session's facts, then the facts passed at
+  construction. A failed check leaves the response unchanged.
   """
 
   def __init__(
@@ -113,12 +122,14 @@ class GroundingPlugin(BasePlugin):
       client: GroundingClient | None = None,
       facts: Sequence[Fact] = (),
       on_result: OnResult | None = None,
+      agent_names: Set[str] | None = None,
       name: str = 'grounding_plugin',
   ) -> None:
     """Initializes the plugin.
 
-    Facts are fixed here and apply to every session and user the plugin
-    serves, so pass only knowledge shared by all of them.
+    Facts passed here apply to every session and user the plugin serves, so
+    pass only knowledge shared by all of them. Use ``register_fact`` for
+    facts that belong to one session or invocation.
 
     Args:
       client: The grounding backend. Defaults to a ``CheckGroundingClient``
@@ -128,6 +139,9 @@ class GroundingPlugin(BasePlugin):
         later fact with the same ``id`` replaces an earlier one.
       on_result: Optional hook called with each check's result, including
         skipped and failed checks.
+      agent_names: Optional names of the agents whose responses are checked.
+        Defaults to every agent, including sub-agents and agents wrapped in
+        ``AgentTool``.
       name: Name of this plugin instance.
 
     Raises:
@@ -143,6 +157,7 @@ class GroundingPlugin(BasePlugin):
       client = CheckGroundingClient()
     self._client = client
     self._on_result = on_result
+    self._agent_names = None if agent_names is None else frozenset(agent_names)
     limits = client.limits
     by_id = {fact.id: fact for fact in facts}
     self._chunks = tuple(
@@ -156,11 +171,72 @@ class GroundingPlugin(BasePlugin):
           f' ({limits.max_facts}).'
       )
 
+  def register_fact(
+      self,
+      fact: Fact,
+      *,
+      context: Context,
+      scope: FactScope = FactScope.SESSION,
+  ) -> None:
+    """Registers a fact for one session or one invocation.
+
+    The fact is kept in session state, so it applies only to responses in the
+    session or invocation that ``context`` belongs to. When the facts in one
+    scope exceed ``limits.max_facts`` chunks, the oldest are dropped. A fact
+    with the ID of one already in the scope replaces it.
+
+    Args:
+      fact: The fact to register.
+      context: The tool or callback context of the session or invocation.
+      scope: Which responses the fact applies to.
+
+    Raises:
+      ValueError: If the fact needs more chunks than ``limits.max_facts``.
+    """
+    limits = self._client.limits
+    chunks = _to_chunks(fact, limits.max_fact_chars)
+    if len(chunks) > limits.max_facts:
+      raise ValueError(
+          f'Fact needs {len(chunks)} chunks, more than max_facts'
+          f' ({limits.max_facts}).'
+      )
+    stored = StoredFact.from_fact(fact, chunks)
+    add_fact(context.state, scope, stored, limits.max_facts)
+
+  def delete_fact(self, fact_id: str, *, context: Context) -> bool:
+    """Deletes a fact from the session and turn facts of ``context``.
+
+    Facts passed at construction cannot be deleted.
+
+    Args:
+      fact_id: ID of the fact to delete.
+      context: The tool or callback context of the session or invocation.
+
+    Returns:
+      Whether a fact was deleted.
+    """
+    deleted = [remove_fact(context.state, s, fact_id) for s in FactScope]
+    return any(deleted)
+
+  def clear_facts(self, scope: FactScope, *, context: Context) -> None:
+    """Deletes every fact in one scope of ``context``.
+
+    Args:
+      scope: The scope to clear.
+      context: The tool or callback context of the session or invocation.
+    """
+    clear_stored_facts(context.state, scope)
+
   @override
   async def after_model_callback(
       self, *, callback_context: CallbackContext, llm_response: LlmResponse
   ) -> LlmResponse | None:
     """Checks a final text response and attaches its citations."""
+    if (
+        self._agent_names is not None
+        and callback_context.agent_name not in self._agent_names
+    ):
+      return None
     # Streamed partial responses would yield offsets into incomplete text.
     if llm_response.partial or not llm_response.content:
       return None
@@ -177,8 +253,9 @@ class GroundingPlugin(BasePlugin):
     if not answer.strip():
       return None
 
-    if self._chunks:
-      result = await self._check(answer, self._chunks)
+    facts = self._facts_in_scope(callback_context)
+    if facts:
+      result = await self._check(answer, facts)
     else:
       result = GroundingResult(
           status=GroundingStatus.SKIPPED_NO_FACTS, num_facts_evaluated=0
@@ -209,6 +286,38 @@ class GroundingPlugin(BasePlugin):
     if isinstance(replacement, Awaitable):
       replacement = await replacement
     return replacement
+
+  def _facts_in_scope(self, context: Context) -> list[FactChunk]:
+    """Returns turn, then session, then constructor chunks, up to ``max_facts``.
+
+    A chunk registered in more than one scope is sent once.
+    """
+    scoped = [
+        chunk
+        for scope in (FactScope.TURN, FactScope.SESSION)
+        for stored in reversed(load_facts(context.state, scope))
+        for chunk in stored.to_chunks()
+    ]
+    chunks = []
+    seen = set()
+    for chunk in [*scoped, *self._chunks]:
+      key = (
+          chunk.text,
+          chunk.title,
+          chunk.link,
+          tuple(sorted(chunk.attributes.items())),
+      )
+      if key not in seen:
+        seen.add(key)
+        chunks.append(chunk)
+    max_facts = self._client.limits.max_facts
+    if len(chunks) > max_facts:
+      logger.debug(
+          'Sending the first %d of %d fact chunks in scope.',
+          max_facts,
+          len(chunks),
+      )
+    return chunks[:max_facts]
 
   async def _check(
       self, answer: str, facts: Sequence[FactChunk]

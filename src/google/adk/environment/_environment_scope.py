@@ -27,7 +27,13 @@ class EnvironmentScope(str, enum.Enum):
   """
 
   SHARED = "shared"
-  """All runs that use the environment instance share one resource."""
+  """All runs that use the environment instance share one resource.
+
+  When the agent runs as several instances, such as replicas of a server,
+  each instance has its own resource, and a restarted process starts with a
+  new one, unless the environment is given an existing resource, as
+  ``AgentEngineEnvironment`` is through ``sandbox_name``.
+  """
 
   USER = "user"
   """Each user has their own resource, shared by all sessions of the user."""

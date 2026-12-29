@@ -15,8 +15,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
-from typing import Tuple
 
 from authlib.integrations.requests_client import OAuth2Session
 from authlib.oauth2.rfc6749 import OAuth2Token
@@ -36,8 +34,8 @@ _TOKEN_REQUEST_TIMEOUT_SECONDS = 10
 
 
 def _credential_without_client_secret(
-    credential: Optional[AuthCredential],
-) -> Optional[AuthCredential]:
+    credential: AuthCredential | None,
+) -> AuthCredential | None:
   """Returns a copy of credential with the OAuth2 client secret removed.
 
   The client secret identifies the agent's OAuth2 client, not the end user, so
@@ -55,9 +53,9 @@ def _credential_without_client_secret(
 
 def _with_configured_client_secret(
     *,
-    credential: Optional[AuthCredential],
-    raw_credential: Optional[AuthCredential],
-) -> Optional[AuthCredential]:
+    credential: AuthCredential | None,
+    raw_credential: AuthCredential | None,
+) -> AuthCredential | None:
   """Returns credential with the configured OAuth2 client secret restored.
 
   The inverse of `_credential_without_client_secret`: a credential read back
@@ -80,9 +78,9 @@ def _with_configured_client_secret(
 
 def _with_configured_client(
     *,
-    credential: Optional[AuthCredential],
-    raw_credential: Optional[AuthCredential],
-) -> Optional[AuthCredential]:
+    credential: AuthCredential | None,
+    raw_credential: AuthCredential | None,
+) -> AuthCredential | None:
   """Returns credential with the whole configured OAuth2 client restored.
 
   For credentials that came back through the client, which must not be able to
@@ -106,7 +104,7 @@ def _with_configured_client(
 def create_oauth2_session(
     auth_scheme: AuthScheme,
     auth_credential: AuthCredential,
-) -> Tuple[Optional[OAuth2Session], Optional[str]]:
+) -> tuple[OAuth2Session | None, str | None]:
   """Create an OAuth2 session for token operations.
 
   Args:
@@ -209,7 +207,11 @@ def update_credential_with_tokens(
   """
   if auth_credential.oauth2 and tokens:
     auth_credential.oauth2.access_token = tokens.get("access_token")
-    auth_credential.oauth2.refresh_token = tokens.get("refresh_token")
+    # RFC 6749 section 6 leaves issuing a new refresh token optional and
+    # keeps the submitted one valid until one is issued, so a response
+    # without one must not erase the stored token.
+    if tokens.get("refresh_token"):
+      auth_credential.oauth2.refresh_token = tokens.get("refresh_token")
     auth_credential.oauth2.id_token = tokens.get("id_token")
     auth_credential.oauth2.expires_at = (
         int(tokens.get("expires_at")) if tokens.get("expires_at") else None

@@ -38,7 +38,7 @@ from typing_extensions import deprecated
 from typing_extensions import override
 from typing_extensions import TypeAlias
 
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..events.event import Event
 from ..events.event_actions import EventActions
 from ..utils._callback_pipeline import _normalize_callbacks
@@ -91,7 +91,7 @@ def _agent_state_key(ctx: Any, agent_name: str) -> str:
   if (
       isinstance(node_path, str)
       and node_path
-      and _NodePathBuilder.from_string(node_path).node_name == agent_name
+      and NodePathBuilder.from_string(node_path).node_name == agent_name
   ):
     return node_path
   return agent_name
@@ -196,7 +196,8 @@ class BaseAgent(BaseNode, abc.ABC):
   Returns:
     Optional[types.Content]: The content to return to the user.
       When the content is truthy, the agent run will be skipped and the
-      provided content will be returned to user.
+      provided content will be returned to user. Setting event actions such
+      as escalate without returning content does not skip the agent run.
   """
   after_agent_callback: AfterAgentCallback | None = None
   """Callback or list of callbacks to be invoked after the agent run.
@@ -470,8 +471,7 @@ class BaseAgent(BaseNode, abc.ABC):
 
     # The scope is entered out here rather than inside `_run`, so that its
     # span is not opened and closed by whoever happens to drive the generator,
-    # and `stream_in_scope` attaches it only while `_run` is actually running
-    # (b/485899016).
+    # and `stream_in_scope` attaches it only while `_run` is actually running.
     async with _instrumentation.record_agent_invocation(ctx, self) as scope:
       async with Aclosing(
           _instrumentation.stream_in_scope(scope.otel_context, _run())
@@ -596,8 +596,8 @@ class BaseAgent(BaseNode, abc.ABC):
       end_invocation_on_content: Whether returned content ends the invocation.
 
     Returns:
-      Optional[Event]: an event if a callback provides content or changed state
-        or artifacts.
+      Optional[Event]: an event if a callback provides content or changes
+        event actions.
     """
     callback_context = CallbackContext(ctx)
 
@@ -634,15 +634,15 @@ class BaseAgent(BaseNode, abc.ABC):
         ctx.end_invocation = True
       return ret_event
 
-    if (
-        callback_context.state.has_delta()
-        or callback_context._event_actions.artifact_delta
-    ):
+    # Accessing actions also flushes nested state writes into the state delta.
+    # Action fields default to None, so setting one even to False emits.
+    actions = callback_context.actions
+    if actions != EventActions():
       return Event(
           invocation_id=ctx.invocation_id,
           author=self.name,
           branch=ctx.branch,
-          actions=callback_context._event_actions,
+          actions=actions,
       )
 
     return None
@@ -656,8 +656,8 @@ class BaseAgent(BaseNode, abc.ABC):
       ctx: InvocationContext, the invocation context for this agent.
 
     Returns:
-      Optional[Event]: an event if a callback provides content or changed state
-        or artifacts.
+      Optional[Event]: an event if a callback provides content or changes
+        event actions.
     """
     return await self._handle_agent_callbacks(
         ctx,
@@ -677,8 +677,8 @@ class BaseAgent(BaseNode, abc.ABC):
         agent.
 
     Returns:
-      Optional[Event]: an event if a callback provides content or changed state
-        or artifacts.
+      Optional[Event]: an event if a callback provides content or changes
+        event actions.
     """
     return await self._handle_agent_callbacks(
         invocation_context,

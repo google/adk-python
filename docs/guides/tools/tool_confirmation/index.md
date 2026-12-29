@@ -264,6 +264,37 @@ the confirmation request as a point where the invocation pauses, and the
 decision resumes the same invocation. The [App guide](../../apps/app/index.md)
 describes that option.
 
+## Who may approve
+
+ADK treats a function response named `adk_request_confirmation` as the
+decision on a pending call: `confirmed: true` approves it and
+`confirmed: false` rejects it. ADK reads that response only from the last
+user-authored event in the session; if that event carries one, ADK parses the
+confirmation fields from it (`confirmed`, `hint`, `payload`), and responses in
+earlier user events are not read. There is no check on *who* that user is:
+anyone who can send a function response on the session can approve or reject
+a pending call.
+
+### Approver identity is not in scope
+
+ADK does not carry approver identity. The `ToolConfirmation` response accepts
+only `hint`, `confirmed`, and `payload` — there is no `approver` field, and
+ADK does not validate who sent the decision. The deployer is the approval
+boundary: your application, or the identity layer in front of it, must
+authenticate callers before it sends a decision into the session.
+
+This is reinforced by `ToolCallIntegrityPlugin`: confirmation answers are not
+stamped, so anyone who can write to the session store directly can approve or
+reject a pending call. See the
+[ToolCallIntegrityPlugin guide](../../plugins/tool_call_integrity_plugin/index.md)
+for details.
+
+### Before-tool callbacks skip the gate
+
+When a plugin's or agent's `before_tool_callback` returns a dict, ADK uses it
+as the tool's response and skips both the confirmation gate and the tool's
+execution. Callbacks are developer code, so treat their authors as trusted.
+
 ## Limitations
 
 The following limits apply to tool confirmation today:

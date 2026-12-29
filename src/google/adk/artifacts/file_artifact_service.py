@@ -20,6 +20,7 @@ from pathlib import Path
 from pathlib import PurePosixPath
 from pathlib import PureWindowsPath
 import shutil
+import sys
 import tempfile
 from typing import Any
 
@@ -134,6 +135,70 @@ _METADATA_FILENAME = "metadata.json"
 # first, which makes the parent look like an artifact to directory
 # discovery and hides the real one. Callers may not use the name.
 _VERSIONS_DIRNAME = "versions"
+
+
+_IS_WINDOWS = os.name == "nt"
+
+# Characters Win32 does not allow in a file or directory name. Path separators
+# are left out: filenames may be nested.
+_WINDOWS_INVALID_NAME_CHARS = frozenset('<>:"|?*') | frozenset(
+    chr(code) for code in range(1, 32)
+)
+
+
+# Device names Win32 reserves. A path component that is one of these (in any
+# casing, with or without an extension) opens the device instead of a file.
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    ["con", "prn", "aux", "nul"]
+    + [f"com{i}" for i in range(1, 10)]
+    + [f"lpt{i}" for i in range(1, 10)]
+)
+
+
+def _check_storable_on_windows(value: str, field_name: str) -> None:
+  """Rejects a value Windows cannot store as-is, on Windows only.
+
+  On Windows such a value either fails deep inside `mkdir` with a bare
+  `OSError` (for example `WinError 123`), which callers such as the API server
+  report as an internal error, or is silently stored under another name:
+  Win32 drops trailing dots and spaces from each path component, so `notes.`
+  and `notes` (or user ids `alice.` and `alice`) share one directory. Raising
+  `InputValidationError` up front names the problem instead. Other platforms
+  store these values as given, so nothing changes there.
+
+  Args:
+    value: An app name, user id, session id or artifact filename.
+    field_name: Human-readable name used in the error message.
+
+  Raises:
+    InputValidationError: If running on Windows and `value` contains a
+      character Windows does not allow in file names, or a path component
+      that ends in a dot or space or is a reserved device name.
+  """
+  if not _IS_WINDOWS:
+    return
+  invalid = sorted(set(value) & _WINDOWS_INVALID_NAME_CHARS)
+  if invalid:
+    raise InputValidationError(
+        f"{field_name} {value!r} cannot be stored by FileArtifactService on"
+        f" Windows: it contains {''.join(invalid)!r}, which Windows does not"
+        " allow in file names."
+    )
+  for component in value.replace("\\", "/").split("/"):
+    if component in ("", "."):
+      continue
+    if component.endswith((".", " ")):
+      raise InputValidationError(
+          f"{field_name} {value!r} cannot be stored by FileArtifactService on"
+          f" Windows: the part {component!r} ends in a dot or space, which"
+          " Windows drops, so it would be stored under another name."
+      )
+    device = component.partition(".")[0].rstrip(" ").casefold()
+    if device in _WINDOWS_RESERVED_DEVICE_NAMES:
+      raise InputValidationError(
+          f"{field_name} {value!r} cannot be stored by FileArtifactService on"
+          f" Windows: {component!r} is a reserved device name."
+      )
 
 
 def _is_reserved_artifact_name(name: str) -> bool:
@@ -355,6 +420,12 @@ class FileArtifactVersion(ArtifactVersion):
           "User-facing filename from inline_data.display_name when persisted."
       ),
   )
+  file_uri: str | None = Field(
+      default=None,
+      description=(
+          "External or artifact:// URI stored for a file_data artifact."
+      ),
+  )
 
 
 class FileArtifactService(BaseArtifactService):
@@ -487,7 +558,10 @@ class FileArtifactService(BaseArtifactService):
     computed scope root; absolute paths or inputs that traverse outside that
     root (for example ``"../../secret.txt"``) raise ``ValueError``. The final
     name ``metadata.json`` and any ``versions`` path component are reserved for
-    the service's storage layout and are rejected in any casing.
+    the service's storage layout and are rejected in any casing. On Windows,
+    an app name, user id, filename, or (for session-scoped artifacts) session
+    id containing a character Windows does not allow in file names (such as
+    ``:`` or ``|``) raises ``InputValidationError``.
     """
     return await asyncio.to_thread(
         self._save_artifact_sync,
@@ -535,6 +609,18 @@ class FileArtifactService(BaseArtifactService):
           f" not contain a {_VERSIONS_DIRNAME!r} component (in any casing)"
           " because that directory stores artifact versions."
       )
+    # Also write-only: on Windows, reads, listings and deletes of such names
+    # find nothing rather than failing. Runs after the checks above so their
+    # more specific errors (drive-qualified, empty, ...) still win.
+    _check_storable_on_windows(app_name, "app_name")
+    _check_storable_on_windows(user_id, "user_id")
+    if session_id is not None and not _file_has_user_namespace(filename):
+      _check_storable_on_windows(session_id, "session_id")
+    # Checked before `resolve()`, which on Windows drops the trailing dots and
+    # spaces this check looks for whenever the trimmed path already exists.
+    _check_storable_on_windows(
+        _strip_user_namespace(filename).strip(), "filename"
+    )
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
     next_version, staging_dir, version_dir = _reserve_version_dir(artifact_dir)
@@ -548,6 +634,7 @@ class FileArtifactService(BaseArtifactService):
     # any failure discards the whole staging directory instead of publishing it.
     try:
       display_name: str | None = None
+      file_uri: str | None = None
       if artifact.inline_data:
         data = artifact.inline_data.data
         if data is None:
@@ -562,9 +649,28 @@ class FileArtifactService(BaseArtifactService):
       elif artifact.text is not None:
         content_path.write_bytes(artifact.text.encode("utf-8"))
         mime_type = None
+      elif (file_data := artifact.file_data) is not None:
+        if not file_data.file_uri:
+          raise InputValidationError("Artifact file_data must have a file_uri.")
+        if artifact_util.is_artifact_ref(artifact):
+          parsed_uri = artifact_util.parse_artifact_uri(file_data.file_uri)
+          if not parsed_uri:
+            raise InputValidationError(
+                f"Invalid artifact reference URI: {file_data.file_uri}"
+            )
+          artifact_util.validate_artifact_reference_scope(
+              app_name=app_name,
+              user_id=user_id,
+              session_id=session_id,
+              parsed_uri=parsed_uri,
+          )
+        content_path.write_bytes(b"")
+        mime_type = file_data.mime_type
+        display_name = file_data.display_name
+        file_uri = file_data.file_uri
       else:
         raise InputValidationError(
-            "Artifact must have either inline_data or text content."
+            "Artifact must have inline_data, text, or file_data content."
         )
 
       canonical_uri = _canonical_uri(artifact_dir, next_version)
@@ -576,6 +682,7 @@ class FileArtifactService(BaseArtifactService):
           canonical_uri=canonical_uri,
           custom_metadata=custom_metadata,
           display_name=display_name,
+          file_uri=file_uri,
       )
       os.replace(staging_dir, version_dir)
     except BaseException:
@@ -616,6 +723,8 @@ class FileArtifactService(BaseArtifactService):
       filename: str,
       session_id: str | None,
       version: int | None,
+      *,
+      max_depth: int = artifact_util._MAX_ARTIFACT_REFERENCE_DEPTH,
   ) -> types.Part | None:
     """Loads an artifact from disk."""
     artifact_dir, _ = self._artifact_dir(
@@ -647,6 +756,32 @@ class FileArtifactService(BaseArtifactService):
     # the artifact tree and is therefore attacker-influenced input, so honoring
     # a `canonical_uri` from it would turn this into an arbitrary file read.
     content_path = version_dir / stored_filename
+
+    if metadata and metadata.file_uri:
+      file_uri = metadata.file_uri
+      if file_uri.startswith("artifact://"):
+        parsed_uri = artifact_util.resolve_artifact_reference(
+            file_uri=file_uri,
+            app_name=app_name,
+            user_id=user_id,
+            session_id=session_id,
+            remaining_depth=max_depth,
+        )
+        return self._load_artifact_sync(
+            app_name=parsed_uri.app_name,
+            user_id=parsed_uri.user_id,
+            filename=parsed_uri.filename,
+            session_id=parsed_uri.session_id,
+            version=parsed_uri.version,
+            max_depth=max_depth - 1,
+        )
+      return types.Part(
+          file_data=types.FileData(
+              file_uri=file_uri,
+              mime_type=mime_type,
+              display_name=metadata.display_name,
+          )
+      )
 
     # Read without a preceding `exists()` check. A separate `delete_artifact`
     # can unlink the payload between the check and the read, and reacting to
@@ -764,10 +899,26 @@ class FileArtifactService(BaseArtifactService):
     versions_dir = _versions_dir(artifact_dir)
     if not versions_dir.exists():
       return
+
+    def on_remove_error(
+        _function: object, _path: object, error: BaseException
+    ) -> None:
+      # Concurrent deleters may remove entries at any level of the tree.
+      if not isinstance(error, FileNotFoundError):
+        raise error
+
     # Only this artifact's own versions go. Its directory may also be the
     # parent of a nested artifact ("doc" vs "doc/nested"), so it is pruned
     # separately and only if nothing is left under it.
-    shutil.rmtree(versions_dir)
+    if sys.version_info >= (3, 12):
+      shutil.rmtree(versions_dir, onexc=on_remove_error)
+    else:
+      shutil.rmtree(
+          versions_dir,
+          onerror=lambda function, path, exc_info: on_remove_error(
+              function, path, exc_info[1]
+          ),
+      )
     scope_root = self._scope_root(
         self._base_root(app_name, user_id), session_id, filename
     )
@@ -914,6 +1065,7 @@ def _write_metadata(
     canonical_uri: str,
     custom_metadata: dict[str, Any] | None,
     display_name: str | None = None,
+    file_uri: str | None = None,
 ) -> None:
   """Persists metadata describing an artifact version."""
   metadata = FileArtifactVersion(
@@ -922,6 +1074,7 @@ def _write_metadata(
       canonical_uri=canonical_uri,
       version=version,
       display_name=display_name,
+      file_uri=file_uri,
       # Persist caller supplied metadata for feature parity with other
       # artifact services (e.g. GCS).
       custom_metadata=dict(custom_metadata or {}),

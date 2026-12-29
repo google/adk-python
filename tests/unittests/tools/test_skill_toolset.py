@@ -37,6 +37,7 @@ from google.adk.environment import ExecutionResult
 from google.adk.environment import LocalEnvironment
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.models import _transient_user_content
 from google.adk.models import llm_request as llm_request_model
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.skills import models
@@ -675,6 +676,61 @@ async def test_load_resource_process_llm_request_binary(
   )
   assert injected_content.parts[1].inline_data.data == fake_content
   assert injected_content.parts[1].inline_data.mime_type == expected_mime
+
+
+@pytest.mark.asyncio
+async def test_load_resource_process_llm_request_binary_after_another_tool_appended(
+    mock_skill1,
+    tool_context_instance,
+):
+  """The binary resource is still attached after another tool appended content."""
+  toolset = skill_toolset.SkillToolset([mock_skill1])
+  tool = skill_toolset.LoadSkillResourceTool(toolset)
+
+  part = types.Part.from_function_response(
+      name=tool.name,
+      response={
+          "skill_name": "skill1",
+          "file_path": "references/doc.pdf",
+          "status": (
+              "Binary file detected. The content has been injected into the"
+              " conversation history for you to analyze."
+          ),
+      },
+  )
+  llm_req = llm_request_model.LlmRequest(
+      contents=[types.Content(role="user", parts=[part])]
+  )
+  _transient_user_content.append_tool_content(
+      llm_req,
+      types.Content(
+          role="user",
+          parts=[
+              types.Part.from_text(text="Artifact a.pdf is:"),
+              types.Part.from_text(text="artifact body"),
+          ],
+      ),
+  )
+
+  await tool.process_llm_request(
+      tool_context=tool_context_instance, llm_request=llm_req
+  )
+
+  assert len(llm_req.contents) == 3
+  injected_content = llm_req.contents[-1]
+  assert injected_content.role == "user"
+  assert (
+      injected_content.parts[0].text
+      == "The content of binary file 'references/doc.pdf' is:"
+  )
+  assert injected_content.parts[1].inline_data.data == b"fake pdf content"
+  assert injected_content.parts[1].inline_data.mime_type == "application/pdf"
+  assert _transient_user_content.is_tool_appended_content(
+      llm_req, injected_content
+  )
+  assert not _transient_user_content.is_transient_user_content(
+      llm_req, injected_content
+  )
 
 
 @pytest.mark.asyncio

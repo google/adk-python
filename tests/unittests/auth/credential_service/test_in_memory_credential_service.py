@@ -345,3 +345,32 @@ class TestInMemoryCredentialService:
     # Verify first user still has the credential
     result = await credential_service.load_credential(auth_config, context1)
     assert result is not None
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("cleared_key", [None, ""])
+  async def test_load_credential_with_empty_credential_key(
+      self, credential_service, auth_config, callback_context, cleared_key
+  ):
+    """Loading with a cleared credential key returns None even if present."""
+    bucket = credential_service._get_bucket_for_current_context(
+        callback_context
+    )
+    bucket[cleared_key] = auth_config.exchanged_auth_credential
+    auth_config.credential_key = cleared_key
+
+    result = await credential_service.load_credential(
+        auth_config, callback_context
+    )
+    assert result is None
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("cleared_key", [None, ""])
+  async def test_save_credential_with_cleared_credential_key_raises(
+      self, credential_service, auth_config, callback_context, cleared_key
+  ):
+    """A credential key cleared after construction is rejected on save."""
+    auth_config.credential_key = cleared_key
+
+    with pytest.raises(ValueError, match="credential_key is empty"):
+      await credential_service.save_credential(auth_config, callback_context)
+    assert credential_service._credentials == {}

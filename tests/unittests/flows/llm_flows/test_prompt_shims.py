@@ -31,12 +31,12 @@ def test_instructions_shim_reexports():
   )
   assert (
       instructions._label_dynamic_instruction
-      is prompt_instructions._label_dynamic_instruction
+      is prompt_instructions.label_dynamic_instruction
   )
   assert (
-      instructions._INSTRUCTION_BEGIN is prompt_instructions._INSTRUCTION_BEGIN
+      instructions._INSTRUCTION_BEGIN is prompt_instructions.INSTRUCTION_BEGIN
   )
-  assert instructions._INSTRUCTION_END is prompt_instructions._INSTRUCTION_END
+  assert instructions._INSTRUCTION_END is prompt_instructions.INSTRUCTION_END
   assert (
       instructions._process_agent_instruction
       is prompt_instructions._process_agent_instruction

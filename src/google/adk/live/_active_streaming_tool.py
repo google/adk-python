@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
-from typing import Optional
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -35,8 +34,8 @@ class ActiveStreamingTool(BaseModel):
   )
   """The pydantic model config."""
 
-  task: Optional[asyncio.Task[Any]] = None
+  task: asyncio.Task[Any] | None = None
   """The active task of this streaming tool."""
 
-  stream: Optional[LiveRequestQueue] = None
+  stream: LiveRequestQueue | None = None
   """The active (input) streams of this streaming tool."""

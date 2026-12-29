@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 from typing import cast
-from typing import Optional
 from typing import Protocol
 
 from llama_index.core import SimpleDirectoryReader
@@ -70,7 +69,7 @@ class FilesRetrieval(LlamaIndexRetrieval):
       name: str,
       description: str,
       input_dir: str,
-      embedding_model: Optional[BaseEmbedding] = None,
+      embedding_model: BaseEmbedding | None = None,
   ):
     """Initialize FilesRetrieval with optional embedding model.
 

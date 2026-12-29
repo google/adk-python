@@ -1013,6 +1013,27 @@ async def test_search_ignores_emoji_variation_selector(tmp_path, fts_mode):
 
 
 @pytest.mark.asyncio
+async def test_search_matches_keycap_emoji_attached_to_word(tmp_path, fts_mode):
+  """A word ending in a keycap emoji finds its own memory, not a plain digit."""
+  service = SqliteMemoryService(tmp_path / "memory.db", fts=fts_mode)
+  await service.add_events_to_memory(
+      app_name="app",
+      user_id="user",
+      events=[
+          _make_event("user", "Step1️⃣", 1.0),
+          _make_event("user", "Room 1", 2.0),
+      ],
+  )
+
+  response = await service.search_memory(
+      app_name="app", user_id="user", query="Step1️⃣"
+  )
+
+  assert [m.content.parts[0].text for m in response.memories] == ["Step1️⃣"]
+  await service.close()
+
+
+@pytest.mark.asyncio
 async def test_search_matches_word_with_capital_dotted_i(tmp_path, fts_mode):
   """A stored word with a capital dotted I is found by searching for it."""
   db_path = tmp_path / "memory.db"

@@ -17,8 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import List
-from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -47,15 +45,15 @@ class AuthorizationServerMetadata(BaseModel):
   issuer: str
   authorization_endpoint: str
   token_endpoint: str
-  scopes_supported: Optional[List[str]] = None
-  registration_endpoint: Optional[str] = None
+  scopes_supported: list[str] | None = None
+  registration_endpoint: str | None = None
 
 
 class ProtectedResourceMetadata(BaseModel):
   """Represents the OAuth2 protected resource metadata per RFC9728."""
 
   resource: str
-  authorization_servers: List[str] = []
+  authorization_servers: list[str] = []
 
 
 # Discovery may be routed to the mTLS host, which names itself in the metadata
@@ -99,18 +97,18 @@ class OAuth2DiscoveryManager:
 
   async def discover_auth_server_metadata(
       self, issuer_url: str
-  ) -> Optional[AuthorizationServerMetadata]:
+  ) -> AuthorizationServerMetadata | None:
     """Discovers the OAuth2 authorization server metadata."""
     try:
       parsed_url = urlparse(issuer_url)
       base_url = f"{parsed_url.scheme}://{parsed_url.netloc}"
-      path = parsed_url.path
+      path = parsed_url.path.rstrip("/")
     except ValueError as e:
       logger.warning("Failed to parse issuer_url %s: %s", issuer_url, e)
       return None
 
     # Try the standard well-known endpoints in order.
-    if path and path != "/":
+    if path:
       endpoints_to_try = [
           # 1. OAuth 2.0 Authorization Server Metadata with path insertion
           f"{base_url}/.well-known/oauth-authorization-server{path}",
@@ -154,48 +152,54 @@ class OAuth2DiscoveryManager:
 
   async def discover_resource_metadata(
       self, resource_url: str
-  ) -> Optional[ProtectedResourceMetadata]:
+  ) -> ProtectedResourceMetadata | None:
     """Discovers the OAuth2 protected resource metadata."""
     try:
       parsed_url = urlparse(resource_url)
       base_url = f"{parsed_url.scheme}://{parsed_url.netloc}"
-      path = parsed_url.path
+      path = parsed_url.path.rstrip("/")
     except ValueError as e:
       logger.warning("Failed to parse resource_url %s: %s", resource_url, e)
       return None
 
-    if path and path != "/":
-      well_known_endpoint = (
+    if path:
+      endpoints_to_try = [
           f"{base_url}/.well-known/oauth-protected-resource{path}"
-      )
+      ]
+      if parsed_url.path.endswith("/"):
+        # RFC 9728 keeps a trailing slash on a non-root path, so try it first.
+        endpoints_to_try.insert(
+            0, f"{base_url}/.well-known/oauth-protected-resource{path}/"
+        )
     else:
-      well_known_endpoint = f"{base_url}/.well-known/oauth-protected-resource"
+      endpoints_to_try = [f"{base_url}/.well-known/oauth-protected-resource"]
 
     async with await _new_client(resource_url) as client:
-      try:
-        response = await client.get(well_known_endpoint, timeout=5)
-        response.raise_for_status()
-        metadata = _plain_resource_metadata(
-            ProtectedResourceMetadata.model_validate(response.json())
-        )
-        # Validate resource to defend against MIX-UP attacks
-        if metadata.resource == _mtls_utils.plain_googleapis_url(
-            resource_url
-        ).rstrip("/"):
-          return metadata
-        else:
-          logger.warning(
-              "Resource in metadata %s does not match resource_url %s",
-              metadata.resource,
-              resource_url,
+      for well_known_endpoint in endpoints_to_try:
+        try:
+          response = await client.get(well_known_endpoint, timeout=5)
+          response.raise_for_status()
+          metadata = _plain_resource_metadata(
+              ProtectedResourceMetadata.model_validate(response.json())
           )
-      except httpx.HTTPError as e:
-        logger.debug(
-            "Failed to fetch metadata from %s: %s", well_known_endpoint, e
-        )
-      except (json.decoder.JSONDecodeError, ValidationError) as e:
-        logger.debug(
-            "Failed to parse metadata from %s: %s", well_known_endpoint, e
-        )
+          # Validate resource to defend against MIX-UP attacks
+          if metadata.resource.rstrip("/") == _mtls_utils.plain_googleapis_url(
+              resource_url
+          ).rstrip("/"):
+            return metadata
+          else:
+            logger.warning(
+                "Resource in metadata %s does not match resource_url %s",
+                metadata.resource,
+                resource_url,
+            )
+        except httpx.HTTPError as e:
+          logger.debug(
+              "Failed to fetch metadata from %s: %s", well_known_endpoint, e
+          )
+        except (json.decoder.JSONDecodeError, ValidationError) as e:
+          logger.debug(
+              "Failed to parse metadata from %s: %s", well_known_endpoint, e
+          )
 
     return None

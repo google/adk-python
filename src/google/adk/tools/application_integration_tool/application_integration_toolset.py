@@ -17,8 +17,6 @@ from __future__ import annotations
 import logging
 from typing import Any
 from typing import cast
-from typing import List
-from typing import Optional
 
 from fastapi.openapi.models import HTTPBearer
 from typing_extensions import override
@@ -246,8 +244,8 @@ class ApplicationIntegrationToolset(BaseToolset):
       operation = cast(
           str, getattr(open_api_operation.operation, "x-operation")
       )
-      entity: Optional[str] = None
-      action: Optional[str] = None
+      entity: str | None = None
+      action: str | None = None
       if hasattr(open_api_operation.operation, "x-entity"):
         entity = cast(str, getattr(open_api_operation.operation, "x-entity"))
       elif hasattr(open_api_operation.operation, "x-action"):
@@ -323,11 +321,10 @@ class ApplicationIntegrationToolset(BaseToolset):
     )
 
   @override
-  # typing.List rather than list, so the released annotation is unchanged.
   async def get_tools(
       self,
       readonly_context: ReadonlyContext | None = None,
-  ) -> List[BaseTool]:
+  ) -> list[BaseTool]:
     if self._openapi_toolset is not None:
       # A new list, because list is invariant and the toolset hands back the
       # narrower list[RestApiTool].

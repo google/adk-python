@@ -21,7 +21,13 @@ hierarchical dynamic execution branch paths.
 from __future__ import annotations
 
 from google.adk.events._branch_path import _BranchPath
+from google.adk.events._branch_path import BranchPath
 import pytest
+
+
+def test_legacy_private_alias_references_branch_path() -> None:
+  """Temporary `_BranchPath` alias stays identical to `BranchPath`."""
+  assert _BranchPath is BranchPath
 
 
 def test_from_string_with_empty_string_returns_empty_path():

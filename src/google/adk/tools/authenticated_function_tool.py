@@ -18,8 +18,6 @@ import inspect
 import logging
 from typing import Any
 from typing import Callable
-from typing import Optional
-from typing import Union
 
 from typing_extensions import override
 
@@ -43,8 +41,8 @@ class AuthenticatedFunctionTool(FunctionTool):
       self,
       *,
       func: Callable[..., Any],
-      auth_config: Optional[AuthConfig] = None,
-      response_for_auth_required: Optional[Union[dict[str, Any], str]] = None,
+      auth_config: AuthConfig | None = None,
+      response_for_auth_required: dict[str, Any] | str | None = None,
   ):
     """Initializes the AuthenticatedFunctionTool.
 
@@ -63,7 +61,7 @@ class AuthenticatedFunctionTool(FunctionTool):
     super().__init__(func=func)
     self._ignore_params.append("credential")
 
-    self._credentials_manager: Optional[CredentialManager]
+    self._credentials_manager: CredentialManager | None
     if auth_config and auth_config.auth_scheme:
       self._credentials_manager = CredentialManager(auth_config=auth_config)
     else:
@@ -97,7 +95,7 @@ class AuthenticatedFunctionTool(FunctionTool):
       *,
       args: dict[str, Any],
       tool_context: ToolContext,
-      credential: Optional[AuthCredential],
+      credential: AuthCredential | None,
   ) -> Any:
     args_to_call = args.copy()
     signature = inspect.signature(self.func)

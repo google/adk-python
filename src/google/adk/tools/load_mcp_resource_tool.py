@@ -23,9 +23,12 @@ from typing import TYPE_CHECKING
 from google.genai import types
 from typing_extensions import override
 
+from . import _confirmation_utils
 from ..features import FeatureName
 from ..features import is_feature_enabled
+from ..models._transient_user_content import append_tool_content as _append_tool_content
 from ..models.llm_request import LlmRequest
+from ._function_response_utils import find_function_responses as _find_function_responses
 from .base_tool import BaseTool
 
 if TYPE_CHECKING:
@@ -47,6 +50,16 @@ class LoadMcpResourceTool(BaseTool):
 NOTE: Call when you need access to resources.""",
     )
     self._mcp_toolset = mcp_toolset
+
+  @override
+  async def check_require_confirmation(
+      self, args: dict[str, Any], tool_context: ToolContext
+  ) -> bool:
+    return await _confirmation_utils.check_require_confirmation(
+        self._mcp_toolset.require_confirmation,
+        args=args,
+        tool_context=tool_context,
+    )
 
   def _get_declaration(self) -> types.FunctionDeclaration | None:
     if is_feature_enabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL):
@@ -125,36 +138,36 @@ before answering questions related to the resources.
       logger.warning("Failed to list MCP resources: %s", e)
 
     # Attach content
-    if llm_request.contents and llm_request.contents[-1].parts:
-      for part in llm_request.contents[-1].parts:
-        function_response = part.function_response
-        if function_response and function_response.name == self.name:
-          response = function_response.response or {}
-          resource_names = response.get("resource_names", [])
-          for resource_name in resource_names:
-            try:
-              contents = await self._mcp_toolset.read_resource(
-                  resource_name, readonly_context=tool_context
-              )
+    for function_response in _find_function_responses(
+        llm_request, name=self.name
+    ):
+      response = function_response.response or {}
+      resource_names = response.get("resource_names", [])
+      for resource_name in resource_names:
+        try:
+          contents = await self._mcp_toolset.read_resource(
+              resource_name, readonly_context=tool_context
+          )
 
-              for content in contents:
-                part = self._mcp_content_to_part(content, resource_name)
-                llm_request.contents.append(
-                    types.Content(
-                        role="user",
-                        parts=[
-                            types.Part.from_text(
-                                text=f"Resource {resource_name} is:"
-                            ),
-                            part,
-                        ],
-                    )
-                )
-            except Exception as e:
-              logger.warning(
-                  "Failed to read MCP resource '%s': %s", resource_name, e
-              )
-              continue
+          for content in contents:
+            part = self._mcp_content_to_part(content, resource_name)
+            _append_tool_content(
+                llm_request,
+                types.Content(
+                    role="user",
+                    parts=[
+                        types.Part.from_text(
+                            text=f"Resource {resource_name} is:"
+                        ),
+                        part,
+                    ],
+                ),
+            )
+        except Exception as e:
+          logger.warning(
+              "Failed to read MCP resource '%s': %s", resource_name, e
+          )
+          continue
 
   def _mcp_content_to_part(
       self, content: Any, resource_name: str

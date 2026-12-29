@@ -35,7 +35,6 @@ import secrets
 import shlex as _shlex
 from typing import Any
 from typing import cast
-from typing import Optional
 from typing import Sequence
 from typing import TYPE_CHECKING
 import warnings
@@ -48,6 +47,7 @@ from ..code_executors.base_code_executor import BaseCodeExecutor
 from ..code_executors.code_execution_utils import CodeExecutionInput
 from ..features import FeatureName
 from ..features import is_feature_enabled
+from ..models._transient_user_content import append_tool_content as _append_tool_content
 from ..skills import models
 from ..skills import prompt
 from ..skills import SkillRegistry
@@ -55,6 +55,7 @@ from ..skills._utils import _validate_relative_resource_path
 from ..telemetry import _hallucination
 from ..telemetry import _instrumentation
 from ..utils import instructions_utils
+from ._function_response_utils import find_function_responses as _find_function_responses
 from .base_tool import BaseTool
 from .base_toolset import BaseToolset
 from .base_toolset import ToolPredicate
@@ -771,7 +772,7 @@ class ListSkillsTool(BaseTool):
 
   TOOL_NAME = _LIST_SKILLS_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     super().__init__(
         name=self.TOOL_NAME,
         description=(
@@ -802,7 +803,7 @@ class SearchSkillsTool(BaseTool):
 
   TOOL_NAME = _SEARCH_SKILLS_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     if not toolset._registry:
       raise ValueError("SearchSkillsTool requires a configured skill registry.")
     description = toolset._registry.search_tool_description() or (
@@ -877,7 +878,7 @@ class LoadSkillTool(BaseTool):
 
   TOOL_NAME = _LOAD_SKILL_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     super().__init__(
         name=self.TOOL_NAME,
         description="Loads the SKILL.md instructions for a given skill.",
@@ -969,7 +970,7 @@ class LoadSkillTool(BaseTool):
       )
     return result
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       error_code = response.get("error_code")
@@ -995,7 +996,7 @@ class UnloadSkillTool(BaseTool):
 
   TOOL_NAME = _UNLOAD_SKILL_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     super().__init__(
         name=self.TOOL_NAME,
         description=(
@@ -1055,7 +1056,7 @@ class UnloadSkillTool(BaseTool):
         "active_skills": self._toolset.list_active_skills(tool_context),
     }
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       error_code = response.get("error_code")
@@ -1068,7 +1069,7 @@ class LoadSkillResourceTool(BaseTool):
 
   TOOL_NAME = _LOAD_SKILL_RESOURCE_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     super().__init__(
         name=self.TOOL_NAME,
         description=(
@@ -1208,7 +1209,7 @@ class LoadSkillResourceTool(BaseTool):
         "content": content,
     }
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       error_code = response.get("error_code")
@@ -1224,15 +1225,10 @@ class LoadSkillResourceTool(BaseTool):
         tool_context=tool_context, llm_request=llm_request
     )
 
-    if not llm_request.contents:
-      return
-
-    # Check for LoadSkillResource calls on binary files in the last turn
-    for part in llm_request.contents[-1].parts:
-      if not part.function_response or part.function_response.name != self.name:
-        continue
-
-      response = part.function_response.response or {}
+    for function_response in _find_function_responses(
+        llm_request, name=self.name
+    ):
+      response = function_response.response or {}
       if response.get("status") != _BINARY_FILE_DETECTED_MSG:
         continue
 
@@ -1274,8 +1270,8 @@ class LoadSkillResourceTool(BaseTool):
       if not mime_type:
         mime_type = "application/octet-stream"
 
-      # Append binary content to llm_request
-      llm_request.contents.append(
+      _append_tool_content(
+          llm_request,
           types.Content(
               role="user",
               parts=[
@@ -1289,7 +1285,7 @@ class LoadSkillResourceTool(BaseTool):
                       )
                   ),
               ],
-          )
+          ),
       )
 
 
@@ -1543,8 +1539,8 @@ _materialize_and_run()
 
       stdout = result.stdout
       stderr = result.stderr
-      generated_files = []
-      skipped_files = []
+      generated_files: list[dict[str, Any]] = []
+      skipped_files: list[str] = []
 
       # The status the script exited with, or None when nothing reported one.
       rc: int | None = None
@@ -1826,7 +1822,7 @@ class RunSkillScriptTool(BaseTool):
 
   TOOL_NAME = _RUN_SKILL_SCRIPT_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     super().__init__(
         name=self.TOOL_NAME,
         description="Executes a script from a skill's scripts/ directory.",
@@ -2176,7 +2172,7 @@ class RunSkillScriptTool(BaseTool):
       await env.write_file(marker_path, content_hash, ctx=tool_context)
     return script_path
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       error_code = response.get("error_code")

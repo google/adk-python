@@ -45,6 +45,7 @@ from pydantic import ValidationError
 logger = logging.getLogger("google_adk." + __name__)
 
 __all__ = [
+    "MAX_TOOL_DESCRIPTION_LENGTH",
     "OpenAIGenerateContentConfig",
     "OpenAIReasoningEffort",
     "build_api_key",
@@ -97,6 +98,9 @@ def is_reasoning_model(model: str | None) -> bool:
 
 # The only ``temperature`` / ``top_p`` value a reasoning model accepts.
 _DEFAULT_SAMPLING_VALUE = 1
+
+# OpenAI enforces a 1024-character ceiling on a function tool's description.
+MAX_TOOL_DESCRIPTION_LENGTH = 1024
 
 
 def strip_unsupported_sampling_params(
@@ -242,7 +246,7 @@ class OpenAIGenerateContentConfig(types.GenerateContentConfig):
   )
 
   @model_validator(mode="after")
-  def _validate_no_thinking_config(self) -> "OpenAIGenerateContentConfig":
+  def _validate_no_thinking_config(self) -> OpenAIGenerateContentConfig:
     """Rejects a standard thinking_config on the OpenAI-specific config.
 
     ``build_reasoning_effort`` treats both ``thinking_level`` and

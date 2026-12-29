@@ -18,7 +18,6 @@ from collections.abc import AsyncGenerator
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from typing import Optional
 
 from google.adk.environment._base_environment import BaseEnvironment
 from google.adk.environment._base_environment import ExecutionResult
@@ -44,7 +43,7 @@ class _StubEnvironment(BaseEnvironment):
       self,
       command: str,
       *,
-      timeout: Optional[float] = None,
+      timeout: float | None = None,
       ctx: Any = None,
   ) -> ExecutionResult:
     del timeout, ctx

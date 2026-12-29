@@ -28,8 +28,9 @@ import logging
 from typing import Any
 from typing import TYPE_CHECKING
 
+from ..events import _rewind_events
 from ..events._branch_path import _BranchPath
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..telemetry import node_tracing
 from ._errors import DynamicNodeFailError
 from .utils._retry_utils import _delegates_item_retry
@@ -187,12 +188,7 @@ class NodeRunner:
         raise
       except Exception as e:
         if isinstance(e, DynamicNodeFailError):
-          # A parallel worker's item node already applied the retry policy to
-          # the failed item. Retrying the worker would cancel the items still
-          # running and give the failed item a fresh budget.
-          if _delegates_item_retry(self._node) or not await self._attempt_retry(
-              e.error, attempt_count
-          ):
+          if not await self._attempt_retry(e.error, attempt_count):
             ctx._error = e.error
             ctx._error_node_path = e.error_node_path
             logger.debug("node %s end.", ctx.node_path)
@@ -254,7 +250,7 @@ class NodeRunner:
       self, ctx: Context
   ) -> dict[str, dict[str, int]] | None:
     """Copies dynamic child run counters under ctx as an attempt starts."""
-    if self._node.retry_config is None:
+    if self._node.retry_config is None or _delegates_item_retry(self._node):
       return None
     from ._dynamic_node_scheduler import DynamicNodeScheduler
 
@@ -291,17 +287,16 @@ class NodeRunner:
 
   async def _attempt_retry(self, e: Exception, attempt_count: int) -> bool:
     """Checks if node should retry and sleeps if so."""
-    from ._node_state import NodeState
-    from .utils._retry_utils import _get_retry_delay
-    from .utils._retry_utils import _should_retry_node
-
-    node_state = NodeState(attempt_count=attempt_count)
-
-    if not _should_retry_node(e, self._node.retry_config, node_state):
+    # A parallel worker's item node applies retry_config per item; retrying the
+    # outer worker would rerun completed items and reset failed items' budgets.
+    if _delegates_item_retry(self._node):
       return False
 
-    delay = _get_retry_delay(self._node.retry_config, node_state)
+    retry_config = self._node.retry_config
+    if not retry_config or not retry_config.should_retry(e, attempt_count):
+      return False
 
+    delay = retry_config.get_retry_delay(attempt_count)
     await asyncio.sleep(delay)
     return True
 
@@ -346,17 +341,15 @@ class NodeRunner:
     )
 
     if ic.session and ic.session.events:
-      from ..events._rewind_events import _apply_rewinds
-
       node_path = ctx.node_path
-      node_path_builder = _NodePathBuilder.from_string(node_path)
+      node_path_builder = NodePathBuilder.from_string(node_path)
 
       def _has_node_event(events: list[Event]) -> bool:
         for ev in events:
           if ic.invocation_id and ev.invocation_id != ic.invocation_id:
             continue
           if ev.node_info is not None and ev.node_info.path:
-            ev_path = _NodePathBuilder.from_string(ev.node_info.path)
+            ev_path = NodePathBuilder.from_string(ev.node_info.path)
             if ev_path == node_path_builder or ev_path.is_descendant_of(
                 node_path_builder
             ):
@@ -368,7 +361,7 @@ class NodeRunner:
         # Nothing has indexed the session, so scan it here. Rewinds only drop
         # events, so no raw match means no live match either.
         live_events = (
-            _apply_rewinds(ic.session.events)
+            _rewind_events.get_active_events(ic.session.events)
             if self._prior_interrupt_ids or _has_node_event(ic.session.events)
             else []
         )
@@ -423,6 +416,14 @@ class NodeRunner:
       # A dynamic child interrupted via ctx.run_node().
       # Tool calls have their own Context, so copy their interrupt IDs too.
       ctx._interrupt_ids.update(exc.interrupt_ids)
+      return
+    # A use_as_output child's output stands in when the node set none.
+    if (
+        ctx.output is None
+        and ctx._delegated_output is not None
+        and not ctx._interrupt_ids
+    ):
+      ctx.output = self._node._validate_output_data(ctx._delegated_output)
 
   async def _run_node_loop(self, ctx: Context, node_input: Any) -> None:
     """Iterate node.run(), track events in context, and enqueue them."""

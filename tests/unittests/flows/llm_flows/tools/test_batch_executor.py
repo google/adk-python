@@ -20,15 +20,19 @@ import asyncio
 import contextvars
 from unittest import mock
 
+from google.adk.agents.invocation_context import _AbortState
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows.core import _function_call_postprocessor
 from google.adk.flows.llm_flows.core._resume import decide_step_resume
 from google.adk.flows.llm_flows.core._resume import ResumeAction
 from google.adk.flows.llm_flows.tools import _batch_executor as _batch_tool_executor
-from google.adk.flows.llm_flows.tools._caller import _PreparedFunctionCall
+from google.adk.flows.llm_flows.tools._caller import PreparedFunctionCall
 from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
 from google.adk.workflow._errors import NodeInterruptedError
@@ -48,6 +52,15 @@ def test_deep_merge_dicts_overwrite() -> None:
   d2 = {'a': 99, 'nested': {'x': 20}}
   merged = _batch_tool_executor.deep_merge_dicts(d1, d2)
   assert merged == {'a': 99, 'nested': {'x': 20}}
+
+
+def test_deep_merge_dicts_does_not_mutate_nested_dict_of_d1() -> None:
+  nested = {'x': 1}
+  merged = _batch_tool_executor.deep_merge_dicts(
+      {'nested': nested}, {'nested': {'y': 2}}
+  )
+  assert merged == {'nested': {'x': 1, 'y': 2}}
+  assert nested == {'x': 1}
 
 
 def test_merge_parallel_function_response_events_empty() -> None:
@@ -100,6 +113,38 @@ def test_merge_parallel_function_response_events_multiple() -> None:
   assert merged.content.parts[0].text == 'part1'
   assert merged.content.parts[1].text == 'part2'
   assert merged.actions.state_delta == {'key1': 'val1', 'key2': 'val2'}
+
+
+def _state_delta_event(state_delta: dict[str, object]) -> Event:
+  return Event(
+      invocation_id='inv-1',
+      author='agent',
+      actions=EventActions(state_delta=state_delta),
+  )
+
+
+def test_merge_parallel_events_model_then_dict_no_mixing() -> None:
+  merged = _batch_tool_executor.merge_parallel_function_response_events([
+      _state_delta_event(
+          {'key': types.GroundingMetadata(web_search_queries=['first'])}
+      ),
+      _state_delta_event({'key': {'retrievalQueries': ['second']}}),
+  ])
+  assert merged.actions.state_delta == {'key': {'retrievalQueries': ['second']}}
+
+
+def test_merge_parallel_events_keeps_model_in_dict_typed() -> None:
+  metadata = types.GroundingMetadata(web_search_queries=['query'])
+  merged = _batch_tool_executor.merge_parallel_function_response_events([
+      _state_delta_event({'key': {'metadata': metadata}}),
+      _state_delta_event({'key': {'other': 1}}),
+  ])
+  assert merged.actions.state_delta == {
+      'key': {'metadata': metadata, 'other': 1}
+  }
+  assert isinstance(
+      merged.actions.state_delta['key']['metadata'], types.GroundingMetadata
+  )
 
 
 @pytest.mark.asyncio
@@ -264,14 +309,14 @@ _probe: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
-def _prepared_call_with_snapshot(value: str) -> _PreparedFunctionCall:
+def _prepared_call_with_snapshot(value: str) -> PreparedFunctionCall:
   """Builds a prepared call whose snapshot has `_probe` set to `value`."""
 
   def take_snapshot() -> contextvars.Context:
     _probe.set(value)
     return contextvars.copy_context()
 
-  return _PreparedFunctionCall(
+  return PreparedFunctionCall(
       function_call=types.FunctionCall(name='t', id='call-1', args={}),
       tool=BaseTool(name='t', description='desc'),
       tool_context=mock.create_autospec(ToolContext, instance=True),
@@ -341,7 +386,7 @@ async def test_execute_prepared_function_calls_sets_live_session_id_and_merges()
   )
   call_executor = mock.AsyncMock(side_effect=[ev1, ev2])
 
-  merged = await _batch_tool_executor._execute_prepared_function_calls(
+  merged = await _batch_tool_executor.execute_prepared_function_calls(
       mock_ic,
       [prepared_1, prepared_2],
       call_executor=call_executor,
@@ -419,19 +464,19 @@ async def test_keep_completed_responses_keeps_only_finished_plain_results(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    'live_request_queue, is_aborted',
+    'live_mode, is_aborted, expected',
     [
-        (mock.MagicMock(), False),
-        (None, True),
+        (True, False, None),
+        (False, True, ['fast']),
     ],
 )
-async def test_keep_completed_responses_skips_live_or_aborted_invocation(
-    live_request_queue: object, is_aborted: bool
+async def test_keep_completed_responses_live_and_aborted(
+    live_mode: bool, is_aborted: bool, expected: list[str] | None
 ) -> None:
-  """Live mode and aborted invocations do not keep completed responses."""
+  """Live mode skips keeping responses; aborted invocations still collect them."""
   mock_ic = mock.MagicMock()
   mock_ic.session.state = {}
-  mock_ic.live_request_queue = live_request_queue
+  mock_ic.live_request_queue = mock.MagicMock() if live_mode else None
   mock_ic.is_aborted = is_aborted
 
   async def returns(event):
@@ -440,7 +485,116 @@ async def test_keep_completed_responses_skips_live_or_aborted_invocation(
   task = asyncio.create_task(returns(_response_event('fast')))
   await task
 
-  assert _batch_tool_executor._keep_completed_responses(mock_ic, [task]) is None
+  merged = _batch_tool_executor._keep_completed_responses(mock_ic, [task])
+  assert (
+      None
+      if merged is None
+      else [r.name for r in merged.get_function_responses()]
+  ) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'mode, aborting, live_mode, expected_names',
+    [
+        ('cancel_mixed', True, False, ['plain']),
+        ('cancel_mixed', False, False, []),
+        ('cancel_mixed', True, True, []),
+        ('error', True, False, ['plain']),
+        ('normal', True, False, ['plain']),
+    ],
+)
+async def test_execute_prepared_calls_abort_stashing(
+    mode: str, aborting: bool, live_mode: bool, expected_names: list[str]
+) -> None:
+  """Batch executor stashes completed plain responses only while aborting."""
+  mock_ic = mock.MagicMock()
+  mock_ic.session.state = {}
+  mock_ic.live_request_queue = mock.MagicMock() if live_mode else None
+  mock_ic.is_aborted = aborting and mode != 'normal'
+  mock_ic._abort_state = _AbortState()
+
+  if mode == 'cancel_mixed':
+    calls = [_prepared_call_with_snapshot(f'c{i}') for i in range(5)]
+    done_count = 0
+    fast_done = asyncio.Event()
+
+    async def run_cancel(prepared: PreparedFunctionCall) -> Event | None:
+      nonlocal done_count
+      if prepared is calls[4]:
+        await asyncio.Event().wait()
+        return None
+      done_count += 1
+      if done_count == 4:
+        fast_done.set()
+      if prepared is calls[0]:
+        return _response_event('plain', state_delta={'k': 'v'})
+      if prepared is calls[1]:
+        return _response_event('transfer', transfer_to_agent='other')
+      if prepared is calls[2]:
+        return _response_event(
+            'confirm',
+            requested_tool_confirmations={'c2': ToolConfirmation()},
+        )
+      return _response_event(FINISH_TASK_TOOL_NAME)
+
+    batch_task = asyncio.create_task(
+        _batch_tool_executor.execute_prepared_function_calls(
+            mock_ic, calls, call_executor=run_cancel
+        )
+    )
+    await fast_done.wait()
+    await asyncio.sleep(0)
+    batch_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await batch_task
+  elif mode == 'error':
+    c1, c2 = _prepared_call_with_snapshot('c1'), _prepared_call_with_snapshot(
+        'c2'
+    )
+    fast_done = asyncio.Event()
+
+    async def run_err(prepared: PreparedFunctionCall) -> Event | None:
+      if prepared is c1:
+        fast_done.set()
+        return _response_event('plain')
+      await fast_done.wait()
+      await asyncio.sleep(0)
+      raise RuntimeError('boom')
+
+    with pytest.raises(RuntimeError, match='boom') as exc_info:
+      await _batch_tool_executor.execute_prepared_function_calls(
+          mock_ic, [c1, c2], call_executor=run_err
+      )
+    assert (
+        _batch_tool_executor.pop_kept_function_response_event(exc_info.value)
+        is None
+    )
+  else:
+    c1, c2 = _prepared_call_with_snapshot('c1'), _prepared_call_with_snapshot(
+        'c2'
+    )
+
+    async def run_normal(prepared: PreparedFunctionCall) -> Event | None:
+      if prepared is c1:
+        return _response_event('plain', state_delta={'k': 'v'})
+      mock_ic.is_aborted = True
+      return _response_event('second', transfer_to_agent='other')
+
+    merged = await _batch_tool_executor.execute_prepared_function_calls(
+        mock_ic, [c1, c2], call_executor=run_normal
+    )
+    assert merged is not None
+    assert [r.name for r in merged.get_function_responses()] == [
+        'plain',
+        'second',
+    ]
+
+  stashed = mock_ic._abort_state.drain_kept_events()
+  actual_names = [r.name for ev in stashed for r in ev.get_function_responses()]
+  assert actual_names == expected_names
+  if mode == 'cancel_mixed' and expected_names:
+    assert stashed[0].actions.state_delta == {'k': 'v'}
 
 
 @pytest.mark.asyncio
@@ -477,7 +631,7 @@ async def test_execute_and_postprocess_preserve_completed_responses_on_node_inte
   fast_runs = 0
   slow_runs = 0
 
-  async def run_one(prepared: _PreparedFunctionCall) -> Event | None:
+  async def run_one(prepared: PreparedFunctionCall) -> Event | None:
     nonlocal fast_runs, slow_runs
     if prepared is prepared_1:
       fast_runs += 1
@@ -495,7 +649,7 @@ async def test_execute_and_postprocess_preserve_completed_responses_on_node_inte
         for p in (prepared_1, prepared_2)
         if not call_ids or p.function_call.id in call_ids
     ]
-    return await _batch_tool_executor._execute_prepared_function_calls(
+    return await _batch_tool_executor.execute_prepared_function_calls(
         ic, active_prepared, call_executor=run_one
     )
 
@@ -592,3 +746,70 @@ async def test_handle_function_calls_live_compat_wrapper() -> None:
         function_call_event=mock_event,
         tools_dict=mock_tools,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('with_abort_state', [False, True])
+async def test_spec_mock_invocation_context_without_live_request_queue(
+    with_abort_state: bool,
+) -> None:
+  """Mock(spec=InvocationContext) without Pydantic fields works in batch executor."""
+  mock_ic = mock.MagicMock(spec=InvocationContext)
+  mock_ic.agent = LlmAgent(name='agent')
+  mock_ic.invocation_id = 'inv-1'
+  mock_ic.branch = None
+  mock_ic.session = mock.MagicMock()
+  mock_ic.session.state = {}
+  mock_ic.plugin_manager = mock.AsyncMock()
+  mock_ic.plugin_manager.run_before_tool_callback.return_value = None
+  mock_ic.plugin_manager.run_after_tool_callback.return_value = None
+  mock_ic.run_config = None
+  if with_abort_state:
+    mock_ic._abort_state = _AbortState()
+
+  def ping() -> dict[str, str]:
+    return {'status': 'ok'}
+
+  tool = FunctionTool(ping)
+  call = types.FunctionCall(name='ping', id='call-1', args={})
+
+  response_event = await _batch_tool_executor.handle_function_call_list_async(
+      mock_ic, [call], {'ping': tool}
+  )
+
+  assert response_event is not None
+  responses = response_event.get_function_responses()
+  assert [r.name for r in responses] == ['ping']
+  assert (
+      _batch_tool_executor.pop_plain_response_event(mock_ic, response_event)
+      is response_event
+  )
+
+  async def _returns_event() -> Event:
+    return response_event
+
+  task = asyncio.create_task(_returns_event())
+  await task
+  kept = _batch_tool_executor._keep_completed_responses(mock_ic, [task])
+  assert kept is response_event
+
+
+@pytest.mark.asyncio
+async def test_plain_mock_invocation_context_treats_live_queue_as_present() -> (
+    None
+):
+  """Unspec'd MagicMock() treats auto-created live_request_queue as non-None."""
+  mock_ic = mock.MagicMock()
+  plain_event = _response_event('ping')
+
+  assert (
+      _batch_tool_executor.pop_plain_response_event(mock_ic, plain_event)
+      is None
+  )
+
+  async def _returns_event() -> Event:
+    return plain_event
+
+  task = asyncio.create_task(_returns_event())
+  await task
+  assert _batch_tool_executor._keep_completed_responses(mock_ic, [task]) is None
