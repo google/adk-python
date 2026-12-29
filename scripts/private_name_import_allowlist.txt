@@ -405,7 +405,6 @@ src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.events._branch_p
 src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.utils._schema_utils._strip_json_code_fence
 src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.workflow._function_node._GENERATOR_ORIGINS
 src/google/adk/workflow/utils/_replay_interceptor.py: google.adk.workflow.utils._rehydration_utils._process_rehydrated_output
-src/google/adk/workflow/utils/_replay_manager.py: google.adk.events._branch_path._BranchPath
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.workflow.utils._rehydration_utils._event_has_result
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.workflow.utils._rehydration_utils._reconstruct_node_states
 src/google/adk/workflow/utils/_retry_utils.py: google.adk.workflow._parallel_worker._ParallelWorker
