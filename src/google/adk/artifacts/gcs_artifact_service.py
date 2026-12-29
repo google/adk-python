@@ -83,6 +83,25 @@ def _get_file_uri(
   )
 
 
+def _is_rewind_tombstone_blob(blob: Any) -> bool:
+  """Returns whether a GCS blob holds the rewind tombstone marker."""
+  if getattr(blob, "size", None) != 0:
+    return False
+  metadata = blob.metadata or {}
+  if metadata.get(_GCS_IS_TEXT_METADATA_KEY) == "true" or metadata.get(
+      _GCS_DISPLAY_NAME_METADATA_KEY
+  ):
+    return False
+  return artifact_util._is_rewind_tombstone(
+      types.Part(
+          inline_data=types.Blob(
+              data=b"",
+              mime_type=blob.content_type,
+          )
+      )
+  )
+
+
 def _parse_version(blob_name: str, prefix: str) -> int | None:
   """Extracts the version of an artifact from one of its blob names.
 
@@ -715,6 +734,9 @@ class GcsArtifactService(BaseArtifactService):
         )
       return None
 
+    if _is_rewind_tombstone_blob(blob):
+      return None
+
     quoted_blob_name = urllib.parse.quote(blob_name, safe="/")
     return f"https://storage.cloud.google.com/{self.bucket_name}/{quoted_blob_name}"
 
@@ -809,6 +831,9 @@ class GcsArtifactService(BaseArtifactService):
             extra_signing_options=extra_signing_options,
             max_depth=max_depth - 1,
         )
+      return None
+
+    if _is_rewind_tombstone_blob(blob):
       return None
 
     if expiration is None:

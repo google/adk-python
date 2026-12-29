@@ -105,6 +105,11 @@ class MockBlob:
     # server-side step; the lock gives the mock the same indivisibility.
     self._lock = threading.Lock()
 
+  @property
+  def size(self) -> int | None:
+    """Mocks Blob.size, returning the byte length once uploaded."""
+    return None if self.content is None else len(self.content)
+
   def upload_from_string(
       self,
       data: str | bytes,
@@ -4550,6 +4555,96 @@ async def test_gcs_get_signed_url_cyclic_reference_raises_error() -> None:
       InputValidationError, match="Exceeded maximum recursion depth"
   ):
     await service.get_signed_url(**scope, filename="loop.txt")
+
+
+@pytest.mark.asyncio  # type: ignore[untyped-decorator]
+async def test_gcs_url_helpers_return_none_for_rewind_tombstone() -> None:
+  """URL helpers return None for rewind tombstones, including via references."""
+  service = mock_gcs_artifact_service()  # type: ignore[no-untyped-call]
+  scope = {"app_name": "app", "user_id": "user1", "session_id": "sess1"}
+
+  v0 = await service.save_artifact(
+      **scope,
+      filename="report.txt",
+      artifact=types.Part.from_bytes(data=b"hello", mime_type="text/plain"),
+  )
+  v1 = await service.save_artifact(
+      **scope,
+      filename="report.txt",
+      artifact=artifact_util._new_rewind_tombstone(),
+  )
+  assert (v0, v1) == (0, 1)
+
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              **scope, filename="report.txt", version=v1
+          ),
+          mime_type="application/octet-stream",
+      )
+  )
+  await service.save_artifact(**scope, filename="ref.txt", artifact=ref)
+
+  assert (
+      await service.get_authenticated_url(**scope, filename="report.txt")
+      is None
+  )
+  assert await service.get_signed_url(**scope, filename="report.txt") is None
+  assert (
+      await service.get_authenticated_url(
+          **scope, filename="report.txt", version=v1
+      )
+      is None
+  )
+  assert (
+      await service.get_signed_url(**scope, filename="report.txt", version=v1)
+      is None
+  )
+  assert (
+      await service.get_authenticated_url(**scope, filename="ref.txt") is None
+  )
+  assert await service.get_signed_url(**scope, filename="ref.txt") is None
+
+  # Earlier non-tombstone versions remain addressable.
+  assert (
+      await service.get_authenticated_url(
+          **scope, filename="report.txt", version=v0
+      )
+      == "https://storage.cloud.google.com/test_bucket/"
+      "app/user1/sess1/report.txt/0"
+  )
+  assert (
+      await service.get_signed_url(**scope, filename="report.txt", version=v0)
+      is not None
+  )
+
+
+@pytest.mark.asyncio  # type: ignore[untyped-decorator]
+async def test_gcs_url_helpers_keep_empty_non_tombstone_artifacts() -> None:
+  """Empty artifacts that are not rewind tombstones still produce URLs."""
+  service = mock_gcs_artifact_service()  # type: ignore[no-untyped-call]
+  scope = {"app_name": "app", "user_id": "user1", "session_id": "sess1"}
+
+  parts = {
+      "empty_text.txt": types.Part(text=""),
+      "empty_plain.txt": types.Part.from_bytes(
+          data=b"", mime_type="text/plain"
+      ),
+      "named_empty.bin": types.Part(
+          inline_data=types.Blob(
+              data=b"",
+              mime_type="application/octet-stream",
+              display_name="named_empty.bin",
+          )
+      ),
+  }
+  for filename, part in parts.items():
+    await service.save_artifact(**scope, filename=filename, artifact=part)
+    assert (
+        await service.get_authenticated_url(**scope, filename=filename)
+        is not None
+    )
+    assert await service.get_signed_url(**scope, filename=filename) is not None
 
 
 @pytest.mark.asyncio

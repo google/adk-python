@@ -973,6 +973,27 @@ class FsspecArtifactService(BaseArtifactService):
         options=kwargs,
     )
 
+  def _is_rewind_tombstone_metadata(
+      self, filename: str, metadata: _ObjectMetadata
+  ) -> bool:
+    """Returns whether object metadata describes a rewind tombstone."""
+    if metadata.size != 0 or metadata.is_text:
+      return False
+    if (
+        not self._backend_adapter.stores_custom_metadata
+        and metadata.content_type is None
+    ):
+      return True
+    return artifact_util._is_rewind_tombstone(
+        types.Part(
+            inline_data=types.Blob(
+                data=b"",
+                mime_type=metadata.content_type or _guess_mime(filename),
+                display_name=metadata.display_name,
+            )
+        )
+    )
+
   def _resolve_url_key(
       self,
       app_name: str,
@@ -988,8 +1009,8 @@ class FsspecArtifactService(BaseArtifactService):
     Follows ``artifact://`` references like ``GcsArtifactService``.
 
     Returns:
-      The object key, or None if the artifact or version does not exist or the
-      artifact refers to an external ``file_data`` URI.
+      The object key, or None if the artifact or version does not exist, holds
+      a rewind tombstone, or refers to an external ``file_data`` URI.
     """
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
     version_entry = self._read_version(artifact_path, version)
@@ -998,6 +1019,8 @@ class FsspecArtifactService(BaseArtifactService):
     _, key, metadata = version_entry
     file_uri = metadata.file_uri
     if not file_uri:
+      if self._is_rewind_tombstone_metadata(filename, metadata):
+        return None
       return key
     if not file_uri.startswith("artifact://"):
       return None
