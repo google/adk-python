@@ -80,7 +80,9 @@ class Frontmatter(BaseModel):
   def _validate_metadata(cls, v: dict[str, Any]) -> dict[str, Any]:
     if "adk_additional_tools" in v:
       tools = v["adk_additional_tools"]
-      if not isinstance(tools, list):
+      if not isinstance(tools, list) or not all(
+          isinstance(t, str) for t in tools
+      ):
         raise ValueError("adk_additional_tools must be a list of strings")
     if "adk_inject_state" in v and not isinstance(v["adk_inject_state"], bool):
       raise ValueError("adk_inject_state must be a bool")

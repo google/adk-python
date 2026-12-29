@@ -245,6 +245,27 @@ def test_metadata_adk_additional_tools_invalid_type():
     })
 
 
+@pytest.mark.parametrize(
+    "bad_tools",
+    [
+        [123],
+        ["tool1", None],
+        [{"name": "tool1"}],
+        [["tool1"]],
+        [True],
+    ],
+)
+def test_metadata_adk_additional_tools_non_string_element_rejected(bad_tools):
+  with pytest.raises(
+      ValidationError, match="adk_additional_tools must be a list of strings"
+  ):
+    models.Frontmatter.model_validate({
+        "name": "my-skill",
+        "description": "desc",
+        "metadata": {"adk_additional_tools": bad_tools},
+    })
+
+
 def test_metadata_adk_inject_state_bool():
   fm = models.Frontmatter.model_validate({
       "name": "my-skill",
