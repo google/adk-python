@@ -41,6 +41,7 @@ logger = logging.getLogger("google_adk." + __name__)
 _SESSION_ID_UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 _MAX_PROCESSED_EVENTS = 1024
 _PROCESSED_EVENT_TTL_SECONDS = 600.0
+_ERROR_SUMMARY = "Sorry, I encountered an error."
 
 
 def _sanitize_session_id(value: str) -> str:
@@ -176,10 +177,16 @@ class SlackRunner:
               else:
                 await say(text=part.text, thread_ts=thread_ts)
               run_errors = _errors_left_after_reply(run_errors, branch)
-      # Agents that share a failure can each report it.
-      for run_error in dict.fromkeys(run_errors.values()):
-        logger.warning("ADK agent run for Slack ended with: %s", run_error)
-        error_message = f"Sorry, I encountered an error: {run_error}"
+      if run_errors:
+        # A node's error event carries the text of its exception, so the user
+        # gets the same redacted reply as for an exception. Agents that share a
+        # failure can each report it, so repeats are left out of the log.
+        error_message = _error_reporting.report_error(
+            logger,
+            RuntimeError("; ".join(dict.fromkeys(run_errors.values()))),
+            summary=_ERROR_SUMMARY,
+            log_message="ADK agent run for Slack ended with an error",
+        )
         if thinking_ts:
           await self.slack_app.client.chat_update(
               channel=channel_id, ts=thinking_ts, text=error_message
@@ -196,7 +203,7 @@ class SlackRunner:
       error_message = _error_reporting.report_error(
           logger,
           e,
-          summary="Sorry, I encountered an error.",
+          summary=_ERROR_SUMMARY,
           log_message="Error running ADK agent for Slack",
       )
       if thinking_ts:

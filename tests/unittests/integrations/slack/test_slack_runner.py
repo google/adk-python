@@ -27,9 +27,12 @@ from google.adk.events.event import Event
 from google.adk.integrations.slack import slack_runner as slack_runner_module
 from google.adk.integrations.slack import SlackRunner
 from google.adk.runners import Runner
+from google.adk.utils import _error_reporting
 from google.adk.utils._error_reporting import ENV_DEBUG_ERRORS
 from google.genai import types
 from slack_bolt.app.async_app import AsyncApp
+
+_ERROR_REPLY = "Sorry, I encountered an error. (error_id: id1)"
 
 
 def _make_thread_event(
@@ -285,7 +288,11 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
 
     self.mock_runner.run_async.side_effect = mock_run_async
     say = AsyncMock(return_value={"ts": "thinking_ts"})
-    await self.slack_runner._handle_message(_make_thread_event("100.1"), say)
+    with (
+        patch.dict(os.environ, {ENV_DEBUG_ERRORS: ""}),
+        patch.object(_error_reporting, "new_error_id", return_value="id1"),
+    ):
+      await self.slack_runner._handle_message(_make_thread_event("100.1"), say)
     return say
 
   async def test_thoughts_are_not_posted(self) -> None:
@@ -329,21 +336,24 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
     )
 
   async def test_error_event_replaces_placeholder(self) -> None:
-    for error, expected in (
-        ({"error_code": "SAFETY", "error_message": "Blocked."}, "Blocked."),
+    for error, logged in (
+        ({"error_code": "X", "error_message": "No /etc/db.conf"}, "db.conf"),
         ({"error_code": "SAFETY"}, "SAFETY"),
     ):
       with self.subTest(error=error):
         self.setUp()
 
-        await self._handle_events(Event(author="agent", **error))
+        with self.assertLogs(slack_runner_module.logger, "ERROR") as logs:
+          await self._handle_events(Event(author="agent", **error))
 
+        # The detail goes to the log, not to the user.
         self.mock_slack_app.client.chat_update.assert_awaited_once_with(
-            channel="C67890",
-            ts="thinking_ts",
-            text=f"Sorry, I encountered an error: {expected}",
+            channel="C67890", ts="thinking_ts", text=_ERROR_REPLY
         )
         self.mock_slack_app.client.chat_delete.assert_not_awaited()
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("[error_id=id1]", logs.records[0].getMessage())
+        self.assertIn(logged, str(logs.records[0].exc_info[1]))
 
   async def test_error_event_after_a_reply_is_posted(self) -> None:
     say = await self._handle_events(
@@ -354,10 +364,7 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
     self.mock_slack_app.client.chat_update.assert_awaited_once_with(
         channel="C67890", ts="thinking_ts", text="Let me check."
     )
-    say.assert_awaited_with(
-        text="Sorry, I encountered an error: Blocked.",
-        thread_ts="1234567890.123456",
-    )
+    say.assert_awaited_with(text=_ERROR_REPLY, thread_ts="1234567890.123456")
 
   async def test_error_event_before_a_reply_is_not_posted(self) -> None:
     say = await self._handle_events(
@@ -399,28 +406,26 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             [call.kwargs["text"] for call in say.await_args_list[1:]],
-            ["Sorry, I encountered an error: Stock lookup timed out."]
-            * is_reported,
+            [_ERROR_REPLY] * is_reported,
         )
 
-  async def test_errors_of_parallel_branches_are_each_posted_once(self) -> None:
-    say = await self._handle_events(*(
-        Event(author="agent", branch=branch, error_message=message)
-        for branch, message in (
-            ("shop.inventory", "Stock failed."),
-            ("shop.price", "Price failed."),
-            ("shop.tax", "Price failed."),
-        )
-    ))
+  async def test_errors_of_parallel_branches_share_one_reply(self) -> None:
+    with self.assertLogs(slack_runner_module.logger, "ERROR") as logs:
+      say = await self._handle_events(*(
+          Event(author="agent", branch=branch, error_message=message)
+          for branch, message in (
+              ("shop.inventory", "Stock failed."),
+              ("shop.price", "Price failed."),
+              ("shop.tax", "Price failed."),
+          )
+      ))
 
     self.mock_slack_app.client.chat_update.assert_awaited_once_with(
-        channel="C67890",
-        ts="thinking_ts",
-        text="Sorry, I encountered an error: Stock failed.",
+        channel="C67890", ts="thinking_ts", text=_ERROR_REPLY
     )
+    say.assert_awaited_once()
     self.assertEqual(
-        [call.kwargs["text"] for call in say.await_args_list[1:]],
-        ["Sorry, I encountered an error: Price failed."],
+        str(logs.records[0].exc_info[1]), "Stock failed.; Price failed."
     )
 
   async def test_event_delivered_as_app_mention_and_message_runs_once(
