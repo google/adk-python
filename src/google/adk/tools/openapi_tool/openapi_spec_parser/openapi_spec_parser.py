@@ -19,6 +19,7 @@ import logging
 import re
 from typing import Any
 from typing import cast
+from typing import Literal
 from urllib.parse import urljoin
 from urllib.parse import urlparse
 
@@ -46,6 +47,51 @@ _VALID_SCHEMA_TYPES: frozenset[str] = frozenset({
 })
 
 _SCHEMA_CONTAINER_KEYS: frozenset[str] = frozenset({"schema", "schemas"})
+_SCHEMA_MAP_KEYS: frozenset[str] = frozenset({
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+})
+_SCHEMA_LIST_KEYS: frozenset[str] = frozenset({
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "prefixItems",
+})
+_NESTED_SCHEMA_KEYS: frozenset[str] = frozenset({
+    "additionalItems",
+    "additionalProperties",
+    "contains",
+    "contentSchema",
+    "else",
+    "if",
+    "items",
+    "not",
+    "propertyNames",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+})
+
+_INSTANCE_VALUE_KEYS: frozenset[str] = frozenset({"example", "examples"})
+_NAMED_MAP_KEYS: frozenset[str] = frozenset({
+    "callbacks",
+    "content",
+    "encoding",
+    "headers",
+    "links",
+    "parameters",
+    "pathItems",
+    "requestBodies",
+    "responses",
+    "webhooks",
+})
+
+_SchemaPosition = Literal[
+    "other", "schema", "schema_map", "schema_list", "name_map", "value"
+]
 
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -220,24 +266,51 @@ class OpenApiSpecParser:
         else:
           del schema_dict["type"]
 
-    def sanitize_recursive(obj: Any, *, in_schema: bool) -> Any:
+    def sanitize_recursive(obj: Any, *, position: _SchemaPosition) -> Any:
+      # Keywords such as default, enum and examples hold instance data.
+      if position == "value":
+        return obj
       if isinstance(obj, dict):
-        if in_schema:
+        if position == "schema":
           sanitize_type_field(obj)
 
-        # Recursively process all values in the dict
         for key, value in obj.items():
-          obj[key] = sanitize_recursive(
-              value,
-              in_schema=in_schema or key in _SCHEMA_CONTAINER_KEYS,
+          child_position: _SchemaPosition = (
+              "value" if position == "schema" else "other"
           )
+          if position == "schema_map":
+            child_position = "schema"
+          elif position == "schema":
+            if key in _NESTED_SCHEMA_KEYS:
+              child_position = "schema"
+            elif key in _SCHEMA_MAP_KEYS:
+              child_position = "schema_map"
+            elif key in _SCHEMA_LIST_KEYS:
+              child_position = "schema_list"
+          elif position == "name_map":
+            # Keys here are user-chosen names, such as a header named "x-next".
+            child_position = "other"
+          elif key in _SCHEMA_CONTAINER_KEYS:
+            child_position = "schema" if key == "schema" else "schema_map"
+          elif key in _INSTANCE_VALUE_KEYS or (
+              isinstance(key, str) and key.startswith("x-")
+          ):
+            child_position = "value"
+          elif key in _NAMED_MAP_KEYS:
+            child_position = "name_map"
+          obj[key] = sanitize_recursive(value, position=child_position)
         return obj
       elif isinstance(obj, list):
-        return [sanitize_recursive(item, in_schema=in_schema) for item in obj]
+        list_position: _SchemaPosition = (
+            "schema" if position == "schema_list" else "other"
+        )
+        return [
+            sanitize_recursive(item, position=list_position) for item in obj
+        ]
       else:
         return obj
 
-    sanitize_recursive(openapi_spec, in_schema=False)
+    sanitize_recursive(openapi_spec, position="other")
     return openapi_spec
 
   def _collect_operations(
