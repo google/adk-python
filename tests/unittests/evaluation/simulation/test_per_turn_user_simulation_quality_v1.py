@@ -16,6 +16,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
+from collections.abc import Sequence
+import dataclasses
+import logging
 
 from google.adk.evaluation.eval_case import ConversationScenario
 from google.adk.evaluation.eval_case import Invocation
@@ -30,7 +33,6 @@ from google.adk.evaluation.llm_as_judge_utils import Label
 from google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1 import _format_conversation_history
 from google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1 import _parse_llm_response
 from google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1 import PerTurnUserSimulatorQualityV1
-from google.adk.evaluation.simulation.user_simulator_personas import UserBehavior
 from google.adk.evaluation.simulation.user_simulator_personas import UserPersona
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
@@ -39,6 +41,12 @@ from google.genai import types
 from google.genai import types as genai_types
 import pydantic
 import pytest
+from pytest_mock import MockerFixture
+
+_MODULE_LOGGER_NAME = (
+    "google_adk.google.adk.evaluation.simulation"
+    ".per_turn_user_simulator_quality_v1"
+)
 
 
 @pytest.mark.parametrize(
@@ -230,7 +238,9 @@ def create_test_template() -> str:
 
 
 def _create_test_evaluator(
-    threshold: float = 1.0, stop_signal: str = "test stop signal"
+    threshold: float = 1.0,
+    stop_signal: str = "test stop signal",
+    num_samples: int = 3,
 ) -> PerTurnUserSimulatorQualityV1:
   evaluator = PerTurnUserSimulatorQualityV1(
       EvalMetric(
@@ -242,7 +252,7 @@ def _create_test_evaluator(
               judge_model_options=JudgeModelOptions(
                   judge_model="gemini-2.5-flash",
                   judge_model_config=genai_types.GenerateContentConfig(),
-                  num_samples=3,
+                  num_samples=num_samples,
               ),
           ),
       ),
@@ -661,6 +671,93 @@ def test_aggregate_conversation_percentage_below_threshold_produces_failure():
   aggregation = evaluator._aggregate_conversation_results(results)
   assert aggregation.overall_score == 0.75
   assert aggregation.overall_eval_status == EvalStatus.FAILED
+
+
+_PASSED = EvalStatus.PASSED
+_FAILED = EvalStatus.FAILED
+_NOT_EVALUATED = EvalStatus.NOT_EVALUATED
+
+
+def _assert_warnings(
+    caplog: pytest.LogCaptureFixture, expected: Sequence[str]
+) -> None:
+  msgs = [
+      r.getMessage() for r in caplog.records if r.name == _MODULE_LOGGER_NAME
+  ]
+  assert len(msgs) == len(expected), msgs
+  for msg, sub in zip(msgs, expected, strict=True):
+    assert sub in msg and "test_per_turn_user_simulator_quality_v1" in msg
+
+
+@pytest.mark.parametrize(
+    ("turns", "score", "status", "threshold", "warning"),
+    [
+        (
+            [
+                (1.0, _PASSED),
+                (None, _NOT_EVALUATED),
+                (1.0, _NOT_EVALUATED),
+                (None, _PASSED),
+                (1.0, _PASSED),
+            ],
+            1.0,
+            _PASSED,
+            1.0,
+            "Skipped 3 of 5",
+        ),
+        (
+            [(None, _NOT_EVALUATED), (1.0, _NOT_EVALUATED)],
+            None,
+            _NOT_EVALUATED,
+            1.0,
+            "Skipped 2 of 2",
+        ),
+        (
+            [(1.0, _PASSED)] * 3 + [(0.0, _FAILED), (None, _NOT_EVALUATED)],
+            0.75,
+            _PASSED,
+            0.7,
+            "Skipped 1 of 5",
+        ),
+        (
+            [(1.0, _PASSED), (0.0, _FAILED), (None, _NOT_EVALUATED)],
+            0.5,
+            _FAILED,
+            0.7,
+            "Skipped 1 of 3",
+        ),
+        ([(1.0, _PASSED), (1.0, _PASSED)], 1.0, _PASSED, 1.0, None),
+    ],
+    ids=["skips", "all_unevaluated", "pass_thresh", "fail_thresh", "no_warn"],
+)
+def test_aggregate_conversation_results_unevaluated_turns(
+    turns: Sequence[tuple[float | None, EvalStatus]],
+    score: float | None,
+    status: EvalStatus,
+    threshold: float,
+    warning: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """Unevaluated turns are excluded from scoring, preserved, and warned."""
+  evaluator = _create_test_evaluator(threshold=threshold)
+  results = [
+      PerInvocationResult(
+          actual_invocation=_create_test_invocation(f"turn_{i}"),
+          score=s,
+          eval_status=st,
+      )
+      for i, (s, st) in enumerate(turns)
+  ]
+
+  with caplog.at_level(logging.WARNING, logger=_MODULE_LOGGER_NAME):
+    agg = evaluator._aggregate_conversation_results(results)  # pylint: disable=protected-access
+
+  assert agg.overall_score == score
+  assert agg.overall_eval_status == status
+  assert [
+      r.actual_invocation.invocation_id for r in agg.per_invocation_results
+  ] == [f"turn_{i}" for i in range(len(turns))]
+  _assert_warnings(caplog, (warning,) if warning is not None else ())
 
 
 @pytest.mark.asyncio
@@ -1202,3 +1299,132 @@ async def test_evaluate_invocations_retries_judge_timeout(mocker):
   assert result.overall_eval_status == EvalStatus.PASSED
   assert result.overall_score == 1.0
   assert call_count == 2
+
+
+_VALID = '{"is_valid": "valid"}'
+_INVALID = '{"is_valid": "invalid"}'
+
+
+@dataclasses.dataclass(frozen=True)
+class _UnevaluatedCase:
+  name: str
+  turn_replies: Sequence[Sequence[str]]
+  stop_replies: Sequence[str]
+  statuses: Sequence[EvalStatus]
+  score: float | None = 1.0
+  overall: EvalStatus = _PASSED
+  first_user: str | None = "start"
+  warnings: Sequence[str] = ()
+
+
+_E2E_CASES = [
+    _UnevaluatedCase(
+        "unjudged_mid_turn_excluded",
+        [["bad", ""], [_VALID, _VALID]],
+        [_VALID, _VALID],
+        [_PASSED, _NOT_EVALUATED, _PASSED],
+        warnings=("Skipped 1 of 3",),
+    ),
+    _UnevaluatedCase(
+        "all_turns_unevaluated",
+        [["bad"]],
+        [_VALID],
+        [_NOT_EVALUATED, _NOT_EVALUATED],
+        score=None,
+        overall=_NOT_EVALUATED,
+        first_user=None,
+        warnings=("Skipped 2 of 2",),
+    ),
+    _UnevaluatedCase(
+        "judge_outage_clears_turn_0",
+        [["bad"]],
+        ["bad"],
+        [_NOT_EVALUATED, _NOT_EVALUATED],
+        score=None,
+        overall=_NOT_EVALUATED,
+        warnings=("Stop-signal", "Skipped 2 of 2"),
+    ),
+    _UnevaluatedCase(
+        "judge_outage_keeps_turn_0_failure",
+        [["bad"]],
+        ["bad"],
+        [_FAILED, _NOT_EVALUATED],
+        score=0.0,
+        overall=_FAILED,
+        first_user="wrong",
+        warnings=("Stop-signal", "Skipped 1 of 2"),
+    ),
+    _UnevaluatedCase(
+        "unjudged_stop_signal_warns_only",
+        [[_VALID]],
+        ["bad"],
+        [_PASSED, _PASSED],
+        warnings=("Stop-signal",),
+    ),
+    _UnevaluatedCase(
+        "failed_stop_signal_overrides_unjudged_final_turn",
+        [["bad"]],
+        [_INVALID],
+        [_PASSED, _FAILED],
+        score=0.5,
+        overall=_FAILED,
+    ),
+]
+
+
+@pytest.mark.parametrize("case", _E2E_CASES, ids=lambda c: c.name)
+async def test_evaluate_invocations_handles_unevaluated_turns(
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    case: _UnevaluatedCase,
+) -> None:
+  """End-to-end evaluation excludes unjudged turns and handles stop-signal."""
+  replies = {
+      "test stop signal": iter(case.stop_replies),
+      **{f"u{i}": iter(r) for i, r in enumerate(case.turn_replies, start=1)},
+  }
+
+  async def mock_generate(llm_request: LlmRequest):
+    prompt = llm_request.contents[0].parts[0].text
+    turn = prompt.split("# Generated User Response\n", 1)[1].splitlines()[0]
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text=next(replies[turn.strip()]))],
+            role="model",
+        )
+    )
+
+  _mock_judge_llm(mocker).generate_content_async = mock_generate
+  evaluator = _create_test_evaluator(num_samples=len(case.stop_replies))
+  turn_0 = _create_test_invocation("turn_0", user_content=case.first_user or "")
+  if case.first_user is None:
+    turn_0 = Invocation(
+        invocation_id="turn_0", user_content=genai_types.Content(parts=[])
+    )
+  invocations = [
+      turn_0,
+      *(
+          _create_test_invocation(f"turn_{i}", user_content=f"u{i}")
+          for i in range(1, len(case.turn_replies) + 1)
+      ),
+  ]
+
+  with caplog.at_level(logging.WARNING, logger=_MODULE_LOGGER_NAME):
+    result = await evaluator.evaluate_invocations(
+        actual_invocations=invocations,
+        conversation_scenario=_create_test_conversation_scenario(
+            starting_prompt="start"
+        ),
+    )
+
+  assert result.overall_score == case.score
+  assert result.overall_eval_status == case.overall
+  assert [r.eval_status for r in result.per_invocation_results] == list(
+      case.statuses
+  )
+  assert all(
+      r.score is None
+      for r in result.per_invocation_results
+      if r.eval_status == _NOT_EVALUATED
+  )
+  _assert_warnings(caplog, case.warnings)

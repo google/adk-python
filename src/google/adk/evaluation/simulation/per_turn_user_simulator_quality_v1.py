@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from typing import ClassVar
 
@@ -45,6 +46,8 @@ from ..llm_as_judge_utils import get_eval_status
 from ..llm_as_judge_utils import get_text_from_content
 from ..llm_as_judge_utils import Label
 from .per_turn_user_simulator_quality_prompts import get_per_turn_user_simulator_quality_prompt
+
+logger = logging.getLogger("google_adk." + __name__)
 
 
 def _parse_llm_response(response: str) -> Label:
@@ -97,6 +100,10 @@ def _format_conversation_history(invocations: list[Invocation]) -> str:
   return "\n\n".join(conversation_history)
 
 
+def _is_unevaluated(result: PerInvocationResult) -> bool:
+  return result.score is None or result.eval_status == EvalStatus.NOT_EVALUATED
+
+
 def _get_stop_signal_invocation(stop_signal: str) -> Invocation:
   return Invocation(
       invocation_id="stop_signal_proxy_invocation",
@@ -119,8 +126,9 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     appropriately.
   This evaluator uses an LLM to verify all turns except the first one. It
   aggregates repeated invocation samples by taking majority vote. The overall
-  score is the fraction of turns of the conversation before the verifier
-  detects an issue with the user simulator.
+  score is the fraction of evaluated turns that passed. Unevaluated turns are
+  excluded, and if no turns are evaluated or all judge checks are unevaluated
+  while the first turn did not fail, the overall status is `NOT_EVALUATED`.
   """
 
   criterion_type: ClassVar[type[LlmBackedUserSimulatorCriterion]] = (
@@ -203,6 +211,24 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     # last user turn as failed.
     if stop_signal_evaluation.eval_status == EvalStatus.FAILED:
       results[-1] = stop_signal_evaluation
+    elif _is_unevaluated(stop_signal_evaluation):
+      logger.warning(
+          "Stop-signal evaluation for metric `%s` could not be evaluated"
+          " and was skipped.",
+          self._eval_metric.metric_name,
+      )
+
+    # Prevent a complete judge outage from silently reporting 1.0 PASSED based
+    # solely on the deterministic turn-0 starting-prompt check (including in
+    # AgentEvaluator, which averages scored per_invocation_results directly).
+    if (
+        all(_is_unevaluated(judge_result) for judge_result in gathered_results)
+        and results[0].eval_status != EvalStatus.FAILED
+    ):
+      results[0] = PerInvocationResult(
+          actual_invocation=results[0].actual_invocation,
+          eval_status=EvalStatus.NOT_EVALUATED,
+      )
 
     return self._aggregate_conversation_results(results)
 
@@ -280,18 +306,33 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
   def _aggregate_conversation_results(
       self, per_invocation_results: list[PerInvocationResult]
   ) -> EvaluationResult:
-    """Computes the fraction of results that resulted in a pass status."""
+    """Returns the pass fraction over evaluated turns only."""
     num_valid = 0.0
     num_evaluated = 0
+    num_skipped = 0
     for result in per_invocation_results:
+      if _is_unevaluated(result):
+        num_skipped += 1
+        continue
+
       if result.eval_status == EvalStatus.PASSED and result.score is not None:
         num_valid += result.score
 
       num_evaluated += 1
 
-    # If no invocation was evaluated, we mark the score as None.
+    if num_skipped:
+      logger.warning(
+          "Skipped %d of %d unevaluated user turns for metric `%s`.",
+          num_skipped,
+          len(per_invocation_results),
+          self._eval_metric.metric_name,
+      )
+
+    # If no invocation was evaluated, leave overall_score as None.
     if num_evaluated == 0:
       return EvaluationResult(
+          overall_score=None,
+          overall_eval_status=EvalStatus.NOT_EVALUATED,
           per_invocation_results=per_invocation_results,
       )
 
