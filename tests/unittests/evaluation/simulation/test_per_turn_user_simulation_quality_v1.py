@@ -531,30 +531,277 @@ def test_evaluate_first_turn_failure():
   assert result.eval_status == EvalStatus.FAILED
 
 
+_AUDIO_PART = types.Part(
+    inline_data=types.Blob(mime_type="audio/pcm;rate=16000", data=b"\x00\x01")
+)
+_THOUGHT_PART = types.Part(text="internal thought", thought=True)
+_AUDIO_CONTENT = types.Content(role="user", parts=[_AUDIO_PART])
+_THOUGHT_CONTENT = types.Content(role="user", parts=[_THOUGHT_PART])
+_NON_TEXT_CONTENTS = [_AUDIO_CONTENT, _THOUGHT_CONTENT]
+_NON_TEXT_IDS = ["audio_only", "thought_only"]
+
+
 @pytest.mark.parametrize(
     "user_content",
     [
         types.Content(role="user", parts=[]),
         types.Content(),
+        _AUDIO_CONTENT,
+        _THOUGHT_CONTENT,
+        None,
+    ],
+    ids=[
+        "empty_parts",
+        "none_parts",
+        "audio_only",
+        "thought_only",
+        "none_content",
     ],
 )
 def test_evaluate_first_turn_not_evaluated_when_user_content_has_no_text(
-    user_content,
-):
-  """First turn with empty/None parts is not evaluated instead of crashing."""
-  evaluator = _create_test_evaluator(
-      threshold=1.0, stop_signal="test stop signal"
+    user_content: types.Content | None,
+) -> None:
+  """First turn without non-thought text parts is NOT_EVALUATED."""
+  evaluator = _create_test_evaluator()
+  scenario = _create_test_conversation_scenario()
+  invocation = (
+      Invocation.model_construct(invocation_id="1", user_content=None)
+      if user_content is None
+      else Invocation(invocation_id="1", user_content=user_content)
   )
-  conversation_scenario = _create_test_conversation_scenario(
-      conversation_plan="plan",
-      starting_prompt="test starting prompt",
-  )
-  invocation = Invocation(invocation_id="1", user_content=user_content)
 
-  result = evaluator._evaluate_first_turn(invocation, conversation_scenario)  # pylint: disable=protected-access
+  result = evaluator._evaluate_first_turn(invocation, scenario)  # pylint: disable=protected-access
 
   assert result.score is None
   assert result.eval_status == EvalStatus.NOT_EVALUATED
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected_score", "expected_status"),
+    [
+        (
+            [types.Part(text="test starting prompt"), _AUDIO_PART],
+            1.0,
+            EvalStatus.PASSED,
+        ),
+        (
+            [_THOUGHT_PART, types.Part(text="test starting prompt")],
+            1.0,
+            EvalStatus.PASSED,
+        ),
+        ([types.Part(text="")], 0.0, EvalStatus.FAILED),
+        ([types.Part(text="   ")], 0.0, EvalStatus.FAILED),
+    ],
+    ids=["text_and_audio", "thought_and_text", "empty_text", "whitespace_text"],
+)
+def test_evaluate_first_turn_text_parts(
+    parts: list[types.Part],
+    expected_score: float,
+    expected_status: EvalStatus,
+) -> None:
+  """Mixed non-thought text passes while explicit empty/whitespace text fails."""
+  evaluator = _create_test_evaluator()
+  scenario = _create_test_conversation_scenario()
+  invocation = Invocation(
+      invocation_id="1", user_content=types.Content(role="user", parts=parts)
+  )
+
+  result = evaluator._evaluate_first_turn(invocation, scenario)  # pylint: disable=protected-access
+
+  assert result.score == expected_score
+  assert result.eval_status == expected_status
+
+
+@pytest.mark.parametrize(
+    "non_text_content",
+    [*_NON_TEXT_CONTENTS, types.Content(role="user", parts=[])],
+    ids=[*_NON_TEXT_IDS, "empty_parts"],
+)
+def test_format_conversation_history_skips_non_text_turns(
+    non_text_content: types.Content,
+) -> None:
+  """History formatting omits non-text user turns and model replies."""
+  invocations = [
+      Invocation(
+          invocation_id="turn_0",
+          user_content=non_text_content,
+          final_response=types.Content(
+              role="model", parts=[types.Part(text="hello")]
+          ),
+      ),
+      Invocation(
+          invocation_id="turn_1",
+          user_content=types.Content(
+              role="user", parts=[types.Part(text="next")]
+          ),
+          final_response=non_text_content.model_copy(update={"role": "model"}),
+      ),
+  ]
+
+  assert _format_conversation_history(invocations) == (
+      "model: hello\n\nuser: next"
+  )
+
+
+def test_format_conversation_history_defaults_none_final_response_role() -> (
+    None
+):
+  """History formatting defaults missing final_response.role to 'model'."""
+  invocations = [
+      Invocation(
+          invocation_id="turn_0",
+          user_content=types.Content(
+              role="user", parts=[types.Part(text="hello")]
+          ),
+          final_response=types.Content(
+              role=None, parts=[types.Part(text="hi there")]
+          ),
+      ),
+  ]
+
+  assert _format_conversation_history(invocations) == (
+      "user: hello\n\nmodel: hi there"
+  )
+
+
+@pytest.mark.parametrize("user_content", _NON_TEXT_CONTENTS, ids=_NON_TEXT_IDS)
+async def test_evaluate_invocations_all_non_text_returns_not_evaluated(
+    mocker: MockerFixture,
+    user_content: types.Content,
+) -> None:
+  """All-non-text conversations return NOT_EVALUATED without judge calls."""
+  mock_llm = _mock_judge_llm(mocker)
+  evaluator = _create_test_evaluator(num_samples=1)
+  invocations = [
+      Invocation(invocation_id="turn_0", user_content=user_content),
+      Invocation(invocation_id="turn_1", user_content=user_content),
+  ]
+  scenario = _create_test_conversation_scenario(starting_prompt="start")
+
+  result = await evaluator.evaluate_invocations(
+      actual_invocations=invocations, conversation_scenario=scenario
+  )
+
+  assert result.overall_score is None
+  assert result.overall_eval_status == EvalStatus.NOT_EVALUATED
+  assert [r.eval_status for r in result.per_invocation_results] == [
+      EvalStatus.NOT_EVALUATED,
+      EvalStatus.NOT_EVALUATED,
+  ]
+  mock_llm.generate_content_async.assert_not_called()
+
+
+@pytest.mark.parametrize("user_content", _NON_TEXT_CONTENTS, ids=_NON_TEXT_IDS)
+async def test_evaluate_intermediate_turn_skips_non_text_user_content(
+    mocker: MockerFixture,
+    user_content: types.Content,
+) -> None:
+  """Non-text intermediate turns return NOT_EVALUATED without judge calls."""
+  mock_llm = _mock_judge_llm(mocker)
+  evaluator = _create_test_evaluator(num_samples=1)
+  turn_0 = _create_test_invocation("turn_0", user_content="start")
+  turn_1 = Invocation(invocation_id="turn_1", user_content=user_content)
+  scenario = _create_test_conversation_scenario(starting_prompt="start")
+
+  turn_result = await evaluator._evaluate_intermediate_turn(  # pylint: disable=protected-access
+      invocation_at_step=turn_1,
+      invocation_history=[turn_0],
+      conversation_scenario=scenario,
+  )
+
+  assert turn_result.score is None
+  assert turn_result.eval_status == EvalStatus.NOT_EVALUATED
+  mock_llm.generate_content_async.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "final_user_content",
+    [None, *_NON_TEXT_CONTENTS],
+    ids=["empty_history", "audio_only_final", "thought_only_final"],
+)
+async def test_evaluate_stop_signal_turn_skips_non_text_final_turn(
+    mocker: MockerFixture,
+    final_user_content: types.Content | None,
+) -> None:
+  """Stop-signal check returns NOT_EVALUATED when final user turn lacks text."""
+  mock_llm = _mock_judge_llm(mocker)
+  evaluator = _create_test_evaluator(num_samples=1)
+  history: list[Invocation] = []
+  if final_user_content is not None:
+    history = [
+        _create_test_invocation("turn_0", user_content="start"),
+        Invocation(invocation_id="turn_1", user_content=final_user_content),
+    ]
+
+  turn_result = await evaluator._evaluate_stop_signal_turn(  # pylint: disable=protected-access
+      invocation_history=history,
+      conversation_scenario=_create_test_conversation_scenario(
+          starting_prompt="start"
+      ),
+  )
+
+  assert turn_result.score is None
+  assert turn_result.eval_status == EvalStatus.NOT_EVALUATED
+  mock_llm.generate_content_async.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "final_user_content", _NON_TEXT_CONTENTS, ids=_NON_TEXT_IDS
+)
+@pytest.mark.parametrize(
+    "mid_turns", [["follow up"], []], ids=["three_turns", "two_turns"]
+)
+async def test_evaluate_invocations_mixed_ending_in_non_text_skips_stop_signal(
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    final_user_content: types.Content,
+    mid_turns: list[str],
+) -> None:
+  """Mixed conversation ending in non-text skips stop-signal without failure."""
+  judged_responses: list[str] = []
+
+  async def mock_generate(llm_request: LlmRequest):
+    prompt = llm_request.contents[0].parts[0].text
+    _, response_section = prompt.split("# Generated User Response\n", 1)
+    judged_responses.append(response_section.splitlines()[0].strip())
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text='{"is_valid": "valid"}')],
+            role="model",
+        )
+    )
+
+  _mock_judge_llm(mocker).generate_content_async = mock_generate
+  evaluator = _create_test_evaluator(num_samples=1)
+  invocations = [
+      _create_test_invocation("turn_0", user_content="start"),
+      *(
+          _create_test_invocation(f"turn_{i}", user_content=text)
+          for i, text in enumerate(mid_turns, start=1)
+      ),
+      Invocation(
+          invocation_id=f"turn_{len(mid_turns) + 1}",
+          user_content=final_user_content,
+      ),
+  ]
+
+  with caplog.at_level(logging.WARNING, logger=_MODULE_LOGGER_NAME):
+    result = await evaluator.evaluate_invocations(
+        actual_invocations=invocations,
+        conversation_scenario=_create_test_conversation_scenario(
+            starting_prompt="start"
+        ),
+    )
+
+  assert result.overall_score == 1.0
+  assert result.overall_eval_status == EvalStatus.PASSED
+  assert [r.eval_status for r in result.per_invocation_results] == [
+      EvalStatus.PASSED,
+      *([EvalStatus.PASSED] * len(mid_turns)),
+      EvalStatus.NOT_EVALUATED,
+  ]
+  assert judged_responses == mid_turns
+  _assert_warnings(caplog, (f"Skipped 1 of {len(invocations)}",))
 
 
 def test_aggregate_conversation_results_all_pass_produces_pass():

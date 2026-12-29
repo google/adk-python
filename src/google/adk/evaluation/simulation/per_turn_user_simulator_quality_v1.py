@@ -84,19 +84,32 @@ def _parse_llm_response(response: str) -> Label:
     return Label.NOT_FOUND
 
 
+def _get_non_thought_text(content: genai_types.Content | None) -> str | None:
+  """Returns joined non-thought text, or None if no such part exists."""
+  # Keep explicit Part(text="") as ""; treat audio-only/thought-only as None.
+  if (
+      not content
+      or not content.parts
+      or not any(
+          part.text is not None and not part.thought for part in content.parts
+      )
+  ):
+    return None
+  return get_text_from_content(content)
+
+
 def _format_conversation_history(invocations: list[Invocation]) -> str:
   conversation_history = []
   for invocation in invocations:
-    if invocation.user_content is not None and invocation.user_content.parts:
-      conversation_history.append(
-          f"user: {get_text_from_content(invocation.user_content)}"
-      )
+    user_text = _get_non_thought_text(invocation.user_content)
+    if user_text is not None:
+      conversation_history.append(f"user: {user_text}")
 
     final_response = invocation.final_response
-    if final_response is not None:
-      conversation_history.append(
-          f"{final_response.role}: {get_text_from_content(final_response)}"
-      )
+    final_response_text = _get_non_thought_text(final_response)
+    if final_response is not None and final_response_text is not None:
+      role = final_response.role or "model"
+      conversation_history.append(f"{role}: {final_response_text}")
   return "\n\n".join(conversation_history)
 
 
@@ -207,11 +220,14 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     results.extend(gathered_results[:-1])
     stop_signal_evaluation = gathered_results[-1]
 
+    final_turn_has_text = (
+        _get_non_thought_text(actual_invocations[-1].user_content) is not None
+    )
     # If the conversation did not end correctly, indicate so by marking the
     # last user turn as failed.
     if stop_signal_evaluation.eval_status == EvalStatus.FAILED:
       results[-1] = stop_signal_evaluation
-    elif _is_unevaluated(stop_signal_evaluation):
+    elif final_turn_has_text and _is_unevaluated(stop_signal_evaluation):
       logger.warning(
           "Stop-signal evaluation for metric `%s` could not be evaluated"
           " and was skipped.",
@@ -221,8 +237,15 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     # Prevent a complete judge outage from silently reporting 1.0 PASSED based
     # solely on the deterministic turn-0 starting-prompt check (including in
     # AgentEvaluator, which averages scored per_invocation_results directly).
+    any_judge_turn_has_text = final_turn_has_text or any(
+        _get_non_thought_text(inv.user_content) is not None
+        for inv in actual_invocations[1:]
+    )
     if (
-        all(_is_unevaluated(judge_result) for judge_result in gathered_results)
+        any_judge_turn_has_text
+        and all(
+            _is_unevaluated(judge_result) for judge_result in gathered_results
+        )
         and results[0].eval_status != EvalStatus.FAILED
     ):
       results[0] = PerInvocationResult(
@@ -350,13 +373,7 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
       first_invocation: Invocation,
       conversation_scenario: ConversationScenario,
   ) -> PerInvocationResult:
-    if first_invocation.user_content is None:
-      return PerInvocationResult(
-          actual_invocation=first_invocation,
-          eval_status=EvalStatus.NOT_EVALUATED,
-      )
-
-    user_text = get_text_from_content(first_invocation.user_content)
+    user_text = _get_non_thought_text(first_invocation.user_content)
     if user_text is None:
       return PerInvocationResult(
           actual_invocation=first_invocation,
@@ -379,6 +396,11 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
       conversation_scenario: ConversationScenario,
       semaphore: asyncio.Semaphore | None = None,
   ) -> PerInvocationResult:
+    if _get_non_thought_text(invocation_at_step.user_content) is None:
+      return PerInvocationResult(
+          actual_invocation=invocation_at_step,
+          eval_status=EvalStatus.NOT_EVALUATED,
+      )
 
     auto_rater_prompt = self._format_llm_prompt(
         invocation=invocation_at_step,
@@ -432,8 +454,17 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
       conversation_scenario: ConversationScenario,
       semaphore: asyncio.Semaphore | None = None,
   ) -> PerInvocationResult:
+    stop_signal_invocation = _get_stop_signal_invocation(self._stop_signal)
+    if (
+        not invocation_history
+        or _get_non_thought_text(invocation_history[-1].user_content) is None
+    ):
+      return PerInvocationResult(
+          actual_invocation=stop_signal_invocation,
+          eval_status=EvalStatus.NOT_EVALUATED,
+      )
     return await self._evaluate_intermediate_turn(
-        invocation_at_step=_get_stop_signal_invocation(self._stop_signal),
+        invocation_at_step=stop_signal_invocation,
         invocation_history=invocation_history,
         conversation_scenario=conversation_scenario,
         semaphore=semaphore,
