@@ -233,6 +233,31 @@ class TestSingleTurnVertexAiEvalFacade:
         vertexai_types.PrebuiltMetric.COHERENCE.name
     ]
 
+  def test_evaluate_invocations_passes_when_every_invocation_meets_threshold(
+      self, mocker
+  ):
+    """Six turns that each score the threshold do not average to below it."""
+    mocker.patch("google.adk.dependencies._agentplatform.agentplatform.Client")
+    mocker.patch(
+        "google.adk.evaluation.vertex_ai_eval_facade._VertexAiEvalFacade._perform_eval",
+        return_value=vertexai_types.EvaluationResult(
+            summary_metrics=[
+                vertexai_types.AggregatedMetricResult(mean_score=0.8)
+            ],
+            eval_case_results=[],
+        ),
+    )
+    content = genai_types.Content(parts=[genai_types.Part(text="test")])
+    invocations = [Invocation(user_content=content, final_response=content)] * 6
+    evaluator = _SingleTurnVertexAiEvalFacade(
+        threshold=0.8, metric_name=vertexai_types.PrebuiltMetric.COHERENCE
+    )
+
+    result = evaluator.evaluate_invocations(invocations, invocations)
+
+    assert result.overall_score == 0.8
+    assert result.overall_eval_status == EvalStatus.PASSED
+
   def test_evaluate_invocations_metric_multiple_invocations(self, mocker):
     """Test evaluate_invocations function for a metric with multiple invocations."""
     mocker.patch("google.adk.dependencies._agentplatform.agentplatform.Client")

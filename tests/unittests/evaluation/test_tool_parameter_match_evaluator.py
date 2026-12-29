@@ -497,6 +497,34 @@ async def test_natural_language_argument_uses_its_own_matcher():
   assert result.overall_score == 0.5
 
 
+@pytest.mark.parametrize(
+    ("num_turns", "calls_per_turn"),
+    [
+        pytest.param(6, 1, id="turns"),
+        pytest.param(1, 6, id="calls_in_one_turn"),
+    ],
+)
+async def test_passes_when_every_call_meets_threshold(
+    num_turns: int, calls_per_turn: int
+):
+  """Calls that each score the threshold do not average to below it."""
+  args = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}
+  # One wrong argument out of five scores 0.8.
+  actual_call = genai_types.FunctionCall(name="book", args={**args, "e": 0})
+  expected_call = genai_types.FunctionCall(name="book", args=args)
+  actual = _invocation(*[actual_call] * calls_per_turn)
+  expected = _invocation(*[expected_call] * calls_per_turn)
+
+  result = await _evaluate(
+      [actual] * num_turns,
+      [expected] * num_turns,
+      EvalMetric(metric_name=_METRIC_NAME, threshold=0.8),
+  )
+
+  assert result.overall_score == 0.8
+  assert result.overall_eval_status == EvalStatus.PASSED
+
+
 async def test_paired_calls_are_scored_concurrently():
   """Each paired call is scored at the same time, not one after another."""
   barrier = asyncio.Barrier(2)

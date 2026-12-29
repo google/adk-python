@@ -334,6 +334,31 @@ async def test_score_is_mean_of_arg_scores():
   assert result.score == 0.75
 
 
+async def test_score_of_equally_scored_args_is_that_score():
+  """Arguments that all score 0.7 average to 0.7, not to just below it."""
+
+  class _PartialMatcher(BaseArgMatcher):
+    type: Literal['partial'] = 'partial'
+
+    async def match(
+        self,
+        *,
+        tool_name: str,
+        arg_name: str,
+        expected: object,
+        actual: object,
+    ) -> ArgMatchResult:
+      return ArgMatchResult(matched=True, score=0.7)
+
+  args = {'a': 1, 'b': 2, 'c': 3}
+
+  result = await ToolArgsMatcher(default_matcher=_PartialMatcher()).match(
+      tool_name='tool', expected=args, actual=args
+  )
+
+  assert result.score == 0.7
+
+
 async def test_per_arg_results_follow_expected_order():
   """Per-argument results are listed in the order of `expected`."""
   matcher = ToolArgsMatcher(per_arg_matchers={'a': _RecordingMatcher()})

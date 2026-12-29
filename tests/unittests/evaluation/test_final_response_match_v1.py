@@ -484,6 +484,18 @@ def test_rouge_evaluator_rejects_metric_without_a_threshold():
     RougeEvaluator(EvalMetric(metric_name="response_match_score"))
 
 
+def test_rouge_evaluator_passes_when_every_invocation_meets_threshold():
+  """Six turns that each score the threshold do not average to below it."""
+  actual, expected = _create_test_invocations("the flight", "the flight today")
+  evaluator = _create_test_rouge_evaluator(threshold=0.8)
+
+  result = evaluator.evaluate_invocations([actual] * 6, [expected] * 6)
+
+  assert [r.score for r in result.per_invocation_results] == [0.8] * 6
+  assert result.overall_score == 0.8
+  assert result.overall_eval_status == EvalStatus.PASSED
+
+
 def test_rouge_evaluator_ignores_thought_parts():
   """Thought parts in the final response are not scored as answer text."""
   rouge_evaluator = _create_test_rouge_evaluator(threshold=0.8)

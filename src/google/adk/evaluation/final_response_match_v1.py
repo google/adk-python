@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import statistics
 from typing import Any
 import unicodedata
 
@@ -56,8 +57,7 @@ class RougeEvaluator(Evaluator):
 
     threshold = self._threshold
 
-    total_score = 0.0
-    num_invocations = 0
+    scores = []
     per_invocation_results = []
     for actual, expected in zip(
         actual_invocations, expected_invocations, strict=True
@@ -76,11 +76,10 @@ class RougeEvaluator(Evaluator):
               eval_status=_get_eval_status(score, threshold),
           )
       )
-      total_score += score
-      num_invocations += 1
+      scores.append(score)
 
     if per_invocation_results:
-      overall_score = total_score / num_invocations
+      overall_score = statistics.mean(scores)
       return EvaluationResult(
           overall_score=overall_score,
           overall_eval_status=_get_eval_status(overall_score, threshold),
