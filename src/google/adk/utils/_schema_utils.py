@@ -928,8 +928,8 @@ def preprocess_args(
   signature expects a BaseModel subclass, an Optional or list of one, raw
   values to the member where it expects an Enum, Optional[Enum] or
   list[Enum], ISO 8601 strings to the value where it expects a datetime, date,
-  time or timedelta, and integral floats to int where it expects int or
-  list[int].
+  time, timedelta or a list of one of these, and integral floats to int where
+  it expects int or list[int].
 
   Args:
     args: The incoming argument dictionary to preprocess.
@@ -1010,8 +1010,7 @@ def preprocess_args(
           continue
 
         # The declaration describes these types as ISO 8601 strings, so the
-        # model sends a string back. Parse it into the declared type. Only the
-        # scalar and Optional forms are parsed; a list of them is left as is.
+        # model sends a string back. Parse it into the declared type.
         if target_type in _ISO_8601_TYPES:
           if isinstance(args[param_name], str):
             try:
@@ -1071,12 +1070,39 @@ def preprocess_args(
           converted_args[param_name] = coerced_items
           continue
 
-        # The declaration lists an enum's values, so each element of a
-        # list[Enum] argument comes back as a value. Look up the members so
-        # the function gets the Enums it declared.
         item_types = (
             get_args(target_type) if get_origin(target_type) is list else ()
         )
+        # Reuse one adapter per list. A malformed item should not prevent
+        # conversion of the other dates or change their order.
+        if (
+            len(item_types) == 1
+            and item_types[0] in _ISO_8601_TYPES
+            and isinstance(args[param_name], list)
+        ):
+          adapter = TypeAdapter(item_types[0])
+          items = args[param_name].copy()
+          invalid_count = 0
+          for index, item in enumerate(items):
+            if isinstance(item, str):
+              try:
+                items[index] = adapter.validate_python(item)
+              except ValueError:
+                invalid_count += 1
+          if invalid_count:
+            logger.warning(
+                "Failed to convert %d item(s) of argument '%s' to %s;"
+                " passing those items through unchanged.",
+                invalid_count,
+                param_name,
+                item_types[0].__name__,
+            )
+          converted_args[param_name] = items
+          continue
+
+        # The declaration lists an enum's values, so each element of a
+        # list[Enum] argument comes back as a value. Look up the members so
+        # the function gets the Enums it declared.
         if (
             len(item_types) == 1
             and inspect.isclass(item_types[0])
