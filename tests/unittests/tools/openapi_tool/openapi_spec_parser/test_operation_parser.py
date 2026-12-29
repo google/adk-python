@@ -249,6 +249,229 @@ def test_request_body_with_only_read_only_properties_yields_no_params():
   assert parser.get_json_schema()['required'] == []
 
 
+def test_request_body_all_of_strips_read_only_properties_and_required():
+  """allOf request bodies omit readOnly properties and required entries."""
+  base_schema = Schema(
+      type='object',
+      required=['recordId', 'tenantId'],
+      properties={
+          'recordId': Schema(type='string', readOnly=True),
+          'createdAt': Schema(type='string', readOnly=True),
+          'tenantId': Schema(type='string'),
+      },
+  )
+  extension_schema = Schema(
+      type='object',
+      required=['recordId', 'summary', 'editableNote', 'secretToken'],
+      properties={
+          'summary': Schema(type='string'),
+          'editableNote': Schema(type='string', readOnly=False),
+          'secretToken': Schema(type='string', writeOnly=True),
+          'parent': Schema(
+              type='object',
+              required=['recordId'],
+              properties={
+                  'recordId': Schema(type='string'),
+              },
+          ),
+      },
+  )
+  shared_all_of = Schema(allOf=[base_schema, extension_schema])
+  operation = Operation(
+      operationId='createAllOfRecord',
+      requestBody=RequestBody(
+          content={'application/json': MediaType(schema=shared_all_of)}
+      ),
+      responses={
+          '201': Response(
+              description='Created',
+              content={'application/json': MediaType(schema=shared_all_of)},
+          )
+      },
+  )
+
+  parser = OperationParser(operation)
+
+  params = parser.get_parameters()
+  assert [(p.original_name, p.py_name) for p in params] == [('body', 'body')]
+
+  json_schema = parser.get_json_schema()
+  all_of = json_schema['properties']['body']['allOf']
+  assert set(all_of[0]['properties']) == {'tenantId'}
+  assert all_of[0]['required'] == ['tenantId']
+  assert set(all_of[1]['properties']) == {
+      'summary',
+      'editableNote',
+      'secretToken',
+      'parent',
+  }
+  assert all_of[1]['required'] == ['summary', 'editableNote', 'secretToken']
+  # Nested child property with the same name stays writable.
+  assert 'recordId' in all_of[1]['properties']['parent']['properties']
+  assert all_of[1]['properties']['parent']['required'] == ['recordId']
+
+  # Shared response schema is not mutated.
+  return_schema = parser.get_return_value().param_schema
+  assert isinstance(return_schema, Schema)
+  assert return_schema.allOf is not None
+  return_base = return_schema.allOf[0]
+  assert isinstance(return_base, Schema)
+  assert return_base.properties is not None
+  assert 'recordId' in return_base.properties
+  assert 'createdAt' in return_base.properties
+  assert return_base.required == ['recordId', 'tenantId']
+  return_ext = return_schema.allOf[1]
+  assert isinstance(return_ext, Schema)
+  assert return_ext.required == [
+      'recordId',
+      'summary',
+      'editableNote',
+      'secretToken',
+  ]
+
+
+def test_request_body_all_of_base_with_only_read_only_clears_properties():
+  """An allOf base schema with only readOnly fields drops properties/required."""
+  operation = Operation(
+      operationId='createFromReadOnlyBase',
+      requestBody=RequestBody(
+          content={
+              'application/json': MediaType(
+                  schema=Schema(
+                      allOf=[
+                          Schema(
+                              type='object',
+                              required=['recordId'],
+                              properties={
+                                  'recordId': Schema(
+                                      type='string', readOnly=True
+                                  ),
+                              },
+                          ),
+                          Schema(
+                              type='object',
+                              required=['summary'],
+                              properties={
+                                  'summary': Schema(type='string'),
+                              },
+                          ),
+                      ]
+                  )
+              )
+          }
+      ),
+  )
+
+  parser = OperationParser(operation)
+
+  all_of = parser.get_json_schema()['properties']['body']['allOf']
+  assert 'properties' not in all_of[0]
+  assert 'required' not in all_of[0]
+  assert set(all_of[1]['properties']) == {'summary'}
+  assert all_of[1]['required'] == ['summary']
+
+
+def test_request_body_array_strips_read_only_item_properties_and_required():
+  """Array request bodies strip readOnly properties from item schemas."""
+  item_schema = Schema(
+      type='object',
+      required=['recordId', 'summary', 'editableNote', 'secretToken'],
+      properties={
+          'recordId': Schema(type='string', readOnly=True),
+          'createdAt': Schema(type='string', readOnly=True),
+          'summary': Schema(type='string'),
+          'editableNote': Schema(type='string', readOnly=False),
+          'secretToken': Schema(type='string', writeOnly=True),
+      },
+  )
+  shared_array_schema = Schema(type='array', items=item_schema)
+  operation = Operation(
+      operationId='batchCreateRecords',
+      requestBody=RequestBody(
+          content={'application/json': MediaType(schema=shared_array_schema)}
+      ),
+      responses={
+          '201': Response(
+              description='Created',
+              content={
+                  'application/json': MediaType(schema=shared_array_schema)
+              },
+          )
+      },
+  )
+
+  parser = OperationParser(operation)
+
+  params = parser.get_parameters()
+  assert [(p.original_name, p.py_name) for p in params] == [('array', 'array')]
+
+  items_schema = parser.get_json_schema()['properties']['array']['items']
+  assert set(items_schema['properties']) == {
+      'summary',
+      'editableNote',
+      'secretToken',
+  }
+  assert items_schema['required'] == [
+      'summary',
+      'editableNote',
+      'secretToken',
+  ]
+
+  # Shared response schema is not mutated.
+  return_schema = parser.get_return_value().param_schema
+  assert isinstance(return_schema, Schema)
+  assert isinstance(return_schema.items, Schema)
+  assert return_schema.items.properties is not None
+  assert 'recordId' in return_schema.items.properties
+  assert 'createdAt' in return_schema.items.properties
+  assert return_schema.items.required == [
+      'recordId',
+      'summary',
+      'editableNote',
+      'secretToken',
+  ]
+
+
+def test_request_body_nested_object_and_all_of_ref_strip_read_only():
+  """Nested object fields and allOf-wrapped readOnly fields are stripped."""
+  operation = Operation(
+      operationId='createNested',
+      requestBody=RequestBody(
+          content={
+              'application/json': MediaType(
+                  schema=Schema(
+                      type='object',
+                      required=['wrappedId', 'metadata'],
+                      properties={
+                          'wrappedId': Schema(
+                              allOf=[Schema(type='string', readOnly=True)],
+                              description='Server-assigned identifier',
+                          ),
+                          'metadata': Schema(
+                              type='object',
+                              required=['etag', 'label'],
+                              properties={
+                                  'etag': Schema(type='string', readOnly=True),
+                                  'label': Schema(type='string'),
+                              },
+                          ),
+                      },
+                  )
+              )
+          }
+      ),
+  )
+
+  parser = OperationParser(operation)
+
+  json_schema = parser.get_json_schema()
+  assert set(json_schema['properties']) == {'metadata'}
+  assert json_schema['required'] == ['metadata']
+  metadata_schema = json_schema['properties']['metadata']
+  assert set(metadata_schema['properties']) == {'label'}
+  assert metadata_schema['required'] == ['label']
+
+
 def test_process_request_body_array():
   """Test _process_request_body method with array schema."""
   operation = Operation(

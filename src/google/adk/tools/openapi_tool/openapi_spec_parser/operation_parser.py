@@ -37,6 +37,235 @@ from ..common.common import rename_python_keywords
 _MAX_TOOL_NAME_LENGTH = 60
 
 
+def _is_read_only_schema(
+    schema: Schema | bool,
+    *,
+    _seen: frozenset[int] = frozenset(),
+) -> bool:
+  """Returns True if a schema or one of its allOf constituents is readOnly."""
+  if not isinstance(schema, Schema):
+    return False
+  if schema.readOnly is not None:
+    return bool(schema.readOnly)
+  schema_id = id(schema)
+  if schema_id in _seen or not schema.allOf:
+    return False
+  next_seen = _seen | {schema_id}
+  return any(
+      _is_read_only_schema(subschema, _seen=next_seen)
+      for subschema in schema.allOf
+  )
+
+
+def _collect_all_of_read_only_property_names(
+    schema: Schema,
+    *,
+    _seen: frozenset[int] = frozenset(),
+) -> set[str]:
+  """Collects readOnly property names on schema and its allOf branches."""
+  schema_id = id(schema)
+  if schema_id in _seen:
+    return set()
+  next_seen = _seen | {schema_id}
+
+  read_only_names: set[str] = set()
+  if schema.properties:
+    for prop_name, prop_schema in schema.properties.items():
+      if _is_read_only_schema(prop_schema):
+        read_only_names.add(prop_name)
+
+  if schema.allOf:
+    for subschema in schema.allOf:
+      if isinstance(subschema, Schema):
+        read_only_names.update(
+            _collect_all_of_read_only_property_names(subschema, _seen=next_seen)
+        )
+
+  return read_only_names
+
+
+def _strip_read_only_schema_or_bool(
+    schema: Schema | bool,
+    *,
+    inherited_read_only: frozenset[str],
+    _seen: frozenset[int],
+) -> tuple[Schema | bool, bool]:
+  if not isinstance(schema, Schema):
+    return schema, False
+  stripped = _strip_read_only_properties(
+      schema,
+      inherited_read_only=inherited_read_only,
+      _seen=_seen,
+  )
+  return stripped, stripped is not schema
+
+
+def _strip_read_only_properties(
+    schema: Schema,
+    *,
+    inherited_read_only: frozenset[str] = frozenset(),
+    _seen: frozenset[int] = frozenset(),
+) -> Schema:
+  """Returns a copy of schema with readOnly properties removed recursively.
+
+  Does not mutate the input schema so shared schemas (such as those also used
+  for response definitions) remain intact. When no readOnly properties are
+  present, returns schema unchanged.
+  """
+  schema_id = id(schema)
+  if schema_id in _seen:
+    return schema
+  next_seen = _seen | {schema_id}
+
+  level_read_only = (
+      inherited_read_only | _collect_all_of_read_only_property_names(schema)
+  )
+
+  updates: dict[str, Any] = {}
+
+  if schema.properties is not None:
+    new_properties: dict[str, Schema | bool] = {}
+    props_changed = False
+    for prop_name, prop_schema in schema.properties.items():
+      if prop_name in level_read_only:
+        props_changed = True
+        continue
+      stripped_prop, prop_changed = _strip_read_only_schema_or_bool(
+          prop_schema,
+          inherited_read_only=frozenset(),
+          _seen=next_seen,
+      )
+      if prop_changed:
+        props_changed = True
+      new_properties[prop_name] = stripped_prop
+    if props_changed:
+      updates['properties'] = new_properties or None
+
+  if schema.required is not None and level_read_only:
+    new_required = [
+        name for name in schema.required if name not in level_read_only
+    ]
+    if len(new_required) != len(schema.required):
+      updates['required'] = new_required or None
+
+  if schema.dependentRequired is not None and level_read_only:
+    new_dep_required: dict[str, set[str]] = {}
+    dep_changed = False
+    for prop_name, required_names in schema.dependentRequired.items():
+      if prop_name in level_read_only:
+        dep_changed = True
+        continue
+      filtered_names = required_names - level_read_only
+      if len(filtered_names) != len(required_names):
+        dep_changed = True
+      if filtered_names or not required_names:
+        new_dep_required[prop_name] = filtered_names
+    if dep_changed:
+      updates['dependentRequired'] = new_dep_required or None
+
+  # Same-level composition keywords share the enclosing object's readOnly names.
+  for list_field in ('allOf', 'anyOf', 'oneOf'):
+    subschemas: list[Schema | bool] | None = getattr(schema, list_field)
+    if subschemas is not None:
+      new_subschemas: list[Schema | bool] = []
+      list_changed = False
+      for subschema in subschemas:
+        stripped_sub, sub_changed = _strip_read_only_schema_or_bool(
+            subschema,
+            inherited_read_only=level_read_only,
+            _seen=next_seen,
+        )
+        if sub_changed:
+          list_changed = True
+        new_subschemas.append(stripped_sub)
+      if list_changed:
+        updates[list_field] = new_subschemas
+
+  for single_field in ('if_', 'then', 'else_'):
+    cond_subschema: Schema | bool | None = getattr(schema, single_field)
+    if cond_subschema is not None:
+      stripped_sub, sub_changed = _strip_read_only_schema_or_bool(
+          cond_subschema,
+          inherited_read_only=level_read_only,
+          _seen=next_seen,
+      )
+      if sub_changed:
+        updates[single_field] = stripped_sub
+
+  if schema.dependentSchemas is not None:
+    new_dep_schemas: dict[str, Schema | bool] = {}
+    dep_schemas_changed = False
+    for prop_name, dep_subschema in schema.dependentSchemas.items():
+      if prop_name in level_read_only:
+        dep_schemas_changed = True
+        continue
+      stripped_sub, sub_changed = _strip_read_only_schema_or_bool(
+          dep_subschema,
+          inherited_read_only=level_read_only,
+          _seen=next_seen,
+      )
+      if sub_changed:
+        dep_schemas_changed = True
+      new_dep_schemas[prop_name] = stripped_sub
+    if dep_schemas_changed:
+      updates['dependentSchemas'] = new_dep_schemas or None
+
+  # Child-level schema keywords describe nested values, so reset inherited
+  # readOnly names.
+  for single_field in (
+      'items',
+      'contains',
+      'additionalProperties',
+      'unevaluatedItems',
+      'unevaluatedProperties',
+  ):
+    child_schema: Schema | bool | None = getattr(schema, single_field)
+    if child_schema is not None:
+      stripped_child, child_changed = _strip_read_only_schema_or_bool(
+          child_schema,
+          inherited_read_only=frozenset(),
+          _seen=next_seen,
+      )
+      if child_changed:
+        updates[single_field] = stripped_child
+
+  if schema.prefixItems is not None:
+    new_prefix_items: list[Schema | bool] = []
+    prefix_changed = False
+    for item_schema in schema.prefixItems:
+      stripped_item, item_changed = _strip_read_only_schema_or_bool(
+          item_schema,
+          inherited_read_only=frozenset(),
+          _seen=next_seen,
+      )
+      if item_changed:
+        prefix_changed = True
+      new_prefix_items.append(stripped_item)
+    if prefix_changed:
+      updates['prefixItems'] = new_prefix_items
+
+  for dict_field in ('patternProperties', 'defs'):
+    schema_map: dict[str, Schema | bool] | None = getattr(schema, dict_field)
+    if schema_map is not None:
+      new_map: dict[str, Schema | bool] = {}
+      map_changed = False
+      for key, child_schema in schema_map.items():
+        stripped_child, child_changed = _strip_read_only_schema_or_bool(
+            child_schema,
+            inherited_read_only=frozenset(),
+            _seen=next_seen,
+        )
+        if child_changed:
+          map_changed = True
+        new_map[key] = stripped_child
+      if map_changed:
+        updates[dict_field] = new_map
+
+  if not updates:
+    return schema
+  return schema.model_copy(update=updates)
+
+
 def _required_scheme_name(
     security: list[dict[str, list[str]]] | None,
 ) -> str:
@@ -180,9 +409,14 @@ class OperationParser:
 
     # If request body is an object, expand the properties as parameters
     for media_type, media_type_object in content.items():
-      schema = _schema_from_openapi(
-          media_type_object.schema_,
-          context=f'request body media type {media_type!r}',
+      # readOnly properties are server-managed (response-only), so strip them
+      # (and their required entries) from request body schemas, including
+      # composed (allOf/oneOf/anyOf), array item, and nested object schemas.
+      schema = _strip_read_only_properties(
+          _schema_from_openapi(
+              media_type_object.schema_,
+              context=f'request body media type {media_type!r}',
+          )
       )
       description = request_body.description or ''
 
@@ -194,10 +428,6 @@ class OperationParser:
               prop_details,
               context=f'request body property {prop_name!r}',
           )
-          # readOnly properties are server-managed (response-only), so omit
-          # them from request parameters even when listed in schema.required.
-          if property_schema.readOnly:
-            continue
           self._params.append(
               ApiParameter(
                   original_name=prop_name,
