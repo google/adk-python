@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import logging
+import math
+from collections import OrderedDict
 from typing import Any
 from typing import Awaitable
 from typing import Callable
@@ -53,13 +55,15 @@ def _is_session_scoped_key(key: str) -> bool:
 def _state_values_equal(current: Any, target: Any) -> bool:
   """Compares state values, requiring the same Python type at every level.
 
-  Plain equality treats `True == 1`, `False == 0` and `1 == 1.0` as equal, so
-  a value whose type changed after the rewind point would look unchanged and
-  the rewind would leave the newer type in place. Dicts, lists and tuples are
-  compared element by element with the same rule so a type change nested
-  inside a container is detected too, and dict keys must match in type as
-  well as value (`{True: ...}` differs from `{1: ...}`). Dicts with the same
-  keys in a different order still compare equal.
+  Plain equality treats `True == 1`, `False == 0`, `1 == 1.0` and
+  `0.0 == -0.0` as equal, so a value whose type or zero sign changed after the
+  rewind point would look unchanged and the rewind would leave the newer value
+  in place. Dicts, lists and tuples are compared element by element with the
+  same rule so a type or sign change nested inside a container is detected
+  too, and dict keys must match in type as well as value (`{True: ...}` differs
+  from `{1: ...}`). Plain dicts with the same keys in a different order still
+  compare equal, while `OrderedDict`s must have the same key order so the
+  rewind restores it.
 
   Args:
     current: The value in the session's current state.
@@ -78,19 +82,27 @@ def _state_values_equal(current: Any, target: Any) -> bool:
     # Keys must match by type as well as value: dict lookup treats True and 1
     # (and 1 and 1.0) as the same key, so compare (type(key), key) pairs.
     target_by_typed_key = {
-        (type(key), key): value for key, value in target.items()
+        (type(key), key): (key, value) for key, value in target.items()
     }
     for key, value in current.items():
       typed_key = (type(key), key)
       if typed_key not in target_by_typed_key:
         return False
-      if not _state_values_equal(value, target_by_typed_key[typed_key]):
+      target_key, target_value = target_by_typed_key[typed_key]
+      if not _state_values_equal(key, target_key):
+        return False
+      if not _state_values_equal(value, target_value):
+        return False
+    if isinstance(current, OrderedDict):
+      if list(current) != list(target):
         return False
     return True
   if isinstance(current, (list, tuple)):
     return len(current) == len(target) and all(
         _state_values_equal(a, b) for a, b in zip(current, target)
     )
+  if isinstance(current, float) and current == 0.0 and target == 0.0:
+    return math.copysign(1.0, current) == math.copysign(1.0, target)
   return bool(current == target)
 
 

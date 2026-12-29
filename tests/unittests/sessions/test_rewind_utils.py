@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+from collections import OrderedDict
 from typing import Any
 from unittest import mock
 
@@ -176,6 +178,7 @@ def _assert_same_value_and_type(actual: Any, expected: Any) -> None:
             {"items": [{"enabled": 1}, 1.0]},
             id="dict_in_list",
         ),
+        pytest.param(("a", True), ("a", 1), id="nested_tuple"),
         pytest.param(
             {True: "ok"}, {1: "ok"}, id="dict_bool_key_to_int_key"
         ),
@@ -209,6 +212,108 @@ async def test_compute_state_delta_restores_value_whose_type_changed(
 
   assert list(delta) == ["setting"]
   _assert_same_value_and_type(delta["setting"], value_at_rewind)
+
+
+@pytest.mark.parametrize(
+    "value_at_rewind, current_value",
+    [
+        pytest.param(0.0, -0.0, id="positive_to_negative_zero"),
+        pytest.param(-0.0, 0.0, id="negative_to_positive_zero"),
+        pytest.param(
+            {"offset": 0.0, "scale": 1.5},
+            {"offset": -0.0, "scale": 1.5},
+            id="zero_nested_in_dict",
+        ),
+        pytest.param([0.0, 2.5], [-0.0, 2.5], id="zero_nested_in_list"),
+        pytest.param((0.0, 2.5), (-0.0, 2.5), id="zero_nested_in_tuple"),
+    ],
+)
+async def test_compute_state_delta_restores_signed_zero(
+    value_at_rewind, current_value
+):
+  """A zero whose sign flipped is restored though 0.0 == -0.0."""
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      state={"setting": current_value},
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(state_delta={"setting": value_at_rewind}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(state_delta={"setting": current_value}),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_state_delta_for_rewind(session, 1)
+
+  assert list(delta) == ["setting"]
+  restored = delta["setting"]
+  if isinstance(restored, (dict, list, tuple)):
+    assert repr(restored) == repr(value_at_rewind)
+  else:
+    assert math.copysign(1.0, restored) == math.copysign(
+        1.0, value_at_rewind
+    )
+
+
+async def test_compute_state_delta_restores_ordered_dict_key_order():
+  """OrderedDicts with the same keys in a different order are not equal."""
+  value_at_rewind = OrderedDict([("a", 1), ("b", 2)])
+  current_value = OrderedDict([("b", 2), ("a", 1)])
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      state={"setting": current_value},
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(state_delta={"setting": value_at_rewind}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(state_delta={"setting": current_value}),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_state_delta_for_rewind(session, 1)
+
+  assert list(delta) == ["setting"]
+  assert isinstance(delta["setting"], OrderedDict)
+  assert list(delta["setting"]) == ["a", "b"]
+
+
+async def test_compute_state_delta_leaves_same_order_ordered_dict_untouched():
+  """OrderedDicts with the same keys in the same order stay out of the delta."""
+  value = OrderedDict([("a", 1), ("b", 2)])
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      state={"setting": copy.deepcopy(value)},
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(state_delta={"setting": value}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(
+                  state_delta={"setting": copy.deepcopy(value)}
+              ),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_state_delta_for_rewind(session, 1)
+
+  assert delta == {}
 
 
 @pytest.mark.parametrize(
@@ -454,6 +559,42 @@ async def test_rewind_session_restores_type_of_state_value():
   assert rewound_session.state["enabled"] is True
   assert type(rewound_session.state["limit"]) is int
   assert rewound_session.state["limit"] == 1
+
+
+async def test_rewind_session_restores_signed_zero_nested_float():
+  """Rewinding restores a zero sign that changed inside a nested container."""
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(
+      app_name="app", user_id="u1", session_id="s1"
+  )
+  await session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv1",
+          author="user",
+          actions=EventActions(state_delta={"metrics": {"offset": 0.0}}),
+      ),
+  )
+  await session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv2",
+          author="user",
+          actions=EventActions(state_delta={"metrics": {"offset": -0.0}}),
+      ),
+  )
+
+  await _rewind_utils.rewind_session(
+      session_service=session_service,
+      session=session,
+      rewind_before_invocation_id="inv2",
+  )
+
+  rewound_session = await session_service.get_session(
+      app_name="app", user_id="u1", session_id="s1"
+  )
+  restored = rewound_session.state["metrics"]["offset"]
+  assert math.copysign(1.0, restored) == 1.0
 
 
 async def test_rewind_session_restores_dict_with_type_changed_key():
