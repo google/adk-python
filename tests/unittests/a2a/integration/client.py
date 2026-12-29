@@ -31,6 +31,7 @@ def create_client(
     streaming: bool = False,
     mode: Literal["task"] | None = None,
     use_legacy: bool = False,
+    event_hooks: dict | None = None,
 ) -> RemoteA2aAgent:
   """Creates a RemoteA2aAgent connected to the provided FastAPI app.
 
@@ -42,13 +43,17 @@ def create_client(
       delegation that triggered it.
     use_legacy: Whether to leave out the new integration extension, as
       ``RemoteA2aAgent`` does by default.
+    event_hooks: Optional ``httpx`` event hooks, for example to record the
+      requests the agent sends.
 
   Returns:
     A RemoteA2aAgent instance.
   """
 
   client = httpx.AsyncClient(
-      transport=httpx.ASGITransport(app=app), base_url="http://test"
+      transport=httpx.ASGITransport(app=app),
+      base_url="http://test",
+      event_hooks=event_hooks,
   )
 
   client_config = _compat.make_client_config(

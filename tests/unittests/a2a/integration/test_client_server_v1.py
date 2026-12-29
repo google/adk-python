@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.types import Artifact
 from a2a.types import TaskArtifactUpdateEvent
 from google.adk.a2a import _compat
+from google.adk.a2a.agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from google.adk.a2a.executor.config import A2aAgentExecutorConfig
 from google.adk.a2a.executor.interceptors.include_artifacts_in_a2a_event import include_artifacts_in_a2a_event_interceptor
 from google.adk.agents.remote_a2a_agent import A2A_METADATA_PREFIX
@@ -222,6 +224,7 @@ async def _run_client(agent, *, message_text: str = "Hi"):
   artifact_deltas = []
   func_calls = []
   func_responses = []
+  responses = []
   async for event in client_runner.run_async(
       user_id="test_user", session_id="test_session", new_message=new_message
   ):
@@ -232,6 +235,11 @@ async def _run_client(agent, *, message_text: str = "Hi"):
         if part.function_response:
           func_responses.append(part.function_response)
     func_calls.extend(event.get_function_calls())
+    response = (event.custom_metadata or {}).get(
+        A2A_METADATA_PREFIX + "response"
+    )
+    if response is not None:
+      responses.append(response)
     if event.actions and event.actions.artifact_delta:
       artifact_deltas.append(event.actions.artifact_delta)
   return {
@@ -239,6 +247,7 @@ async def _run_client(agent, *, message_text: str = "Hi"):
       "artifact_deltas": artifact_deltas,
       "func_calls": func_calls,
       "func_responses": func_responses,
+      "responses": responses,
   }
 
 
@@ -258,6 +267,50 @@ async def test_non_streaming_round_trip():
   assert len(received_requests) == 1
   assert received_requests[0]["session_id"] is not None
   assert "Hello world" in result["texts"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "use_legacy, expected_extensions, expect_activated",
+    [
+        (False, [_NEW_A2A_ADK_INTEGRATION_EXTENSION], True),
+        (True, [], False),
+    ],
+)
+async def test_remote_agent_sends_integration_extension_header(
+    use_legacy, expected_extensions, expect_activated
+):
+  """RemoteA2aAgent sends its integration extension and the server uses it."""
+  sent_extensions = []
+
+  async def record(request):
+    value = request.headers.get(HTTP_EXTENSION_HEADER, "")
+    sent_extensions.append([uri for uri in value.split(",") if uri])
+
+  app = create_server_app_v1(_non_streaming_run_async([]))
+
+  async with app.router.lifespan_context(app):
+    agent = create_client(
+        app,
+        streaming=False,
+        use_legacy=use_legacy,
+        event_hooks={"request": [record]},
+    )
+    result = await _run_client(agent)
+
+  assert "Hello world" in result["texts"]
+  assert sent_extensions
+  assert all(sent == expected_extensions for sent in sent_extensions)
+  # The server's new executor marks its task metadata under the extension
+  # URI; the legacy executor, used when the extension is missing, does not.
+  assert result["responses"]
+  activated = [
+      (response.get("metadata") or {})
+      .get(_NEW_A2A_ADK_INTEGRATION_EXTENSION, {})
+      .get("adk_agent_executor_v2", False)
+      for response in result["responses"]
+  ]
+  assert all(flag is expect_activated for flag in activated)
 
 
 @pytest.mark.asyncio
