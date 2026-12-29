@@ -1168,7 +1168,7 @@ _BLOCKED_LOOP_TIMEOUT_SEC = 10
 # Each async wrapper and the blocking function it must offload, plus the
 # minimal positional args needed to call it.
 _ASYNC_WRAPPERS = [
-    ("_load_skill_from_dir_async", "_load_skill_from_dir", ("skill-dir",)),
+    ("_load_skill_from_dir_async", "load_skill_from_dir", ("skill-dir",)),
     ("_load_skills_from_dir_async", "_load_skills_from_dir", ("skills-dir",)),
     ("_list_skills_in_dir_async", "_list_skills_in_dir", ("skills-dir",)),
     (
@@ -1233,7 +1233,7 @@ async def test_async_wrapper_keeps_event_loop_responsive(monkeypatch):
       )
     return "loaded"
 
-  monkeypatch.setattr(_utils, "_load_skill_from_dir", _blocking_loader)
+  monkeypatch.setattr(_utils, "load_skill_from_dir", _blocking_loader)
 
   async def _release_once_entered():
     # Only makes progress if the event loop was not blocked by the wrapper.
@@ -1261,7 +1261,7 @@ async def test_async_wrappers_run_concurrently(monkeypatch):
     barrier.wait()
     return skill_dir
 
-  monkeypatch.setattr(_utils, "_load_skill_from_dir", _rendezvous)
+  monkeypatch.setattr(_utils, "load_skill_from_dir", _rendezvous)
 
   results = await asyncio.wait_for(
       asyncio.gather(*(_load_skill_from_dir_async(f"s{i}") for i in range(3))),
@@ -1717,3 +1717,12 @@ def test__validate_relative_resource_path_rejects_dot_prefixed_windows_drive():
   for unsafe_path in ("./C:/evil.py", ".\\C:\\evil.py", "./c:evil.py"):
     with pytest.raises(ValueError, match="Unsafe path"):
       _validate_relative_resource_path(unsafe_path)
+
+
+def test_legacy__load_skill_from_dir_alias():
+  """Temporary alias keeps the legacy underscore name working."""
+  assert (
+      _utils._load_skill_from_dir
+      is _utils.load_skill_from_dir
+      is _load_skill_from_dir
+  )

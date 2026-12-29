@@ -137,6 +137,8 @@ class State:
   declared `list[str]`. A container with no
   JSON form equal to it, as when it holds a protobuf message or a datetime, is
   left out of the delta, along with writes into it this state recorded earlier.
+  If the same held container becomes JSON data again, tracking resumes and its
+  final value is recorded.
   """
 
   APP_PREFIX = "app:"
@@ -165,6 +167,13 @@ class State:
     # TODO: recorded keys are per State, so a container another context over
     # the same event re-records or makes non-JSON is not withdrawn.
     self._recorded_nested_keys: set[str] = set()
+    # Snapshot keys whose container currently has no JSON form equal to it.
+    # The snapshot is kept so tracking resumes if the same held container
+    # becomes JSON data again. Withdrawn keys were recorded before, so a
+    # JSON-equal return to their snapshot still owes the delta their
+    # withdrawal took; non-JSON keys were never recorded.
+    self._withdrawn_nested_keys: set[str] = set()
+    self._non_json_nested_keys: set[str] = set()
     # Tracks values this State wrote to _value/_delta so another context
     # updating the shared session dict supersedes our stale pending delta.
     self._written_values: dict[str, Any] = {}
@@ -183,6 +192,7 @@ class State:
           self._snapshots.pop(k, None)
           self._recorded_nested_keys.discard(k)
           self._forget_snapshot_baseline(k, written)
+          self._withdrawn_nested_keys.discard(k)
     # Evict snapshots whose live object changed so later reads re-snapshot it,
     # and refresh same-object snapshots for keys the child wrote so later
     # rollbacks (including via a held reference) are still detected.
@@ -195,11 +205,13 @@ class State:
         del self._snapshots[k]
         self._recorded_nested_keys.discard(k)
         self._forget_snapshot_baseline(k, handed_out)
+        self._withdrawn_nested_keys.discard(k)
         continue
       if current is not handed_out:
         del self._snapshots[k]
         self._recorded_nested_keys.discard(k)
         self._forget_snapshot_baseline(k, handed_out)
+        self._withdrawn_nested_keys.discard(k)
       elif k in keys and self._value.get(k) is current:
         # Private refresh only: the current contents are not revalidated
         # here, so they must not become a shared rollback baseline.
@@ -244,6 +256,7 @@ class State:
       self._written_values[key] = value
       self._snapshots.pop(key, None)
       self._recorded_nested_keys.discard(key)
+      self._withdrawn_nested_keys.discard(key)
       self._forget_snapshot_baseline(key)
       if isinstance(value, (dict, list)):
         publishable = True
@@ -270,6 +283,8 @@ class State:
     """
     self._register_baseline_owner()
     self._snapshots.pop(key, None)
+    self._withdrawn_nested_keys.discard(key)
+    self._non_json_nested_keys.discard(key)
     try:
       snapshot = copy.deepcopy(value)
       if bool(value != snapshot):
@@ -353,8 +368,10 @@ class State:
     with the copy taken when it was read. Every container a read handed out is
     compared on every call, so a caller that reads the delta repeatedly pays
     that comparison each time. A changed container with no JSON form equal to
-    it is not recorded, and one this state recorded earlier leaves the delta.
-    A changed container that fails schema validation is restored to its
+    it is not recorded, and one this state recorded earlier leaves the delta. A
+    container left out for having no JSON form stays snapshot-tracked, so it is
+    recorded again once it holds JSON data, unless it returns to its snapshot
+    value. A changed container that fails schema validation is restored to its
     snapshot and StateSchemaError is raised once every key has been checked.
     """
     first_schema_error: StateSchemaError | None = None
@@ -367,6 +384,7 @@ class State:
         del self._snapshots[key]
         self._recorded_nested_keys.discard(key)
         self._forget_snapshot_baseline(key, handed_out)
+        self._withdrawn_nested_keys.discard(key)
         continue
       # Another context may have assigned the key since the read, and its
       # value wins; only the container this state handed out is tracked.
@@ -374,17 +392,23 @@ class State:
         del self._snapshots[key]
         self._recorded_nested_keys.discard(key)
         self._forget_snapshot_baseline(key, handed_out)
+        self._withdrawn_nested_keys.discard(key)
         continue
       try:
         changed = bool(current != snapshot)
       except Exception:  # pylint: disable=broad-exception-caught
         changed = True
-      if changed:
-        # Hold the baseline lock across validate/record/remember (and
-        # the rollback fetch-restore-remember), so a concurrent sibling
-        # cannot roll back to a pre-record baseline between this key's
-        # validation and its baseline being remembered.
-        with _shared_snapshot_baselines_lock:
+      # A withdrawn write is still owed when its container is back to the
+      # snapshot value.
+      if not changed and key not in self._withdrawn_nested_keys:
+        self._non_json_nested_keys.discard(key)
+        continue
+      # Hold the baseline lock across validate/record/remember (and
+      # the rollback fetch-restore-remember), so a concurrent sibling
+      # cannot roll back to a pre-record baseline between this key's
+      # validation and its baseline being remembered.
+      with _shared_snapshot_baselines_lock:
+        if changed:
           if self._schema is not None and isinstance(self._schema, type):
             try:
               _validate_state_entry(self._schema, key, current)
@@ -399,11 +423,15 @@ class State:
               if first_schema_error is None:
                 first_schema_error = e
               continue
-          if not _equals_its_json_form(current):
-            del self._snapshots[key]
-            self._forget_snapshot_baseline(key, handed_out)
-            if key in self._recorded_nested_keys:
-              self._recorded_nested_keys.remove(key)
+        if not _equals_its_json_form(current):
+          # Keep the snapshot: if the same held container becomes JSON
+          # data again, a later pass records its final value. Only the
+          # transition is logged and withdrawn.
+          if key in self._recorded_nested_keys:
+            self._recorded_nested_keys.remove(key)
+            if key in self._delta:
+              self._withdrawn_nested_keys.add(key)
+              self._forget_snapshot_baseline(key, handed_out)
               self._delta.pop(key, None)
               self._written_values.pop(key, None)
               logger.debug(
@@ -411,20 +439,32 @@ class State:
                   " container has no JSON form equal to it.",
                   key,
               )
-            else:
-              logger.debug(
-                  "Nested write to state key %r not recorded: its container has"
-                  " no JSON form equal to it.",
-                  key,
-              )
+              continue
+          # An assigned value is in the delta as is, so a later write into it
+          # is compared with its current value, not the one assigned.
+          if key in self._delta:
+            self._take_snapshot(key, current)
             continue
-          if key not in self._delta:
-            self._recorded_nested_keys.add(key)
-          self._value[key] = current
-          self._delta[key] = current
-          self._written_values[key] = current
-          self._take_snapshot(key, current)
-          self._remember_snapshot_baseline(key)
+          if (
+              key not in self._non_json_nested_keys
+              and key not in self._withdrawn_nested_keys
+          ):
+            self._non_json_nested_keys.add(key)
+            logger.debug(
+                "Nested write to state key %r not recorded: its container has"
+                " no JSON form equal to it.",
+                key,
+            )
+          continue
+        self._withdrawn_nested_keys.discard(key)
+        self._non_json_nested_keys.discard(key)
+        if key not in self._delta:
+          self._recorded_nested_keys.add(key)
+        self._value[key] = current
+        self._delta[key] = current
+        self._written_values[key] = current
+        self._take_snapshot(key, current)
+        self._remember_snapshot_baseline(key)
     if first_schema_error is not None:
       raise first_schema_error
 
