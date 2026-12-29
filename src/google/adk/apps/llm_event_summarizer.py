@@ -147,7 +147,14 @@ class LlmEventSummarizer(BaseEventsSummarizer):
     limit = self._MAX_TOOL_CONTENT_CHARS
     if len(text) <= limit:
       return text
-    return f'{text[:limit]}... [truncated {len(text) - limit} chars]'
+    # End at the last space before the limit, so an ID or other value on the
+    # boundary is dropped whole instead of arriving cut short, where it would
+    # look complete. Text without a space in its second half is cut at the
+    # limit as before.
+    cut = text.rfind(' ', limit // 2, limit + 1)
+    if cut == -1:
+      cut = limit
+    return f'{text[:cut]}... [truncated {len(text) - cut} chars]'
 
   async def maybe_summarize_events(
       self, *, events: list[Event]

@@ -475,6 +475,17 @@ class TestLlmEventSummarizer(unittest.IsolatedAsyncioTestCase):
         formatted_history, 'user: Read my mail\nmodel: Here is your mail.'
     )
 
+  def test_truncate_does_not_split_a_value_on_the_boundary(self):
+    limit = self.compactor._MAX_TOOL_CONTENT_CHARS
+    # The cut at `limit` would land inside the ID B0TEST0018.
+    text = 'x' * (limit - 4) + ' B0TEST0018 more'
+
+    truncated = self.compactor._truncate(text)
+
+    self.assertNotIn('B0TE', truncated)
+    self.assertTrue(truncated.startswith('x' * (limit - 4) + '... [truncated'))
+    self.assertIn(f'[truncated {len(text) - (limit - 4)} chars]', truncated)
+
   def test_format_events_for_prompt_truncates_large_tool_response(self):
     limit = self.compactor._MAX_TOOL_CONTENT_CHARS
     large_value = 'x' * (limit + 500)
