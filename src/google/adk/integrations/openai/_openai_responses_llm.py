@@ -170,8 +170,11 @@ def _serialize_json_value(value: object) -> str:
       result = value['result']
       if isinstance(result, str):
         return result
-      return json.dumps(result, default=str)
-  return json.dumps(value, default=str)
+      value = result
+  # This JSON is model-visible text. Escape only lone surrogates, which
+  # cannot be encoded in the UTF-8 request body.
+  text = json.dumps(value, default=str, ensure_ascii=False)
+  return text.encode('utf-8', errors='backslashreplace').decode('utf-8')
 
 
 def _loads_json_object(value: str | None) -> dict[str, Any]:
