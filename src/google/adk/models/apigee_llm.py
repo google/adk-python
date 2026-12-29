@@ -405,6 +405,12 @@ def _parse_logprobs(
 
   chosen_candidates = []
   top_candidates = []
+  # `top_candidates` holds one entry per decoding step, so once any token
+  # carries `top_logprobs`, every token gets a row (empty when its list is
+  # missing or null) to keep the rows aligned with `chosen_candidates`.
+  has_top_logprobs = any(
+      item.get('top_logprobs') is not None for item in logprobs_data['content']
+  )
 
   for item in logprobs_data['content']:
     chosen_candidates.append(
@@ -416,9 +422,9 @@ def _parse_logprobs(
         )
     )
 
-    if 'top_logprobs' in item:
+    if has_top_logprobs:
       current_top_candidates = []
-      for top_item in item['top_logprobs'] or []:
+      for top_item in item.get('top_logprobs') or []:
         current_top_candidates.append(
             types.LogprobsResultCandidate(
                 token=top_item.get('token'),
@@ -1744,11 +1750,8 @@ class ChatCompletionsResponseHandler:
     chunk_function_call.name = function_call.name
 
     # Add support for gemini's thought_signature.
-    thought_signature = (
-        tool_call.get('extra_content', {})
-        .get('google', {})
-        .get('thought_signature', '')
-    )
+    google_extra = (tool_call.get('extra_content') or {}).get('google') or {}
+    thought_signature = google_extra.get('thought_signature', '')
     if thought_signature:
       if isinstance(thought_signature, str):
         thought_signature = base64.b64decode(thought_signature)
