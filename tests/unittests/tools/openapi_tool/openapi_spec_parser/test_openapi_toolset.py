@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 from typing import Any
 
@@ -20,11 +21,17 @@ from fastapi.openapi.models import APIKeyIn
 from fastapi.openapi.models import MediaType
 from fastapi.openapi.models import OAuth2
 from fastapi.openapi.models import ParameterInType
+from fastapi.openapi.models import Response
+from fastapi.openapi.models import Schema
 from fastapi.openapi.models import SecuritySchemeType
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
+from google.adk.features import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.models.llm_request import LlmRequest
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_toolset import OpenAPIToolset
 from google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool import RestApiTool
+import httpx
 import pytest
 import yaml
 
@@ -50,6 +57,120 @@ def test_openapi_toolset_initialization_from_dict(openapi_spec: dict):
   assert isinstance(toolset._tools, list)
   assert len(toolset._tools) == 5
   assert all(isinstance(tool, RestApiTool) for tool in toolset._tools)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("version", "method", "omit_readonly"),
+    [
+        ("3.0.3", "post", True),
+        ("3.0.4", "put", True),
+        ("3.1.0", "put", False),
+        ("3.1.1", "put", False),
+        ("3.2.1", "put", False),
+        (None, "put", False),
+    ],
+)
+@pytest.mark.parametrize("json_schema_enabled", [False, True])
+async def test_readonly_properties_follow_openapi_version(
+    version: str | None,
+    method: str,
+    omit_readonly: bool,
+    json_schema_enabled: bool,
+) -> None:
+  """Filter response-only fields for 3.0 while preserving other versions."""
+  record_schema: dict[str, Any] = {
+      "type": "object",
+      "required": ["record_id", "summary", "submission_token"],
+      "properties": {
+          "record_id": {"type": "string", "readOnly": True},
+          "created_at": {"type": "string", "readOnly": True},
+          "summary": {"type": "string"},
+          "submission_token": {"type": "string", "writeOnly": True},
+          "note": {"type": "string", "readOnly": False},
+      },
+  }
+  content = {
+      "application/json": {"schema": {"$ref": "#/components/schemas/Record"}}
+  }
+  spec: dict[str, Any] = {
+      "info": {"title": "Records", "version": "1"},
+      "servers": [{"url": "https://example.invalid"}],
+      "components": {"schemas": {"Record": record_schema}},
+      "paths": {
+          "/records/current": {
+              method: {
+                  "operationId": "write_record",
+                  "requestBody": {"required": True, "content": content},
+                  "responses": {
+                      "200": {"description": "OK", "content": content}
+                  },
+              }
+          }
+      },
+  }
+  if version is not None:
+    spec["openapi"] = version
+
+  supplied = {
+      "record_id": "existing-id",
+      "created_at": "existing-date",
+      "summary": "updated",
+      "submission_token": "example-token",
+      "note": "optional",
+  }
+  expected = dict(supplied)
+  required = set(record_schema["required"])
+  if omit_readonly:
+    del expected["record_id"]
+    del expected["created_at"]
+    required.remove("record_id")
+
+  received: list[dict[str, Any]] = []
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    received.append(json.loads(request.content))
+    return httpx.Response(200, json={"record_id": "existing-id"})
+
+  toolset = OpenAPIToolset(
+      spec_dict=spec,
+      httpx_client_factory=lambda: httpx.AsyncClient(
+          transport=httpx.MockTransport(handler)
+      ),
+      allow_private_network_access=True,
+  )
+  try:
+    (tool,) = await toolset.get_tools()
+    assert isinstance(tool, RestApiTool)
+    request = LlmRequest()
+    with temporary_feature_override(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, json_schema_enabled
+    ):
+      await tool.process_llm_request(tool_context=None, llm_request=request)
+    declaration = request.config.tools[0].function_declarations[0]
+    if json_schema_enabled:
+      assert declaration.parameters_json_schema is not None
+      schema = declaration.parameters_json_schema
+    else:
+      assert declaration.parameters is not None
+      schema = declaration.parameters.model_dump(exclude_none=True)
+    assert set(schema["properties"]) == set(expected)
+    assert set(schema["required"]) == required
+
+    result = await tool.run_async(args=supplied, tool_context=None)
+    assert received == [expected]
+    assert result == {"record_id": "existing-id"}
+    response = tool.operation.responses["200"]
+    assert isinstance(response, Response)
+    assert response.content is not None
+    response_schema = response.content["application/json"].schema_
+    assert isinstance(response_schema, Schema)
+    assert response_schema.properties is not None
+    assert response_schema.required is not None
+    assert "record_id" in response_schema.properties
+    assert "record_id" in response_schema.required
+  finally:
+    await toolset.close()
 
 
 def test_openapi_toolset_initialization_from_yaml_string(openapi_spec: dict):
