@@ -2796,7 +2796,7 @@ def _parse_deepseek_tool_calls_from_text(
       if tool_call:
         tool_calls.append(tool_call)
 
-  remainder = "".join(remainder_parts)
+  remainder = "".join(remainder_parts).strip("\r\n")
   return tool_calls, remainder if remainder.strip() else None
 
 
@@ -3388,7 +3388,12 @@ def _parse_tool_calls_from_text(
           code_start = json_end
         remainder_parts.append(text_block[cursor:pos])
         tool_calls.extend(json_calls)
-        cursor = pos = run_pos = end
+        # The decoder scans ahead for another call. Keep that whitespace in
+        # the visible text so a following Markdown code block stays indented.
+        cursor = (
+            json_end if _span_end_at(indented_code, end) is not None else end
+        )
+        pos = run_pos = end
         continue
     match = _CALL_BLOCK_RE.search(
         text_block, pos, run_pos if pos < run_pos else len(text_block)
@@ -3440,7 +3445,7 @@ def _parse_tool_calls_from_text(
     if start == run_pos:
       pos = run_pos = _skip_whitespace(text_block, end)
   remainder_parts.append(text_block[cursor:])
-  remainder = "".join(remainder_parts)
+  remainder = "".join(remainder_parts).strip("\r\n")
   return tool_calls, remainder if remainder.strip() else None
 
 
