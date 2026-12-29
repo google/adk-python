@@ -199,8 +199,10 @@ A built-in development UI to help you test, evaluate, debug, and showcase your a
 pip install "google-adk[eval]"
 ```
 
-Then, with `GOOGLE_API_KEY` set in your environment, run the bundled evaluation
-sample from the root of a clone of this repo:
+The bundled sample calls a live model. Set `GOOGLE_API_KEY` for the Gemini API
+or configure Vertex AI. See
+[how evaluation runs](https://github.com/google/adk-python/blob/main/contributing/samples/evaluation/README.md#how-evaluation-runs)
+for details. Then run the sample from the root of a clone of this repo:
 
 ```bash
 adk eval \
