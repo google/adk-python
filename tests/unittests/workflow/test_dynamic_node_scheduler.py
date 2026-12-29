@@ -1555,7 +1555,11 @@ async def test_dynamic_node_scheduler_transfer_defers_to_target_parent_scheduler
   assert mock_standalone.call_count == 1
   root_scheduler._execute_step.assert_awaited_once()
   assert root_scheduler._execute_step.await_args.args[0] is root_ctx
-  assert root_scheduler._execute_step.await_args.args[1] is parent
+  target = root_scheduler._execute_step.await_args.args[1]
+  assert target.name == parent.name
+  assert target.parent_agent is root
+  assert target.wait_for_output
+  assert not parent.wait_for_output
 
 
 @pytest.mark.asyncio

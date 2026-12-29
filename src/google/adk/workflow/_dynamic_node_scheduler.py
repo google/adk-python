@@ -380,7 +380,18 @@ class DynamicNodeScheduler:
         )
 
       curr_parent_ctx = next_parent_ctx
-      curr_node = target_agent
+      # Transferred chat agents must rerun after a tool confirmation, just
+      # like agents scheduled directly by run_node_internal.
+      curr_node = build_node(target_agent, default_llm_mode=AgentMode.CHAT)
+      if isinstance(curr_node, BaseAgent) and curr_node is not target_agent:
+        curr_node.parent_agent = target_agent.parent_agent
+        # Chat agents wait for the next turn for replay purposes. Keep that
+        # implicit wait distinct from a caller-requested output wait.
+        if (
+            getattr(curr_node, 'mode', None) == AgentMode.CHAT
+            and not target_agent.wait_for_output
+        ):
+          curr_node.model_fields_set.discard('wait_for_output')
       curr_name = target_agent.name
       curr_run_id = None
       curr_input = None
@@ -876,8 +887,14 @@ async def run_node_internal(
       raise NodeInterruptedError(interrupt_ids=child_ctx.interrupt_ids)
     if raise_on_wait and child_ctx.output is None and not transfer_to_agent:
       executed_node = child_ctx.node
-      if isinstance(executed_node, Workflow) or getattr(
-          executed_node, 'wait_for_output', False
+      implicit_chat_wait = (
+          isinstance(executed_node, BaseAgent)
+          and getattr(executed_node, 'mode', None) == AgentMode.CHAT
+          and 'wait_for_output' not in executed_node.model_fields_set
+      )
+      if isinstance(executed_node, Workflow) or (
+          getattr(executed_node, 'wait_for_output', False)
+          and not implicit_chat_wait
       ):
         raise NodeInterruptedError()
 
