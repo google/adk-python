@@ -53,7 +53,10 @@ from pydantic import BaseModel
 from pydantic import Field
 
 from ..agents.run_config import RunConfig
+from ..events._branch_path import BranchPath
 from ..events.event import Event
+from ..flows.llm_flows.core._finalizer import has_meaningful_content
+from ..flows.llm_flows.core._model_call import NO_CONTENT_ERROR_CODE
 from ..utils._error_reporting import report_error
 from ..utils.context_utils import Aclosing
 
@@ -147,6 +150,49 @@ def _is_transient_error(error: Exception) -> bool:
       or "rate limit" in err_msg
       or "quota" in err_msg
   )
+
+
+# ---------------------------------------------------------------------------
+# Runs that end in an error event
+# ---------------------------------------------------------------------------
+
+
+def _are_parallel(event: Event, other: Event) -> bool:
+  """Returns whether the events are on branches that run side by side."""
+  branches = [BranchPath.from_string(e.branch) for e in (event, other)]
+  return BranchPath.common_prefix(branches) not in branches
+
+
+def _unrecovered_error(events: list[Event]) -> Event | None:
+  """Returns the error event that the run ended with, or None if it ended well.
+
+  An agent reports a blocked, malformed or empty model response, or a failed
+  remote agent, in an event instead of raising. The run recovered from the error
+  if it went on afterwards. A parallel branch that goes on does not count.
+  """
+  errors: list[Event] = []
+  active_agents: set[str] = set()
+  for event in events:
+    if event._is_node_exception:
+      # If the run went on, the node was retried or its caller handled the
+      # exception. If not, the run raises it.
+      continue
+    if event.error_code == NO_CONTENT_ERROR_CODE and (
+        event.author in active_agents
+    ):
+      # An agent that has answered or called a tool may have nothing to add.
+      continue
+    has_result = event.output is not None or has_meaningful_content(event)
+    # An answer that was cut off is still an answer.
+    is_cut_off = has_result and (
+        event.error_code == types.FinishReason.MAX_TOKENS
+    )
+    if (event.error_code or event.error_message) and not is_cut_off:
+      errors.append(event)
+    elif has_result:
+      active_agents.add(event.author)
+      errors = [error for error in errors if _are_parallel(error, event)]
+  return errors[-1] if errors else None
 
 
 # ---------------------------------------------------------------------------
@@ -454,6 +500,8 @@ class TriggerRouter:
 
     Raises:
       TransientError: When retries are exhausted on a transient error.
+      RuntimeError: When the run ended in an error that the agent reported in an
+        event instead of raising it.
       Exception: For non-transient errors, re-raised immediately.
     """
     last_error: Exception | None = None
@@ -464,7 +512,7 @@ class TriggerRouter:
 
     for attempt in range(self._max_retries + 1):
       try:
-        return await self._run_agent(
+        events = await self._run_agent(
             app_name=app_name,
             user_id=user_id,
             message_text=message_text,
@@ -498,6 +546,16 @@ class TriggerRouter:
               self._max_retries + 1,
               e,
           )
+      else:
+        # The upstream service only sees the status code, so the request has to
+        # fail or the message is acknowledged and lost. This is outside the
+        # `try` because a run that has finished must not be repeated here.
+        if error := _unrecovered_error(events):
+          reason = ": ".join(
+              filter(None, (error.error_code, error.error_message))
+          )
+          raise RuntimeError(f"Agent run ended in an error: {reason}")
+        return events
 
     # The cause carries the provider's error text, which is for the log only --
     # chain it rather than formatting it into a message that reaches the caller.

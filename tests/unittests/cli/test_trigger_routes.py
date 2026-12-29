@@ -33,7 +33,13 @@ from fastapi import HTTPException
 from fastapi import Request
 from fastapi.testclient import TestClient
 from google.adk.agents.base_agent import BaseAgent
+from google.adk.agents.context import Context
+from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.loop_agent import LoopAgent
+from google.adk.agents.parallel_agent import ParallelAgent
 from google.adk.agents.run_config import RunConfig
+from google.adk.agents.sequential_agent import SequentialAgent
+from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
 from google.adk.cli import fast_api as fast_api_module
 from google.adk.cli import trigger_routes as trigger_routes_module
 from google.adk.cli.fast_api import get_fast_api_app
@@ -42,11 +48,19 @@ from google.adk.cli.trigger_routes import TransientError
 from google.adk.cli.trigger_routes import TRIGGER_DELIVERY_STATE_KEY
 from google.adk.cli.trigger_routes import TriggerRouter
 from google.adk.events.event import Event
+from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
+from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.utils._error_reporting import ENV_DEBUG_ERRORS
+from google.adk.workflow import FunctionNode
+from google.adk.workflow import RetryConfig
+from google.adk.workflow import START
+from google.adk.workflow import Workflow
 from google.genai import types
 import pytest
+
+from .. import testing_utils
 
 # ---------------------------------------------------------------------------
 # Dummy agent & mocked runner (same pattern as test_fast_api.py)
@@ -159,6 +173,8 @@ async def dummy_run_async_always_429(
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+_REAL_RUN_ASYNC = Runner.run_async
 
 
 @pytest.fixture(autouse=True)
@@ -1745,6 +1761,266 @@ class TestRetryLogic:
     assert resp.status_code == 500
     # Non-transient errors should NOT be retried — only 1 call
     assert call_count == 1
+
+
+# ===================================================================
+# Runs that end in an error event
+# ===================================================================
+
+_ANSWER = LlmResponse(content=types.ModelContent("Done."))
+_EMPTY = LlmResponse(finish_reason=types.FinishReason.STOP)
+_BLOCKED = LlmResponse(
+    error_code=types.FinishReason.SAFETY, error_message="Blocked"
+)
+_BLOCKED_MIDWAY = LlmResponse(
+    content=types.ModelContent("I will"),
+    error_code=types.FinishReason.SAFETY,
+    error_message="Blocked",
+)
+_CUT_OFF_ANSWER = LlmResponse(
+    content=types.ModelContent("Paid. The receipt is"),
+    error_code=types.FinishReason.MAX_TOKENS,
+)
+_CALL = types.ModelContent(types.Part.from_function_call(name="pay", args={}))
+_ONE_OF_TWO_CALLS_MALFORMED = LlmResponse(
+    content=_CALL, error_code=types.FinishReason.MALFORMED_FUNCTION_CALL
+)
+
+
+def _agent(name: str, *responses: LlmResponse, **kwargs) -> LlmAgent:
+  def pay() -> str:
+    return "paid"
+
+  return LlmAgent(
+      name=name,
+      model=testing_utils.MockModel.create(responses=list(responses)),
+      tools=[pay],
+      **kwargs,
+  )
+
+
+def _raise_once() -> MagicMock:
+  """A callback or function that fails on its first call only."""
+  return MagicMock(side_effect=[TimeoutError("no answer"), None])
+
+
+class _FailingAgent(BaseAgent):
+
+  async def _run_async_impl(self, ctx):
+    yield Event(author=self.name, error_message="Remote agent is down")
+
+
+def _workflow_with_fallback() -> Workflow:
+  agent = _agent("a", _BLOCKED)
+
+  async def answer(ctx: Context) -> str:
+    return await ctx.run_node(agent) or "No answer."
+
+  node = FunctionNode(func=answer, rerun_on_resume=True)
+  return Workflow(name="workflow", edges=[(START, node)])
+
+
+def _workflow_with_retried_node() -> Workflow:
+  save = _raise_once()
+
+  def save_invoice() -> None:
+    save()
+
+  retry_config = RetryConfig(max_attempts=2, initial_delay=0)
+  node = FunctionNode(func=save_invoice, retry_config=retry_config)
+  return Workflow(name="workflow", edges=[(START, node)])
+
+
+@pytest.mark.parametrize(
+    "path, payload",
+    [
+        (
+            "/apps/test_app/trigger/pubsub",
+            {"message": {"data": base64.b64encode(b"x").decode("utf-8")}},
+        ),
+        ("/apps/test_app/trigger/eventarc", {"data": {"test": True}}),
+    ],
+    ids=["pubsub", "eventarc"],
+)
+class TestErrorEvents:
+  """A model failure reaches the triggers as an event, not as an exception."""
+
+  @pytest.fixture(autouse=True)
+  def use_real_runner(self, patch_runner, monkeypatch):
+    monkeypatch.setattr(Runner, "run_async", _REAL_RUN_ASYNC)
+
+  @pytest.fixture
+  def mock_artifact_service(self):
+    return InMemoryArtifactService()
+
+  @pytest.fixture
+  def mock_memory_service(self):
+    return InMemoryMemoryService()
+
+  @pytest.mark.parametrize(
+      "make_agent, reason",
+      [
+          pytest.param(
+              lambda: _agent("root", _BLOCKED), "SAFETY: Blocked", id="blocked"
+          ),
+          pytest.param(
+              lambda: _agent("root", _BLOCKED_MIDWAY),
+              "SAFETY: Blocked",
+              id="blocked_midway",
+          ),
+          pytest.param(
+              lambda: _agent("root", _EMPTY),
+              "MODEL_RETURNED_NO_CONTENT",
+              id="empty",
+          ),
+          pytest.param(
+              lambda: SequentialAgent(
+                  name="root",
+                  sub_agents=[_agent("a", _ANSWER), _agent("b", _EMPTY)],
+              ),
+              "MODEL_RETURNED_NO_CONTENT",
+              id="last_step",
+          ),
+          pytest.param(
+              lambda: ParallelAgent(
+                  name="root",
+                  sub_agents=[_agent("a", _BLOCKED), _agent("b", _ANSWER)],
+              ),
+              "SAFETY: Blocked",
+              id="parallel_branch",
+          ),
+          pytest.param(
+              lambda: Workflow(
+                  name="workflow", edges=[(START, _agent("a", _BLOCKED))]
+              ),
+              "SAFETY: Blocked",
+              id="workflow_node",
+          ),
+          pytest.param(
+              lambda: _FailingAgent(name="root"),
+              "Remote agent is down",
+              id="error_without_a_code",
+          ),
+      ],
+  )
+  def test_run_that_ends_in_an_error_event_returns_500(
+      self, client, mock_agent_loader, caplog, path, payload, make_agent, reason
+  ):
+    """The message is redelivered, and the reason is in the log."""
+    agent = make_agent()
+    mock_agent_loader.load_agent = lambda app_name: agent
+
+    with caplog.at_level("ERROR", logger="google_adk"):
+      resp = client.post(path, json=payload)
+
+    assert resp.status_code == 500
+    assert reason in caplog.text
+
+  def test_error_event_does_not_repeat_the_run_in_the_same_request(
+      self, client, mock_agent_loader, path, payload
+  ):
+    """Only exceptions are retried in the request, whatever the text says."""
+    malformed = LlmResponse(
+        error_code=types.FinishReason.MALFORMED_FUNCTION_CALL,
+        error_message="Invalid arguments: check_quota",
+    )
+    agent = _agent("root", LlmResponse(content=_CALL), malformed)
+    mock_agent_loader.load_agent = lambda app_name: agent
+
+    resp = client.post(path, json=payload)
+
+    assert resp.status_code == 500
+    assert len(agent.model.requests) == 2
+
+  @pytest.mark.parametrize(
+      "make_agent",
+      [
+          pytest.param(
+              lambda: _agent(
+                  "root",
+                  _ANSWER,
+                  before_model_callback=_raise_once(),
+                  retry_config=RetryConfig(max_attempts=2, initial_delay=0),
+              ),
+              id="retried_agent",
+          ),
+          pytest.param(
+              lambda: LoopAgent(
+                  name="root",
+                  max_iterations=2,
+                  sub_agents=[_agent("a", _EMPTY, _ANSWER)],
+              ),
+              id="second_iteration",
+          ),
+          pytest.param(
+              lambda: SequentialAgent(
+                  name="root",
+                  sub_agents=[
+                      ParallelAgent(
+                          name="search",
+                          sub_agents=[
+                              _agent("a", _BLOCKED),
+                              _agent("b", _ANSWER),
+                          ],
+                      ),
+                      _agent("summary", _ANSWER),
+                  ],
+              ),
+              id="summary_after_parallel_branches",
+          ),
+          pytest.param(
+              lambda: SequentialAgent(
+                  name="root",
+                  sub_agents=[
+                      _agent("plan", _BLOCKED),
+                      ParallelAgent(
+                          name="search",
+                          sub_agents=[
+                              _agent("a", _ANSWER),
+                              _agent("b", _ANSWER),
+                          ],
+                      ),
+                  ],
+              ),
+              id="parallel_branches_after_an_error",
+          ),
+          pytest.param(
+              lambda: _agent("root", _ONE_OF_TWO_CALLS_MALFORMED, _ANSWER),
+              id="other_call_kept",
+          ),
+          pytest.param(
+              lambda: _agent("root", _CUT_OFF_ANSWER), id="cut_off_answer"
+          ),
+          pytest.param(
+              lambda: _agent("root", LlmResponse(content=_CALL), _EMPTY),
+              id="nothing_to_add_after_a_tool_call",
+          ),
+          pytest.param(
+              lambda: _agent(
+                  "root",
+                  LlmResponse(content=_CALL),
+                  _EMPTY,
+                  before_model_callback=MagicMock(
+                      side_effect=[None, TimeoutError("no answer"), None]
+                  ),
+                  retry_config=RetryConfig(max_attempts=2, initial_delay=0),
+              ),
+              id="nothing_to_add_after_a_retry",
+          ),
+          pytest.param(_workflow_with_fallback, id="fallback_output"),
+          pytest.param(_workflow_with_retried_node, id="retried_node"),
+      ],
+  )
+  def test_run_that_ends_well_returns_200(
+      self, client, mock_agent_loader, path, payload, make_agent
+  ):
+    """A redelivery would repeat work that is already done."""
+    agent = make_agent()
+    mock_agent_loader.load_agent = lambda app_name: agent
+
+    resp = client.post(path, json=payload)
+
+    assert resp.status_code == 200
 
 
 # ===================================================================

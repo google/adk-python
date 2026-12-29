@@ -209,6 +209,7 @@ class NodeRunner:
               else type(e).__name__,
               error_message=str(e),
           )
+          error_event._is_node_exception = True
           await self._enqueue_event(error_event, ctx)
 
           if not await self._attempt_retry(e, attempt_count):
