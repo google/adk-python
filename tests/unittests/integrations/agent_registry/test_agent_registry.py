@@ -897,10 +897,9 @@ class TestAgentRegistry:
       [
           ("Billing Agent", "Billing_Agent"),
           ("2nd-line support!", "_2nd_line_support"),
-          ("बिलिंग सहायक", "बिलिंग_सहायक"),
-          ("बिक्री 2", "बिक्री_2"),
-          ("退款", "退款"),
-          ("Café", "Café"),
+          ("Café Agent", "Caf_Agent"),
+          ("बिलिंग सहायक", "a_1"),
+          ("退款", "a_1"),
           ("🚀", "a_1"),
           ("☀\ufe0f", "a_1"),
       ],
