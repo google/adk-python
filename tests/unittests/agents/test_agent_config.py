@@ -2271,6 +2271,26 @@ def _load_shipped_agent_config_schema() -> dict[str, Any]:
                 "maxOutputTokens": 256,
             },
         },
+        {
+            "name": "xhigh_thinking_agent",
+            "model": "gemini-2.5-flash",
+            "instruction": "Help the user.",
+            "generate_content_config": {
+                "thinking_config": {
+                    "thinking_level": "XHIGH",
+                },
+            },
+        },
+        {
+            "name": "camel_case_xhigh_thinking_agent",
+            "model": "gemini-2.5-flash",
+            "instruction": "Help the user.",
+            "generate_content_config": {
+                "thinkingConfig": {
+                    "thinkingLevel": "XHIGH",
+                },
+            },
+        },
     ],
 )
 def test_shipped_agent_config_json_validates_valid_configs(
@@ -2308,6 +2328,16 @@ def test_shipped_agent_config_json_validates_valid_configs(
             "instruction": "Help the user.",
             "generate_content_config": {
                 "unknown_generation_field": 123,
+            },
+        },
+        {
+            "name": "root_agent",
+            "model": "gemini-2.5-flash",
+            "instruction": "Help the user.",
+            "generate_content_config": {
+                "thinking_config": {
+                    "thinking_level": "INVALID",
+                },
             },
         },
     ],
