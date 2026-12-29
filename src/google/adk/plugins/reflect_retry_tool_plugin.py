@@ -456,7 +456,9 @@ class ReflectAndRetryToolPlugin(BasePlugin):
       retry_count: int,
   ) -> str:
     """Generates the default reflection guidance message."""
-    args_summary = json.dumps(tool_args, indent=2, default=str)
+    args_summary = json.dumps(
+        tool_args, indent=2, default=str, ensure_ascii=False
+    )
     reflection_message = f"""
 The call to tool `{tool_name}` failed.
 
@@ -490,7 +492,9 @@ Formulate a new plan based on your analysis and try a corrected or different app
       error_details: str,
   ) -> str:
     """Generates the default retry exceeded guidance message."""
-    args_summary = json.dumps(tool_args, indent=2, default=str)
+    args_summary = json.dumps(
+        tool_args, indent=2, default=str, ensure_ascii=False
+    )
     reflection_message = f"""
 The tool `{tool_name}` has failed consecutively {self.max_retries} times \
 and the retry limit has been exceeded.

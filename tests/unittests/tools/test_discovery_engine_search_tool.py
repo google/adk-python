@@ -473,6 +473,34 @@ class TestDiscoveryEngineSearchTool:
       discoveryengine,
       "SearchServiceClient",
   )
+  def test_structured_document_content_keeps_non_ascii_text(
+      self, mock_search_client
+  ):
+    """Test DOCUMENTS mode does not escape non-ASCII structured data."""
+    mock_doc = discoveryengine.Document(
+        name="projects/p/locations/l/doc1",
+        id="doc1",
+        struct_data={"title": "공항", "도시": "인천"},
+    )
+    mock_response = discoveryengine.SearchResponse()
+    mock_response.results = [
+        discoveryengine.SearchResponse.SearchResult(document=mock_doc)
+    ]
+    mock_search_client.return_value.search.return_value = mock_response
+
+    tool = DiscoveryEngineSearchTool(
+        data_store_id="test_data_store",
+        search_result_mode=SearchResultMode.DOCUMENTS,
+    )
+    result = tool.discovery_engine_search("test query")
+
+    assert result["status"] == "success"
+    assert result["results"][0]["content"] == '{"도시": "인천"}'
+
+  @mock.patch.object(
+      discoveryengine,
+      "SearchServiceClient",
+  )
   def test_discovery_engine_search_documents_structured(
       self, mock_search_client
   ):

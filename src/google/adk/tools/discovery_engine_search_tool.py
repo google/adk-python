@@ -393,7 +393,7 @@ class DiscoveryEngineSearchTool(FunctionTool):
       title = _as_text(data.pop('title', ''))
       link = _as_text(data.pop('link', ''))
       uri = _as_text(data.pop('uri', '')) or link
-      content = json.dumps(data, default=_json_default)
+      content = json.dumps(data, default=_json_default, ensure_ascii=False)
     # Unstructured data: fields are in derived_struct_data.
     elif doc.derived_struct_data:
       data = dict(doc.derived_struct_data)

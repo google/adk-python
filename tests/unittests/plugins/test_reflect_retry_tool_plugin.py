@@ -502,6 +502,25 @@ class TestReflectAndRetryToolPlugin(IsolatedAsyncioTestCase):
     # Empty args should be represented in the response
     self.assertIn("{}", result["reflection_guidance"])
 
+  async def test_non_ascii_tool_args_are_not_escaped(self):
+    """Non-ASCII tool arguments stay readable in both guidance messages."""
+    plugin = ReflectAndRetryToolPlugin(
+        max_retries=1, throw_exception_if_retry_exceeded=False
+    )
+    mock_tool = self.get_mock_tool()
+    mock_tool_context = self.get_mock_tool_context()
+
+    for expected_guidance in ("retry attempt **1 of 1**", "has been exceeded"):
+      result = await plugin.on_tool_error_callback(
+          tool=mock_tool,
+          tool_args={"도시": "서울"},
+          tool_context=mock_tool_context,
+          error=ValueError("Test error"),
+      )
+
+      self.assertIn(expected_guidance, result["reflection_guidance"])
+      self.assertIn('"도시": "서울"', result["reflection_guidance"])
+
   async def test_retry_count_progression(self):
     """Test that retry counts progress correctly for the same tool."""
     mock_tool_context = self.get_mock_tool_context()
