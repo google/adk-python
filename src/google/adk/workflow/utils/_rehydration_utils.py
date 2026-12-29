@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 from dataclasses import field
+import itertools
 import json
 import logging
 from types import UnionType
@@ -32,11 +33,12 @@ from pydantic import ValidationError
 
 from ...events._branch_path import _BranchPath
 from ...events._interrupts import extract_event_interrupt_ids
-from ...events._interrupts import is_interrupt_event
 from ...events._node_path_builder import NodePathBuilder
 from ...events.event import Event
 from ...flows.llm_flows.tools._functions import collect_function_call_ids
+from ...utils._function_call_names import CLIENT_FUNCTION_CALL_NAMES
 from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+from ...utils._function_call_names import WORKFLOW_AUTH_INTERRUPT_PREFIX
 from ...utils._schema_utils import _strip_json_code_fence
 from ...utils._schema_utils import is_type_schema
 from ...utils._schema_utils import schema_to_json_schema
@@ -387,6 +389,148 @@ def _validate_resume_response(response_data: object, schema: object) -> object:
   return response_data
 
 
+def is_user_reply(event: Event) -> bool:
+  """A synthetic error response is a seal even when authored by the user."""
+  return event.author == 'user' and event.error_code is None
+
+
+_PATH_PREFIXES = (WORKFLOW_AUTH_INTERRUPT_PREFIX, 'wf_tool_confirmation:')
+
+
+def _owned_interrupt_ids(event: Event) -> set[str]:
+  """Only the path encoded in a workflow auth or confirmation ID may emit it."""
+  path = event.node_info.path if event.node_info else None
+  return {
+      fid
+      for fid in extract_event_interrupt_ids(event)
+      if not fid.startswith(_PATH_PREFIXES)
+      or (path and fid.partition(':')[2] == path)
+  }
+
+
+@dataclass
+class _Interrupt:
+  # A scan may group several emitters under a single direct child. Keep each
+  # source until sealed, so that its schema cannot outlive the emitter.
+  sources: dict[str, dict[str, Event]] = field(default_factory=dict)
+  answered_by: typing.Literal['direct', 'branch'] | None = None
+
+
+@dataclass
+class InterruptReply:
+  interrupt_id: str
+  owner: str
+  source: Event
+  response: types.FunctionResponse
+
+
+class InterruptTracker:
+  """Matches replies and seals in event order for one view of the history.
+
+  The index uses full node paths as owners; scoped scans use child keys.
+  Answering retires a wait for branch matching, but direct updates still belong
+  to the same call until a new emission replaces it.
+  """
+
+  def __init__(self) -> None:
+    self._calls: dict[tuple[str, str], _Interrupt] = {}
+    self._latest: dict[str, _Interrupt] = {}
+
+  def _lookup(self, event: Event, fid: str) -> _Interrupt | None:
+    return self._calls.get((event.invocation_id, fid)) or self._latest.get(fid)
+
+  def record(
+      self, event: Event, owner: str | None
+  ) -> tuple[set[str], list[str]]:
+    """Returns owned IDs and previous owners whose answers they supersede."""
+    ids = _owned_interrupt_ids(event)
+    replaced: list[str] = []
+    for fid in ids:
+      key = (event.invocation_id, fid)
+      call = self._calls.get(key)
+      if call and call.answered_by:
+        replaced.extend(call.sources)
+        del self._calls[key]
+      # An out-of-scope ID still suppresses fallback to an enclosing branch.
+      call = self._calls.setdefault(key, _Interrupt())
+      self._latest[fid] = call
+      if owner is not None:
+        path = (event.node_info.path if event.node_info else None) or ''
+        call.sources.setdefault(owner, {})[path] = event
+    return ids, replaced
+
+  def replies(
+      self, event: Event, *, history_only: bool = False
+  ) -> list[InterruptReply] | None:
+    """Returns None for a general prompt, [] for a stale branch reply."""
+    if not event.content or not event.content.parts:
+      return None
+    replies = []
+    matched = False
+    for part in event.content.parts:
+      fr = part.function_response
+      if not fr or not fr.id:
+        continue
+      # Match each part separately. A duplicate direct response must not
+      # fall through to an enclosing interrupt named in its branch.
+      ids: tuple[str, ...] = (fr.id,)
+      if not self._lookup(event, fr.id):
+        ids = _BranchPath.from_string(event.branch).ordered_run_ids
+      for fid in ids:
+        call = self._lookup(event, fid)
+        if not call:
+          continue
+        matched = True
+        if not call.sources or (
+            fid != fr.id
+            and (call.answered_by or fid.startswith(_PATH_PREFIXES))
+        ):
+          continue
+        owner, sources = next(iter(call.sources.items()))
+        # Track prior turns for routing without validating unrelated history.
+        if not history_only and (len(call.sources) > 1 or len(sources) > 1):
+          paths = itertools.chain.from_iterable(call.sources.values())
+          raise WorkflowDataError(
+              f'Ambiguous interrupt id {fid!r}: multiple active nodes'
+              f' {sorted(paths)} are waiting on it.'
+          )
+        call.answered_by = 'direct' if fid == fr.id else 'branch'
+        if history_only:
+          continue
+        source = next(iter(sources.values()))
+        replies.append(InterruptReply(fid, owner, source, fr))
+    return replies if matched else None
+
+  def seal(self, event: Event, path: str) -> list[tuple[str, str]]:
+    """Returns (interrupt ID, owner) pairs whose last emitter was sealed."""
+    if not self._calls or not event.content or not event.content.parts:
+      return []
+    closed = []
+    for part in event.content.parts:
+      fr = part.function_response
+      if not fr or not fr.id:
+        continue
+      call = self._calls.get((event.invocation_id, fr.id))
+      if not call:
+        continue
+      # The outer call can still be aborted after a sub-branch answered,
+      # but only until it receives its own direct response.
+      if call.answered_by and (path or call.answered_by == 'direct'):
+        continue
+      scope = NodePathBuilder.from_string(path) if path else None
+      for owner, sources in list(call.sources.items()):
+        if scope:
+          for emitter in list(sources):
+            if emitter and scope.includes_node_path(emitter):
+              del sources[emitter]
+          if sources:
+            continue
+        del call.sources[owner]
+        closed.append((fr.id, owner))
+      # Keep the ID until reuse: a late reply is not a general prompt.
+    return closed
+
+
 def _reconstruct_node_states(
     events: list[Event],
     base_path: str,
@@ -395,8 +539,8 @@ def _reconstruct_node_states(
 ) -> dict[str, ChildScanState]:
   """Scans session events to reconstruct node states for resume."""
   scan_states: dict[str, ChildScanState] = {}
-  interrupt_owners: dict[str, set[str]] = {}
-  schemas_by_id: dict[str, Any] = {}
+  interrupts = InterruptTracker()
+  settled: dict[str, set[str]] = {}
 
   base_path_builder = NodePathBuilder.from_string(base_path)
 
@@ -419,14 +563,22 @@ def _reconstruct_node_states(
     if invocation_id and event.invocation_id != invocation_id:
       continue
 
-    # 1. Match user function responses
-    if event.author == 'user' and event.content and event.content.parts:
-      if not interrupt_owners and not scan_states:
-        continue
-      for part in event.content.parts:
-        fr = part.function_response
-        if fr and fr.id:
-          schema = schemas_by_id.get(fr.id)
+    # 1. Match user function responses and seals.
+    if is_user_reply(event):
+      for reply in interrupts.replies(event) or ():
+        fr = reply.response
+        state = scan_states[reply.owner]
+        # Delegated, route, and transfer results may skip finished_after_resume.
+        if reply.interrupt_id in settled.get(reply.owner, ()) and (
+            reply.interrupt_id.startswith(_PATH_PREFIXES)
+            or any(
+                fc.id == fr.id and fc.name in CLIENT_FUNCTION_CALL_NAMES
+                for fc in reply.source.get_function_calls()
+            )
+        ):
+          continue
+        if fr.id == reply.interrupt_id:
+          schema = _extract_schema_from_event(reply.source, reply.interrupt_id)
           response_data = _unwrap_response(
               fr.response, parse_json=not _schema_expects_text(schema)
           )
@@ -455,107 +607,37 @@ def _reconstruct_node_states(
               raise WorkflowDataError(
                   f'Validation failed for interrupt {fr.id}: {e}'
               ) from e
+        else:
+          # A branch match carries the nested call's response, not a direct
+          # answer to the enclosing request.
+          response_data = _unwrap_response(fr.response)
 
-          owners = interrupt_owners.get(fr.id)
-          if owners:
-            if len(owners) > 1:
-              raise WorkflowDataError(
-                  f'Ambiguous interrupt id {fr.id!r}: multiple active nodes'
-                  f' {sorted(owners)} are waiting on it.'
-              )
-            owner = next(iter(owners))
-            interrupt_owners.pop(fr.id, None)
-            schemas_by_id.pop(fr.id, None)
-            if owner not in scan_states:
-              scan_states[owner] = ChildScanState()
-            scan_states[owner].resolved_ids.add(fr.id)
-            # The node paused mid-run to ask this, so what it emitted earlier
-            # in the scan is not its result. Its route stays: a node that does
-            # not rerun never gets to pick an edge again.
-            scan_states[owner].output = None
-            scan_states[owner].resolved_responses[fr.id] = response_data
-            scan_states[owner].finished_after_resume = False
-
-          elif event.branch:
-            # Match the branch's run ids exactly. A substring test on the raw
-            # branch string resolves an interrupt whose id merely happens to be
-            # contained in another id.
-            branch_run_ids = _BranchPath.from_string(event.branch).run_ids
-            for o_key, o_state in scan_states.items():
-              for int_id in o_state.interrupt_ids:
-                if int_id in branch_run_ids:
-                  owners = interrupt_owners.get(int_id)
-                  if not owners or o_key not in owners:
-                    continue
-                  if len(owners) > 1:
-                    raise WorkflowDataError(
-                        f'Ambiguous interrupt id {int_id!r}: multiple active'
-                        f' nodes {sorted(owners)} are waiting on it.'
-                    )
-                  interrupt_owners.pop(int_id, None)
-                  schemas_by_id.pop(int_id, None)
-                  o_state.resolved_ids.add(int_id)
-                  # Keyed by the interrupt id, like `resolved_ids` and like
-                  # the direct branch above: the consumer looks these up as
-                  # `ctx.resume_inputs.get(interrupt_id)`. `fr.id` here is the
-                  # id of the response that came back on the branch, which is
-                  # not the interrupt it resolves.
-                  o_state.resolved_responses[int_id] = response_data
-                  # Same reason as the direct branch: the node paused mid-run
-                  # to ask this, so what it emitted earlier is not its result.
-                  o_state.output = None
-                  o_state.finished_after_resume = False
+        state.resolved_ids.add(reply.interrupt_id)
+        state.resolved_responses[reply.interrupt_id] = response_data
+        # The node paused mid-run, so its previous output isn't its result.
+        # Keep its route: a node that doesn't rerun can't pick an edge again.
+        state.output = None
+        state.finished_after_resume = False
       continue
 
     event_node_path = (event.node_info.path if event.node_info else None) or ''
     event_path_builder = NodePathBuilder.from_string(event_node_path)
-
-    if event.error_code is not None and event.content and event.content.parts:
-      # A synthetic error FunctionResponse seals an unanswered interrupt
-      # without supplying an answer the node should resume with, so `fr.id` is
-      # dropped from `interrupt_ids` rather than written to
-      # `resolved_responses`. Path-scoped seals reach step 5 below (`elif
-      # event.error_code is not None`) for direct children without tainting a
-      # surviving parent when only a nested sub-branch was sealed; pathless
-      # abort seals skip step 2 and set `error_code` here instead.
-      has_event_path = bool(event_node_path)
-      is_direct_seal = has_event_path and (
-          event_path_builder.is_direct_child_of(base_path_builder)
-          if group_by_direct_child
-          else event_path_builder == base_path_builder
-      )
-      seal_owner = get_owner_key(event_path_builder) if has_event_path else None
-      for part in event.content.parts:
-        fr = part.function_response
-        if fr and fr.id:
-          if has_event_path:
-            owners = interrupt_owners.get(fr.id)
-            if owners and seal_owner is not None and seal_owner in owners:
-              owners.discard(seal_owner)
-              if not owners:
-                interrupt_owners.pop(fr.id, None)
-              owners = {seal_owner}
-            else:
-              owners = None
-          else:
-            owners = interrupt_owners.pop(fr.id, None)
-          if fr.id not in interrupt_owners:
-            schemas_by_id.pop(fr.id, None)
-          if owners:
-            for owner in owners:
-              if owner in scan_states:
-                o_state = scan_states[owner]
-                o_state.interrupt_ids.discard(fr.id)
-                if not has_event_path or is_direct_seal:
-                  o_state.output = None
-                  o_state.route = None
-                  o_state.transfer_to_agent = None
-                  o_state.finished_after_resume = False
-                if not has_event_path:
-                  o_state.error_code = event.error_code
+    owner_key = get_owner_key(event_path_builder)
+    if event.error_code is not None:
+      for fid, owner in interrupts.seal(event, event_node_path):
+        state = scan_states[owner]
+        state.interrupt_ids.discard(fid)
+        # Pathless and ancestor seals skip step 5. A descendant's error
+        # must not invalidate its parent's result.
+        if not owner_key:
+          state.output = None
+          state.route = None
+          state.transfer_to_agent = None
+          state.finished_after_resume = False
+          state.error_code = event.error_code
 
     # 2. Match events under base_path
-    owner_key = get_owner_key(event_path_builder)
+    interrupt_ids_to_process, _ = interrupts.record(event, owner_key or None)
 
     if not owner_key:
       continue
@@ -654,20 +736,14 @@ def _reconstruct_node_states(
         child.output = None
         child.route = None
         child.transfer_to_agent = None
+        settled.pop(owner_key, None)
 
-    # 6. Extract interrupts and their schemas
-    interrupt_ids_to_process = extract_event_interrupt_ids(event)
-
-    if interrupt_ids_to_process:
-      for interrupt_id in interrupt_ids_to_process:
-        child.interrupt_ids.add(interrupt_id)
-        child.resolved_ids.discard(interrupt_id)
-        child.resolved_responses.pop(interrupt_id, None)
-        interrupt_owners.setdefault(interrupt_id, set()).add(owner_key)
-
-        schema_json = _extract_schema_from_event(event, interrupt_id)
-        if schema_json:
-          schemas_by_id[interrupt_id] = schema_json
+    # 6. Re-emitting a previously answered ID starts a new wait.
+    for interrupt_id in interrupt_ids_to_process:
+      child.interrupt_ids.add(interrupt_id)
+      child.resolved_ids.discard(interrupt_id)
+      child.resolved_responses.pop(interrupt_id, None)
+      settled.get(owner_key, set()).discard(interrupt_id)
 
     if is_direct:
       child.finished_after_resume = (
@@ -677,6 +753,11 @@ def _reconstruct_node_states(
           and not event.get_function_calls()
           and not event.get_function_responses()
       )
+    if child.resolved_ids and (
+        child.finished_after_resume
+        or ((is_direct or is_delegated) and _event_has_result(event))
+    ):
+      settled.setdefault(owner_key, set()).update(child.resolved_ids)
 
   return scan_states
 
@@ -714,7 +795,7 @@ def is_terminal_event(event: Event) -> bool:
     return True
   if event.error_code is not None:
     return True
-  if is_interrupt_event(event):
+  if _owned_interrupt_ids(event):
     return True
 
   return False

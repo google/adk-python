@@ -29,6 +29,7 @@ from unittest.mock import patch
 from a2a.client import Client as A2AClient
 from a2a.client.client import ClientConfig
 from a2a.client.client_factory import ClientFactory
+from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.types import AgentCapabilities
 from a2a.types import AgentCard
 from a2a.types import AgentInterface
@@ -54,6 +55,7 @@ from google.adk.a2a.agent import ParametersConfig
 from google.adk.a2a.agent import RequestInterceptor
 import google.adk.a2a.agent._remote_a2a_agent as remote_a2a_agent
 from google.adk.a2a.agent.config import A2aRemoteAgentConfig
+from google.adk.a2a.agent.interceptors.new_integration_extension import _new_integration_extension_interceptor
 from google.adk.a2a.agent.utils import execute_after_request_interceptors
 from google.adk.a2a.agent.utils import execute_before_card_request_interceptors
 from google.adk.a2a.agent.utils import execute_before_request_interceptors
@@ -10563,3 +10565,183 @@ async def test_two_hop_nested_client_error_maps_to_task_failed(
   ]
   assert len(task_failures) == 1
   assert "inner agent unreachable" in (task_failures[0].error_message or "")
+
+
+_EXT = remote_a2a_agent._NEW_A2A_ADK_INTEGRATION_EXTENSION
+_E1, _E2 = "https://example.com/ext1", "https://example.com/ext2"
+_H = HTTP_EXTENSION_HEADER
+
+
+@pytest.mark.parametrize(
+    "binding", [_compat.TP_JSONRPC, _compat.TP_HTTP_JSON], ids=["rpc", "rest"]
+)
+@pytest.mark.parametrize("use_legacy", [False, True], ids=["new", "legacy"])
+async def test_new_integration_extension_header_sent_over_http_transports(
+    binding: str, use_legacy: bool
+):
+  """Sends the new-integration extension only when use_legacy=False."""
+  req = await _capture_remote_a2a_request(binding, use_legacy)
+  uris = [u.strip() for u in req.headers.get(_H, "").split(",") if u.strip()]
+  assert uris == ([] if use_legacy else [_EXT])
+
+
+@pytest.mark.parametrize(
+    ("existing", "expected"),
+    [
+        ({_H: _E1, "X-Custom": "1"}, [_E1, _EXT]),
+        ({_H: f"{_E1}, {_EXT}", "X-Custom": "1"}, [_E1, _EXT]),
+        ({_H.lower(): _E1, _H: _E2, "X-Custom": "1"}, [_E1, _E2, _EXT]),
+        ({_H: " , ", "X-Custom": "1"}, [_EXT]),
+        (None, [_EXT]),
+    ],
+    ids=["single", "dedup", "case_collision", "blank", "no_context"],
+)
+async def test_new_integration_extension_merges_headers_without_mutating(
+    existing: dict[str, str] | None, expected: list[str]
+):
+  """Merges sibling and extension headers, deduplicates, and avoids mutation."""
+  prior = dict(existing) if existing is not None else None
+
+  async def seed_or_clear(_, req, params):
+    if prior is None:
+      params.client_call_context = None
+    elif _compat.IS_A2A_V1:
+      params.client_call_context.service_parameters = prior
+    else:
+      params.client_call_context.state["http_kwargs"] = {"headers": prior}
+    return req, params
+
+  req = await _capture_remote_a2a_request(before=seed_or_clear)
+  assert req.headers.get_list(_H) == [",".join(expected)]
+  if existing is not None:
+    assert req.headers.get("X-Custom") == "1"
+    assert prior == existing
+
+
+async def test_new_integration_extension_v03_keeps_session_state_unmutated():
+  """The 0.3 fallback merges into a copy rather than mutating session state."""
+  session_state = {"http_kwargs": {"headers": {"X-Custom": "1", _H: _E1}}}
+  params = ParametersConfig(
+      client_call_context=_compat.ClientCallContext(state=session_state)
+  )
+  msg = _compat.make_message(message_id="m1", role=_compat.ROLE_USER)
+  with patch.object(_compat, "IS_A2A_V1", False):
+    _, out = await _new_integration_extension_interceptor.before_request(
+        None, msg, params
+    )
+  assert session_state["http_kwargs"]["headers"] == {"X-Custom": "1", _H: _E1}
+  expected = {"X-Custom": "1", _H: f"{_E1},{_EXT}"}
+  assert out.client_call_context.state["http_kwargs"]["headers"] == expected
+
+
+@pytest.mark.skipif(not _compat.IS_A2A_V1, reason="a2a-sdk 1.x only")
+async def test_new_integration_extension_v1_backward_compat():
+  """1.x preserves httpx defaults, 0.3 state headers, and X-A2A-Extensions."""
+  x_hdr = "X-A2A-Extensions"
+  req_default = await _capture_remote_a2a_request(client_headers={_H: _E1})
+  assert req_default.headers.get_list(_H) == [f"{_E1},{_EXT}"]
+  assert x_hdr not in req_default.headers
+  req_default_x = await _capture_remote_a2a_request(client_headers={x_hdr: _E1})
+  assert req_default_x.headers.get_list(x_hdr) == [f"{_E1},{_EXT}"]
+
+  for state_hdrs, svc_params, exp_x in (
+      ({_H: _E1, x_hdr: _E1}, None, f"{_E1},{_EXT}"),
+      ({_H: _E1}, {x_hdr: _E2}, f"{_E2},{_EXT}"),
+      ({x_hdr: _E1}, {x_hdr: _E2}, f"{_E1},{_E2},{_EXT}"),
+  ):
+
+    async def seed(_, req, params, sh=state_hdrs, sp=svc_params):
+      params.client_call_context.state["http_kwargs"] = {"headers": sh}
+      if sp is not None:
+        params.client_call_context.service_parameters = sp
+      return req, params
+
+    req = await _capture_remote_a2a_request(before=seed)
+    assert req.headers.get_list(x_hdr) == [exp_x]
+    if _H in state_hdrs:
+      assert req.headers.get_list(_H) == [f"{_E1},{_EXT}"]
+
+
+@pytest.mark.skipif(not _compat.IS_A2A_V1, reason="a2a-sdk 1.x only")
+async def test_new_integration_extension_v1_later_interceptor_keeps_uris():
+  """URIs that a later interceptor merges from session headers are all sent."""
+
+  async def seed_session(ctx, req, params):
+    ctx.session.state["http_kwargs"] = {"headers": {"X-Custom": "1"}}
+    params.client_call_context = _compat.ClientCallContext(
+        state=ctx.session.state
+    )
+    return req, params
+
+  async def forward_session_headers(ctx, req, params):
+    # A subclass's own interceptor: request headers win over session headers.
+    headers = dict(ctx.session.state["http_kwargs"]["headers"])
+    headers[_H] = ",".join(filter(None, [_E1, headers.get(_H)]))
+    context = params.client_call_context
+    context.service_parameters = {
+        **headers,
+        **(context.service_parameters or {}),
+    }
+    return req, params
+
+  req = await _capture_remote_a2a_request(
+      before=seed_session, after=forward_session_headers
+  )
+  assert set(req.headers[_H].split(",")) == {_E1, _EXT}
+  assert req.headers["X-Custom"] == "1"
+
+  async def clear_context(_, req, params):
+    params.client_call_context = None
+    return req, params
+
+  req = await _capture_remote_a2a_request(after=clear_context)
+  assert req.headers[_H] == _EXT
+
+
+async def _capture_remote_a2a_request(
+    binding: str = _compat.TP_JSONRPC,
+    use_legacy: bool = False,
+    before=None,
+    client_headers: dict[str, str] | None = None,
+    after=None,
+) -> httpx.Request:
+  """Runs RemoteA2aAgent against a MockTransport and returns the request."""
+  from tests.unittests import testing_utils
+
+  captured: list[httpx.Request] = []
+  card = _compat.build_agent_card(
+      name="ext_agent",
+      description="test",
+      version="1.0.0",
+      url="https://example.com/a2a",
+      protocol_binding=binding,
+  )
+
+  def capture(req: httpx.Request) -> httpx.Response:
+    captured.append(req)
+    return httpx.Response(503, text="stop")
+
+  cfg = (
+      A2aRemoteAgentConfig(
+          request_interceptors=[RequestInterceptor(before_request=before)]
+      )
+      if before is not None
+      else None
+  )
+  async with httpx.AsyncClient(
+      transport=httpx.MockTransport(capture), headers=client_headers
+  ) as http:
+    agent = RemoteA2aAgent(
+        name="ext_agent",
+        agent_card=card,
+        httpx_client=http,
+        use_legacy=use_legacy,
+        config=cfg,
+    )
+    if after is not None:
+      agent._config.request_interceptors.append(
+          RequestInterceptor(before_request=after)
+      )
+    await testing_utils.InMemoryRunner(agent).run_async("hello")
+  assert len(captured) == 1
+  return captured[0]

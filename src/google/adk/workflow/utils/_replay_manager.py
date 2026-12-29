@@ -19,9 +19,6 @@ from __future__ import annotations
 import logging
 
 from ...agents.context import Context
-from ...events._branch_path import _BranchPath
-from ...events._interrupts import extract_event_interrupt_ids
-from ...events._interrupts import is_interrupt_event
 from ...events._node_path_builder import NodePathBuilder
 from ...events._node_path_builder import parent_node_path
 from ...events._rewind_events import get_active_events
@@ -29,7 +26,9 @@ from ...events.event import Event
 from ._rehydration_utils import _event_has_result
 from ._rehydration_utils import _reconstruct_node_states
 from ._rehydration_utils import ChildScanState
+from ._rehydration_utils import InterruptTracker
 from ._rehydration_utils import is_terminal_event
+from ._rehydration_utils import is_user_reply
 from ._replay_sequence_barrier import ReplaySequenceBarrier
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -43,7 +42,9 @@ class ReplayManager:
     self._parent_sequence_barriers: dict[str, ReplaySequenceBarrier] = {}
     self._events_by_parent: dict[str, list[Event]] = {}
     self._transitive_events_by_parent: dict[str, list[Event]] = {}
-    self._fc_to_parent: dict[str, str] = {}
+    self._interrupts = InterruptTracker()
+    self._sealed_parents: set[str] = set()
+    self._root_user_prompts: list[Event] = []
     self._live_events: list[Event] = []
     self._indexed_invocation_id: str | None = None
     self._indexed_event_count: int = 0
@@ -134,7 +135,9 @@ class ReplayManager:
     """
     self._events_by_parent = {}
     self._transitive_events_by_parent = {}
-    self._fc_to_parent = {}
+    self._interrupts = InterruptTracker()
+    self._sealed_parents.clear()
+    self._root_user_prompts = []
     self._live_events = [e for e in events if self._in_scope(e)]
     self._index_events(events)
     self._record_indexed_through(events)
@@ -142,74 +145,45 @@ class ReplayManager:
   def _index_events(self, events: list[Event]) -> None:
     """Adds `events` to the index, continuing from what is already there.
 
-    Interrupt ownership (`_fc_to_parent`) carries across calls: a user response
-    or pathless error seal indexed now may close a function call indexed in an
-    earlier batch. It is tracked for every event rather than only the indexed
-    invocation's, so a reply still routes to an interrupt raised by an earlier
-    invocation.
+    Keep ownership across batches and invocations, but only index events
+    from this invocation. A later turn can answer an earlier turn's call.
     """
+    # Only advertise a valid prefix after the whole batch succeeds. A rejected
+    # ambiguous reply must not leave partial state for a corrected retry.
+    self._record_indexed_through([])
     for event in events:
-      if event.author == "user":
-        if self._in_scope(event):
-          self._index_user_event(event, self._fc_to_parent)
+      in_scope = self._in_scope(event)
+      if is_user_reply(event):
+        replies = self._interrupts.replies(event, history_only=not in_scope)
+        if not in_scope or not event.content or not event.content.parts:
+          continue
+        if replies is None:
+          self._root_user_prompts.append(event)
+          self._add_event_to_index("", event)
+        else:
+          for reply in replies:
+            self._add_event_to_index(parent_node_path(reply.owner), event)
         continue
 
       path = (event.node_info.path if event.node_info else None) or ""
-      if not path:
-        if event.error_code is not None and self._in_scope(event):
-          # Routes pathless error seals to the owning interrupt's parent.
-          self._index_event_by_response_ids(event, self._fc_to_parent)
-        continue
-
-      parent_path = parent_node_path(path)
-
-      if self._in_scope(event):
-        self._add_event_to_index(parent_path, event)
-
-      # Track interrupts to route future user responses and error seals.
-      for fid in extract_event_interrupt_ids(event):
-        self._fc_to_parent[fid] = parent_path
-
-  def _index_event_by_response_ids(
-      self, event: Event, fc_to_parent: dict[str, str]
-  ) -> set[str]:
-    """Indexes ``event`` under parents owning its FunctionResponse IDs."""
-    added_parents: set[str] = set()
-    if not event.content or not event.content.parts:
-      return added_parents
-    for part in event.content.parts:
-      fr = part.function_response
-      if fr and fr.id and fr.id in fc_to_parent:
-        parent = fc_to_parent[fr.id]
-        if parent not in added_parents:
-          self._add_event_to_index(parent, event)
-          added_parents.add(parent)
-    return added_parents
-
-  def _index_user_event(
-      self, event: Event, fc_to_parent: dict[str, str]
-  ) -> None:
-    """Routes user response events to parent path based on function call IDs."""
-    if not event.content or not event.content.parts:
-      return
-    added_parents = self._index_event_by_response_ids(event, fc_to_parent)
-    matched = bool(added_parents)
-
-    if event.branch:
-      # Match the branch's run ids exactly. A substring test on the raw branch
-      # string indexes the event under a parent whose function-call id merely
-      # happens to be contained in another id.
-      branch_run_ids = _BranchPath.from_string(event.branch).run_ids
-      for fid, parent in fc_to_parent.items():
-        if fid in branch_run_ids and parent not in added_parents:
-          self._add_event_to_index(parent, event)
-          added_parents.add(parent)
-          matched = True
-
-    if not matched:
-      # General user prompt event: add to root ("")
-      self._events_by_parent.setdefault("", []).append(event)
-      self._transitive_events_by_parent.setdefault("", []).append(event)
+      if path and in_scope:
+        self._add_event_to_index(parent_node_path(path), event)
+      if event.error_code is not None:
+        for _, owner in self._interrupts.seal(event, path):
+          if in_scope:
+            self._add_event_to_index(parent_node_path(owner), event)
+            # Only barriers between the emitter and seal need nested waits.
+            while owner and owner != path:
+              owner = parent_node_path(owner)
+              self._sealed_parents.add(owner)
+      # A pathless call has no parent bucket. Track it so that a later
+      # response isn't treated as a general user prompt.
+      _, replaced = self._interrupts.record(event, path or None)
+      # A batched response can reach the old bucket through another ID. That
+      # scan must see the re-emission before it can process the response.
+      for previous in replaced:
+        if in_scope:
+          self._add_event_to_index(parent_node_path(previous), event)
 
   def get_events_for_rehydration(
       self, ctx: Context, node_path: str
@@ -234,9 +208,10 @@ class ReplayManager:
     if not node_events:
       return session_events
 
-    # Top-level user text prompts live under root key ("").
-    # Merge them so multi-turn turn inputs remain visible during state reconstruction.
-    root_events = self._events_by_parent.get("", [])
+    # General root user prompts live in `_root_user_prompts`, keeping replies
+    # routed to top-level emitters out of descendant rehydration streams.
+    if not self._root_user_prompts:
+      return node_events
     # Membership is by identity, matching the `id()` set used below: both lists
     # are views onto `session.events`, so an event is already indexed under this
     # node only if it is the same object. `e not in node_events` would instead
@@ -244,9 +219,7 @@ class ReplayManager:
     # this loop quadratic in the session size.
     node_event_ids = {id(e) for e in node_events}
     user_prompts = [
-        e
-        for e in root_events
-        if e.author == "user" and id(e) not in node_event_ids
+        e for e in self._root_user_prompts if id(e) not in node_event_ids
     ]
 
     if not user_prompts:
@@ -264,16 +237,23 @@ class ReplayManager:
 
   def _add_event_to_index(self, parent_path: str, event: Event) -> None:
     """Indexes an event under its direct parent and all ancestor paths up to root."""
-    self._events_by_parent.setdefault(parent_path, []).append(event)
+
+    # An event routed to several parents (a reused interrupt ID) reaches their
+    # shared ancestor buckets once per parent; keep one copy per bucket.
+    def append_unique(bucket: list[Event]) -> None:
+      if not bucket or bucket[-1] is not event:
+        bucket.append(event)
+
+    append_unique(self._events_by_parent.setdefault(parent_path, []))
 
     # Propagate event up through all ancestor paths so parent and grandparent nodes
     # can query all sub-tree events in O(1) via _transitive_events_by_parent.
     curr = parent_path
     while curr:
-      self._transitive_events_by_parent.setdefault(curr, []).append(event)
+      append_unique(self._transitive_events_by_parent.setdefault(curr, []))
       curr = parent_node_path(curr)
 
-    self._transitive_events_by_parent.setdefault("", []).append(event)
+    append_unique(self._transitive_events_by_parent.setdefault("", []))
 
   def _scan_sequence(
       self,
@@ -288,9 +268,9 @@ class ReplayManager:
     than an interrupt.
     """
     base_path_builder = NodePathBuilder.from_string(base_path)
-    sequence: list[str] = []
+    sequence: dict[str, None] = {}  # Ordered set with O(1) removal.
     completed: set[str] = set()
-    interrupt_owner: dict[str, str] = {}
+    interrupts = InterruptTracker()
     open_interrupts: dict[str, set[str]] = {}
     invocation_id = ctx._invocation_context.invocation_id
 
@@ -300,55 +280,39 @@ class ReplayManager:
       if invocation_id and event.invocation_id != invocation_id:
         continue
 
-      if event.author == "user" and event.content and event.content.parts:
-        for part in event.content.parts:
-          fr = part.function_response
-          if fr and fr.id:
-            owner_seg = interrupt_owner.pop(fr.id, None)
-            if owner_seg is not None:
-              open_interrupts[owner_seg].discard(fr.id)
-            elif event.branch:
-              branch_run_ids = _BranchPath.from_string(event.branch).run_ids
-              for int_id in [
-                  fid for fid in interrupt_owner if fid in branch_run_ids
-              ]:
-                owner_seg = interrupt_owner.pop(int_id)
-                open_interrupts[owner_seg].discard(int_id)
+      if is_user_reply(event):
+        for reply in interrupts.replies(event) or ():
+          open_interrupts[reply.owner].discard(reply.interrupt_id)
         continue
 
       event_node_path = (
           event.node_info.path if event.node_info else None
       ) or ""
-      if event.error_code is not None and event.content and event.content.parts:
-        for part in event.content.parts:
-          fr = part.function_response
-          if fr and fr.id:
-            owner_seg = interrupt_owner.pop(fr.id, None)
-            if owner_seg is not None:
-              open_set = open_interrupts.get(owner_seg)
-              if open_set is not None:
-                open_set.discard(fr.id)
-                if not open_set and (
-                    not event_node_path or owner_seg not in completed
-                ):
-                  completed.discard(owner_seg)
-                  if owner_seg in sequence:
-                    sequence.remove(owner_seg)
-      if not event_node_path:
-        continue
-
       event_path_builder = NodePathBuilder.from_string(event_node_path)
+      below_base = event_path_builder.is_descendant_of(base_path_builder)
+      if event.error_code is not None:
+        for fid, owner in interrupts.seal(event, event_node_path):
+          open_interrupts[owner].discard(fid)
+          if not below_base:
+            completed.discard(owner)
+          if not open_interrupts[owner] and owner not in completed:
+            sequence.pop(owner, None)
 
-      if not event_path_builder.is_descendant_of(base_path_builder):
+      if not below_base:
+        interrupts.record(event, None)
         continue
-
       child_path = base_path_builder.get_direct_child(event_path_builder)
+      segment = child_path.leaf_segment
+      interrupt_ids, _ = interrupts.record(event, segment)
+      if interrupt_ids:
+        open_interrupts.setdefault(segment, set()).update(interrupt_ids)
+      # Nested waits can invalidate a slot but cannot place a dynamic child.
       if strict_direct_child and event_path_builder != child_path:
         continue
 
       # Only direct child events, events with delegated output for the child,
       # or descendant interrupt events represent terminal outcomes for the child itself.
-      is_interrupt = is_interrupt_event(event)
+      is_interrupt = bool(interrupt_ids)
       is_child_event = (
           event_path_builder == child_path
           or bool(
@@ -361,35 +325,28 @@ class ReplayManager:
       if not is_child_event:
         continue
 
-      segment: str = child_path.leaf_segment
-
       if is_terminal_event(event):
         has_result = _event_has_result(event)
         if is_interrupt:
           completed.discard(segment)
-          for fid in extract_event_interrupt_ids(event):
-            interrupt_owner[fid] = segment
-            open_interrupts.setdefault(segment, set()).add(fid)
         # An error with no result means the child did not complete: on resume
         # it runs again rather than being replayed, so it holds no place in
         # the replay order. A later attempt that succeeds places it there.
         if event.error_code is not None and not has_result and not is_interrupt:
           if event_path_builder == child_path:
             completed.discard(segment)
-            if segment in sequence:
-              sequence.remove(segment)
+            sequence.pop(segment, None)
           continue
         # Ignore re-emitted echoes for already completed children.
         if segment in completed:
           continue
-        if segment in sequence:
-          sequence.remove(segment)
-        sequence.append(segment)
+        sequence.pop(segment, None)
+        sequence[segment] = None
         # Only non-interrupt terminal outcomes mark the child completed.
         if not is_interrupt and has_result:
           completed.add(segment)
 
-    return sequence, completed
+    return list(sequence), completed
 
   def scan_workflow_events(
       self, ctx: Context
@@ -426,9 +383,9 @@ class ReplayManager:
     if parent_path not in self._parent_sequence_barriers:
       self._ensure_index(ctx)
 
-      # Dynamic parent path uses strict_direct_child=True.
-      # So we use the direct parent index.
       events = self._events_by_parent.get(parent_path, [])
+      if parent_path in self._sealed_parents:
+        events = self._transitive_events_by_parent[parent_path]
       seq, completed = self._scan_sequence(
           events, ctx, parent_path, strict_direct_child=True
       )
