@@ -3445,6 +3445,13 @@ def test_use_extra_generate_content_attributes_older_version(monkeypatch):
   # Arrange: Simulate an older version by deleting the key if present
   from opentelemetry.instrumentation import google_genai
 
+  monkeypatch.delenv('ADK_STORE_USER_ID', raising=False)
+  monkeypatch.setenv(
+      'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', 'EVENT_ONLY'
+  )
+  monkeypatch.setattr(
+      'google.adk.telemetry.tracing._warned_missing_event_only_key', False
+  )
   if hasattr(
       google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
   ):
