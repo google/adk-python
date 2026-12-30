@@ -51,6 +51,8 @@ _RAG_FILE_PAGE_SIZE = 100
 # search independent of how large a shared corpus grows.
 _MAX_RAG_FILE_PAGES = 10
 
+_DEFAULT_HTTP_TIMEOUT_MS = 60_000
+
 
 def _encode_source_display_name_part(value: str) -> str:
   return (
@@ -401,7 +403,9 @@ class VertexAiRagMemoryService(BaseMemoryService):
     from ..dependencies._agentplatform import agentplatform
 
     return agentplatform.Client(
-        project=self._project, location=self._location
+        project=self._project,
+        location=self._location,
+        http_options=types.HttpOptions(timeout=_DEFAULT_HTTP_TIMEOUT_MS),
     ).aio
 
 
