@@ -41,6 +41,7 @@ queue.close()
 `LiveRequestQueue` wraps an internal `asyncio.Queue` of `LiveRequest` objects. When consumed by the live execution flow, requests are prioritized as follows:
 `activity_start` > `activity_end` > `audio_stream_end` > `blob` > `content`.
 If `state_delta` is set on a `LiveRequest`, those state changes are applied to the session regardless of which other fields are present, even when the request carries no content or a partial or function-response turn.
+A state change can also change the system instruction and tools, which ADK sends to the model before the request's content, as described in [Live context updates](../context_updates/index.md).
 
 ### Stream Control Methods
 

@@ -234,7 +234,9 @@ class LocalEvalSampler(Sampler[UnstructuredSamplingResult]):
         app_name=self._config.app_name,
         eval_set_id=eval_set_id,
         eval_case_ids=eval_case_ids,
-        inference_config=InferenceConfig(),
+        inference_config=InferenceConfig(
+            enable_sse_streaming=(self._config.eval_config.enable_sse_streaming)
+        ),
     )
 
     # create the LocalEvalService

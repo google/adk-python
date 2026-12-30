@@ -26,8 +26,10 @@ from google.adk.agents.run_config import RunConfig
 from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
 from google.adk.events.event import Event
+from google.adk.flows.llm_flows import functions as llm_functions
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
+from google.adk.tools import function_tool
 from google.adk.tools.long_running_tool import LongRunningFunctionTool
 from google.adk.tools.tool_context import ToolContext
 from google.adk.workflow import Edge
@@ -302,6 +304,113 @@ async def test_workflow_pause_and_resume_tool_confirmation(
       if p.text
   ]
 
+  assert any('LLM response after confirmation' in t for t in content_texts)
+
+
+def _collect_event_texts(events: list[Event]) -> list[str]:
+  texts: list[str] = []
+  for event in events:
+    if event.content and event.content.parts:
+      texts.extend(p.text for p in event.content.parts if p.text)
+  return texts
+
+
+def _collect_tool_responses(
+    events: list[Event], tool_name: str
+) -> list[dict[str, Any]]:
+  responses: list[dict[str, Any]] = []
+  for event in events:
+    responses.extend(
+        fr.response
+        for fr in event.get_function_responses()
+        if fr.name == tool_name and fr.response is not None
+    )
+  return responses
+
+
+@pytest.mark.parametrize('is_resumable', [False, True])
+@pytest.mark.parametrize('confirmed', [True, False])
+@pytest.mark.asyncio
+async def test_workflow_resume_tool_confirmation_without_long_running_tool_ids(
+    request: pytest.FixtureRequest, confirmed: bool, is_resumable: bool
+):
+  """Tests that a confirmation resumes when storage dropped the interrupt ids.
+
+  Setup: Workflow with a single LlmAgent node having a tool requiring
+    confirmation, on a session whose stored events lost
+    `long_running_tool_ids` (as a session service that does not persist the
+    field returns them).
+  Act:
+    - Run 1: Start workflow, tool requests confirmation.
+    - Run 2: Send the confirmation response.
+  Assert:
+    - Run 2: The node receives the answer (the tool runs when confirmed and
+      reports the rejection otherwise), and the LLM responds.
+  """
+  tool_runs = []
+
+  def _simple_tool_func():
+    tool_runs.append(1)
+    return {'result': 'tool executed'}
+
+  mock_model = testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(name='_simple_tool_func', args={}),
+          types.Part.from_text(text='LLM response after confirmation'),
+      ]
+  )
+  node_a = LlmAgent(
+      name='my_agent',
+      model=mock_model,
+      tools=[
+          function_tool.FunctionTool(
+              func=_simple_tool_func, require_confirmation=True
+          )
+      ],
+  )
+  wf = Workflow(name='test_workflow_confirmation', edges=[(START, node_a)])
+  app = App(
+      name=request.node.originalname,
+      root_agent=wf,
+      resumability_config=ResumabilityConfig(is_resumable=is_resumable),
+  )
+  runner = testing_utils.InMemoryRunner(app=app)
+
+  events1 = await runner.run_async(
+      testing_utils.get_user_content('start workflow')
+  )
+  fc_event = workflow_testing_utils.find_function_call_event(
+      events1, llm_functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+  )
+  assert fc_event is not None
+  stored_session = runner.runner.session_service.sessions[app.name][
+      'test_user'
+  ][runner.session_id]
+  for stored_event in stored_session.events:
+    stored_event.long_running_tool_ids = None
+
+  events2 = await runner.run_async(
+      new_message=testing_utils.UserContent(
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=fc_event.content.parts[0].function_call.id,
+                  name=llm_functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                  response={'confirmed': confirmed},
+              )
+          )
+      ),
+      invocation_id=events1[0].invocation_id,
+  )
+
+  content_texts = _collect_event_texts(events2)
+  tool_responses = _collect_tool_responses(events2, '_simple_tool_func')
+  assert len(tool_responses) == 1
+  if confirmed:
+    assert tool_responses[0] == {'result': 'tool executed'}
+    assert len(tool_runs) == 1
+  else:
+    assert 'error' in tool_responses[0]
+    assert not tool_runs
   assert any('LLM response after confirmation' in t for t in content_texts)
 
 

@@ -24,16 +24,22 @@ from typing import Iterator
 from typing import Literal
 from typing import NamedTuple
 
+from fastapi.openapi.models import OAuth2
 from pydantic import BaseModel
+from pydantic import PrivateAttr
 
 from ....auth.auth_credential import AuthCredential
 from ....auth.auth_credential import AuthCredentialTypes
 from ....auth.auth_schemes import AuthScheme
 from ....auth.auth_schemes import AuthSchemeType
+from ....auth.auth_schemes import OpenIdConnectWithConfig
 from ....auth.auth_tool import _stable_model_digest
 from ....auth.auth_tool import AuthConfig
+from ....auth.exchanger.base_credential_exchanger import CredentialExchangeError
+from ....auth.exchanger.oauth2_credential_exchanger import OAuth2CredentialExchanger
 from ....auth.refresher.oauth2_credential_refresher import OAuth2CredentialRefresher
 from ...tool_context import ToolContext
+from ..auth.credential_exchangers import service_account_exchanger
 from ..auth.credential_exchangers.auto_auth_credential_exchanger import AutoAuthCredentialExchanger
 from ..auth.credential_exchangers.base_credential_exchanger import AuthCredentialMissingError
 from ..auth.credential_exchangers.base_credential_exchanger import BaseAuthCredentialExchanger
@@ -43,7 +49,9 @@ logger = logging.getLogger("google_adk." + __name__)
 AuthPreparationState = Literal["pending", "done"]
 
 # Outcome of ToolAuthHandler.handle_unauthorized_error():
-#   "refreshed": a new access token was obtained and stored; retry the call.
+#   "refreshed": a new OAuth2 access token was stored, or a service account
+#     token was evicted and re-exchanged (access or ID token, even if the token
+#     string is unchanged); retry the call.
 #   "reauth_requested": the stale credential was evicted and the user was asked
 #     to re-authorize; the caller should report a pending result.
 #   "reauth_limit_reached": the user has already been asked to re-authorize
@@ -77,12 +85,23 @@ class AuthPreparationResult(BaseModel):
   state: AuthPreparationState
   auth_scheme: AuthScheme | None = None
   auth_credential: AuthCredential | None = None
+  _source_auth_type: AuthCredentialTypes | None = PrivateAttr(default=None)
 
 
 def _scheme_type_name(auth_scheme: AuthScheme) -> str:
   # A CustomAuthScheme may carry its type as a plain str rather than an enum.
   type_ = auth_scheme.type_
   return type_.name if isinstance(type_, Enum) else type_.replace(":", "_")
+
+
+def _credential_without_client_secret(
+    credential: AuthCredential,
+) -> AuthCredential:
+  """Returns a copy of credential with the OAuth2 client secret removed."""
+  redacted = credential.model_copy(deep=True)
+  if redacted.oauth2 is not None:
+    redacted.oauth2.client_secret = None
+  return redacted
 
 
 class ToolContextCredentialStore:
@@ -383,8 +402,33 @@ class ToolAuthHandler:
 
     old_access_token = credential.oauth2.access_token
     old_refresh_token = credential.oauth2.refresh_token
+    if not old_refresh_token and self._is_client_credentials_flow():
+      minted = await self._exchange_client_credentials()
+      if minted is None or not (minted.oauth2 and minted.oauth2.access_token):
+        return _RefreshOutcome(credential, False, False)
+      self._store_credential(minted)
+      return _RefreshOutcome(
+          minted,
+          minted.oauth2.access_token != old_access_token,
+          False,
+      )
+    refresh_credential = credential
+    restored_client_secret = False
+    if (
+        credential.oauth2.client_secret is None
+        and self._is_client_credentials_flow()
+        and self.auth_credential
+        and self.auth_credential.oauth2
+        and self.auth_credential.oauth2.client_secret
+    ):
+      refresh_credential = credential.model_copy(deep=True)
+      if refresh_credential.oauth2 is not None:
+        refresh_credential.oauth2.client_secret = (
+            self.auth_credential.oauth2.client_secret
+        )
+        restored_client_secret = True
     try:
-      refreshed = await refresher.refresh(credential, self.auth_scheme)
+      refreshed = await refresher.refresh(refresh_credential, self.auth_scheme)
     except Exception as e:
       # Scoped to the token endpoint round trip, which is the only step here
       # expected to fail. Covering the store below as well would report a
@@ -428,6 +472,8 @@ class ToolAuthHandler:
       # endpoint, and that is exactly the case where neither token moved.
       return _RefreshOutcome(credential, False, False)
 
+    if restored_client_secret:
+      refreshed = _credential_without_client_secret(refreshed)
     self._store_credential(refreshed)
     return _RefreshOutcome(refreshed, new_access_token, rotated_refresh_token)
 
@@ -583,21 +629,29 @@ class ToolAuthHandler:
   async def handle_unauthorized_error(self) -> UnauthorizedRecoveryState:
     """Recovers from an HTTP 401 Unauthorized error returned by an API call.
 
-    Attempts a reactive background token refresh if a refresh token is present.
-    If that is not possible or fails, and the scheme is one the user can
+    Attempts a reactive background token refresh if an OAuth2 refresh token is
+    present. For service account credentials, evicts the cached token and
+    re-exchanges it, returning "failed" on error or exhausted refresh budget
+    without falling through to interactive re-authorization. For OAuth2/OIDC
+    schemes whose only grant is client credentials, mints a new token and
+    returns "failed" when a new token cannot be obtained or stored, or when the
+    refresh budget is exhausted, without falling through to interactive
+    re-authorization. Otherwise, if the scheme is one the user can
     interactively re-authorize (OAuth2 or OpenID Connect), the stale credential
     is evicted from session state and re-authorization is requested. For every
     other scheme a 401 is not recoverable here, so the caller is left to report
     the API error.
 
-    Asking the user to re-authorize is budgeted per credential, because an
-    endpoint that keeps returning 401 would otherwise ask on every call for the
-    rest of the session. A refresh is never budgeted: it is silent and costs
-    the user nothing.
+    Both reactive refreshes (``_MAX_RECOVERY_REFRESHES``) and interactive
+    re-authorization requests (``_MAX_REAUTH_REQUESTS``) are budgeted per
+    credential so an endpoint that keeps returning 401 cannot loop forever; a
+    later non-401 call refills both budgets.
 
     Returns:
-      "refreshed" if a new access token was obtained and stored, in which case
-      the caller should retry the API call once; "reauth_requested" if the
+      "refreshed" if a new OAuth2 access token was stored or a service account
+      token was evicted and re-exchanged (access or ID token, even if the token
+      string is unchanged, cached in ``service_account_exchanger``), in which
+      case the caller should retry the API call once; "reauth_requested" if the
       credential was evicted and a re-authorization request was issued to the
       user; "reauth_limit_reached" if re-authorization would have been
       requested but this credential has spent its budget; "failed" if no
@@ -617,6 +671,7 @@ class ToolAuthHandler:
         budget_context.state.get(refresh_key, 0) if budget_context else 0
     )
 
+    existing_credential: AuthCredential | None = None
     if self.credential_store:
       existing_credential = self.credential_store.get_credential(
           self.auth_scheme, self.auth_credential
@@ -655,11 +710,66 @@ class ToolAuthHandler:
           # a new access token or rotated the refresh token. One that failed
           # without moving either token leaves the budget alone, since asking
           # the user is still untried.
+          refreshes += 1
           if budget_context:
-            budget_context.state[refresh_key] = refreshes + 1
+            budget_context.state[refresh_key] = refreshes
         if outcome.new_access_token:
           return "refreshed"
 
+    active_credential = existing_credential or self.auth_credential
+    if (
+        active_credential
+        and active_credential.auth_type == AuthCredentialTypes.SERVICE_ACCOUNT
+        and active_credential.service_account is not None
+    ):
+      if not self.auth_scheme:
+        return "failed"
+      if refreshes >= _MAX_RECOVERY_REFRESHES:
+        logger.warning(
+            "Reactive refresh budget exhausted after a 401; reporting the API"
+            " error until a call with this credential succeeds."
+        )
+        return "failed"
+      service_account_exchanger._evict_cached_token(
+          active_credential.service_account
+      )
+      # Return "refreshed" whenever re-exchange succeeds, even if the token
+      # string is unchanged: under mTLS cert rotation the token may already be
+      # bound to the new cert while the caller still needs to reload its cached
+      # SSLContext before retrying.
+      refreshed_credential = await asyncio.to_thread(
+          self._exchange_credential, self.auth_scheme, active_credential
+      )
+      if refreshed_credential is None:
+        return "failed"
+      if budget_context:
+        budget_context.state[refresh_key] = refreshes + 1
+      return "refreshed"
+
+    if self._is_client_credentials_flow():
+      # An app-only grant refreshes by minting a new token, on the same budget.
+      if not budget_context:
+        return "failed"
+      if refreshes >= _MAX_RECOVERY_REFRESHES:
+        logger.warning(
+            "Reactive refresh budget exhausted after a 401; reporting the API"
+            " error until a call with this credential succeeds."
+        )
+        return "failed"
+      credential = await self._exchange_client_credentials()
+      rejected = existing_credential or self.auth_credential
+      old_access_token = (
+          rejected.oauth2.access_token if rejected and rejected.oauth2 else None
+      )
+      if (
+          credential is not None
+          and credential.oauth2
+          and credential.oauth2.access_token != old_access_token
+      ):
+        self._store_credential(credential)
+        budget_context.state[refresh_key] = refreshes + 1
+        return "refreshed"
+      return "failed"
     # Everything below asks the user to re-authorize, which only means
     # something for the interactive OAuth2 flows. A 401 under an apiKey or a
     # static http scheme is a configuration or server-side problem that no
@@ -736,10 +846,12 @@ class ToolAuthHandler:
     self.tool_context.request_credential(self._build_auth_config())
     return None
 
-  def _get_auth_response(self) -> AuthCredential | None:
+  async def _get_auth_response(self) -> AuthCredential | None:
     if self.tool_context is None:
       raise ValueError("tool_context is required to read an auth response.")
-    return self.tool_context.get_auth_response(self._build_auth_config())
+    return await self.tool_context._get_auth_response_async(
+        self._build_auth_config()
+    )
 
   def _external_exchange_required(self, credential: AuthCredential) -> bool:
     if credential.auth_type not in (
@@ -753,10 +865,58 @@ class ToolAuthHandler:
       )
     return not credential.oauth2.access_token
 
+  def _is_client_credentials_flow(self) -> bool:
+    """Returns whether client credentials is the only grant the scheme can use."""
+    if not (
+        self.auth_credential
+        and self.auth_credential.auth_type
+        in (AuthCredentialTypes.OAUTH2, AuthCredentialTypes.OPEN_ID_CONNECT)
+        and self.auth_credential.oauth2 is not None
+    ):
+      return False
+    if isinstance(self.auth_scheme, OAuth2) and self.auth_scheme.flows:
+      flows = self.auth_scheme.flows
+      return flows.clientCredentials is not None and not (
+          flows.authorizationCode or flows.implicit or flows.password
+      )
+    if isinstance(self.auth_scheme, OpenIdConnectWithConfig):
+      return self.auth_scheme.grant_types_supported is not None and set(
+          self.auth_scheme.grant_types_supported
+      ) == {"client_credentials"}
+    return False
+
+  async def _exchange_client_credentials(self) -> AuthCredential | None:
+    """Returns the exchanged credential, or None if the exchange failed."""
+    if not self.auth_credential:
+      return None
+    candidate = self.auth_credential.model_copy(deep=True)
+    if candidate.oauth2 is not None:
+      candidate.oauth2.access_token = None
+    result = await OAuth2CredentialExchanger().exchange(
+        candidate, self.auth_scheme
+    )
+    if not (
+        result.was_exchanged
+        and result.credential.oauth2
+        and result.credential.oauth2.access_token
+    ):
+      return None
+    return _credential_without_client_secret(result.credential)
+
   async def prepare_auth_credentials(
       self,
   ) -> AuthPreparationResult:
-    """Prepares authentication credentials, handling exchange and user interaction."""
+    """Prepares authentication credentials, handling exchange and user interaction.
+
+    Returns:
+      An ``AuthPreparationResult`` with ``state="done"`` and the prepared
+      credential, or ``state="pending"`` when interactive user authorization
+      has been requested.
+
+    Raises:
+      CredentialExchangeError: If an OAuth2 or OIDC client-credentials token
+        exchange fails.
+    """
 
     # no auth is needed
     auth_scheme = self.auth_scheme
@@ -774,17 +934,29 @@ class ToolAuthHandler:
     # adk framework supports exchange access_token already
     # for other credential, adk can also get back the credential directly
     if not credential or self._external_exchange_required(credential):
-      credential = self._get_auth_response()
-      # store fetched credential
-      if credential:
+      if self._is_client_credentials_flow():
+        # An app-only grant has nobody to send to a consent screen, so mint the
+        # token from the client credentials instead of asking the user.
+        credential = await self._exchange_client_credentials()
+        if credential is None:
+          raise CredentialExchangeError(
+              "Failed to exchange OAuth2 client credentials for an access"
+              " token."
+          )
         self._store_credential(credential)
       else:
-        self._request_credential()
-        return AuthPreparationResult(
-            state="pending",
-            auth_scheme=self.auth_scheme,
-            auth_credential=self.auth_credential,
-        )
+        credential = await self._get_auth_response()
+        if credential is not None:
+          # store fetched credential
+          self._store_credential(credential)
+
+    if credential is None:
+      self._request_credential()
+      return AuthPreparationResult(
+          state="pending",
+          auth_scheme=self.auth_scheme,
+          auth_credential=self.auth_credential,
+      )
 
     # here exchangers are doing two different thing:
     # for service account the exchanger is doing actual token exchange
@@ -799,8 +971,10 @@ class ToolAuthHandler:
     exchanged_credential = await asyncio.to_thread(
         self._exchange_credential, auth_scheme, credential
     )
-    return AuthPreparationResult(
+    result = AuthPreparationResult(
         state="done",
         auth_scheme=self.auth_scheme,
         auth_credential=exchanged_credential,
     )
+    result._source_auth_type = credential.auth_type
+    return result

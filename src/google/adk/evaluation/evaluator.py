@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from abc import ABC
 from collections.abc import Awaitable
+from typing import Any
 from typing import ClassVar
 
 from pydantic import BaseModel
@@ -50,12 +51,18 @@ class PerInvocationResult(BaseModel):
   expected_invocation: Invocation | None = None
   score: float | None = None
   eval_status: EvalStatus = EvalStatus.NOT_EVALUATED
+  rationale: str | None = None
+  """Judge reasoning behind the score for this invocation."""
+
   rubric_scores: list[RubricScore] | None = None
   token_usage_details: TokenUsageDetails | None = None
   """Per-type token counts, reported by the token usage metric."""
 
   duration_details: DurationDetails | None = None
   """Where the seconds went, reported by the invocation duration metric."""
+
+  metadata: dict[str, Any] | None = None
+  """Optional metric-specific structured breakdown (JSON-serializable)."""
 
 
 class EvaluationResult(BaseModel):

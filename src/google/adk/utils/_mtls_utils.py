@@ -19,6 +19,7 @@ from __future__ import annotations
 import enum
 import logging
 import os
+import re
 import ssl
 import tempfile
 import threading
@@ -39,16 +40,26 @@ logger = logging.getLogger("google_adk." + __name__)
 
 _GOOGLEAPIS_SUFFIX = ".googleapis.com"
 _MTLS_GOOGLEAPIS_SUFFIX = ".mtls.googleapis.com"
+_SANDBOX_GOOGLEAPIS_SUFFIX = ".sandbox.googleapis.com"
 # Multi-region endpoints have no .mtls DNS records, so they are never rewritten.
 _NO_MTLS_GOOGLEAPIS_SUFFIXES = (
     ".us.rep.googleapis.com",
     ".eu.rep.googleapis.com",
 )
+# Private Service Connect endpoints are names in the consumer's own DNS zone,
+# so they are never rewritten either.
+_PSC_GOOGLEAPIS_SUFFIX = ".p.googleapis.com"
 # Certificates rotate, so a loaded one is reused only for this long.
 _CLIENT_CERT_CACHE_SECONDS = 300.0
 
 _client_cert_cache: dict[bool | str, tuple[ssl.SSLContext | None, float]] = {}
 _client_cert_cache_lock = threading.Lock()
+
+# A location becomes part of a hostname, so it may only hold a single RFC 1123
+# DNS label. The empty string is permitted in _LOCATION_RE for callers whose
+# templates carry no location placeholder.
+LOCATION_LABEL_PATTERN = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+_LOCATION_RE = re.compile(rf"\A(?:{LOCATION_LABEL_PATTERN})?\Z")
 
 
 class MtlsEndpoint(enum.Enum):
@@ -99,7 +110,19 @@ def get_api_endpoint(
       mtls_template: Template for mTLS regional endpoint (e.g.
         "secretmanager.{location}.rep.mtls.googleapis.com"). Not used for
         multi-region endpoints, which have no mTLS variant.
+
+  Raises:
+      ValueError: If the location is not a plain region token. The location is
+        substituted into the hostname, so a value carrying a URL delimiter such
+        as "/", "#", "?" or "@" would point the request at a different host
+        than the template describes.
   """
+  if not _LOCATION_RE.match(location):
+    raise ValueError(
+        "Invalid location; expected a single DNS label (letters, digits, and"
+        f" hyphens), got: {location!r}"
+    )
+
   default_endpoint = default_template.format(location=location)
   if _is_multi_region_endpoint(default_endpoint):
     return default_endpoint
@@ -143,15 +166,17 @@ def is_googleapis_url(url: str | None) -> bool:
 def is_non_mtls_googleapis_endpoint(url: str) -> bool:
   """Returns whether url is a *.googleapis.com url with an mTLS variant to use.
 
-  False for hosts that are already mTLS hosts and for multi-region hosts,
-  which have no mTLS variant.
+  False for hosts that are already mTLS hosts, including sandbox ones
+  (*.mtls.sandbox.googleapis.com), and for multi-region and Private Service
+  Connect hosts, which have no mTLS variant.
   """
   if not url:
     return False
   host = urlsplit(url).hostname or ""
   return (
       host.endswith(_GOOGLEAPIS_SUFFIX)
-      and _MTLS_GOOGLEAPIS_SUFFIX not in host
+      and ".mtls." not in host
+      and not host.endswith(_PSC_GOOGLEAPIS_SUFFIX)
       and not _is_multi_region_endpoint(url)
   )
 
@@ -159,9 +184,10 @@ def is_non_mtls_googleapis_endpoint(url: str) -> bool:
 def effective_googleapis_endpoint(url: str) -> str:
   """Rewrites a *.googleapis.com url to its .mtls.googleapis.com variant.
 
-  Honors GOOGLE_API_USE_MTLS_ENDPOINT=never as an opt-out. Hosts that are not
-  googleapis.com hosts, or are already mTLS hosts, are returned unchanged so
-  non-Google providers are never affected.
+  A sandbox host becomes *.mtls.sandbox.googleapis.com, as in the generated
+  client libraries. Honors GOOGLE_API_USE_MTLS_ENDPOINT=never as an opt-out.
+  Hosts that are not googleapis.com hosts, or are already mTLS hosts, are
+  returned unchanged so non-Google providers are never affected.
   """
   if not is_non_mtls_googleapis_endpoint(url):
     return url
@@ -169,7 +195,12 @@ def effective_googleapis_endpoint(url: str) -> str:
     return url
   parsed = urlsplit(url)
   host = parsed.hostname or ""
-  new_host = host[: -len(_GOOGLEAPIS_SUFFIX)] + _MTLS_GOOGLEAPIS_SUFFIX
+  suffix = (
+      _SANDBOX_GOOGLEAPIS_SUFFIX
+      if host.endswith(_SANDBOX_GOOGLEAPIS_SUFFIX)
+      else _GOOGLEAPIS_SUFFIX
+  )
+  new_host = f"{host[: -len(suffix)]}.mtls{suffix}"
   netloc = f"{new_host}:{parsed.port}" if parsed.port else new_host
   return urlunsplit(
       (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
@@ -226,6 +257,17 @@ def configure_session_for_mtls(session: requests.Session) -> bool:
   if is_mtls:
     session.mount("https://", _MutualTlsAdapter(cert, key))
   return bool(is_mtls)
+
+
+def has_default_client_cert_loader() -> bool:
+  """Returns whether google-auth provides ``mtls.load_default_client_cert``."""
+  return getattr(mtls, "load_default_client_cert", None) is not None
+
+
+def clear_client_cert_cache() -> None:
+  """Drops cached client-certificate SSL contexts so the next call reloads."""
+  with _client_cert_cache_lock:
+    _client_cert_cache.clear()
 
 
 def _client_cert_ssl_context(

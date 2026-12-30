@@ -174,7 +174,7 @@ class EnvironmentSimulationConfig(BaseModel):
   """The configuration for the internal simulator LLM calls.
 
   Its default thinking budget is sent as thinking level MEDIUM to Gemini 4 and
-  later models.
+  later models and unnumbered current Gemini names such as gemini-flash-latest.
   """
 
   tracing: str | None = None

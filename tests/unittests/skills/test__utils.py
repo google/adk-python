@@ -469,6 +469,114 @@ def test__list_skills_in_gcs_dir(mock_client_class):
   assert skills["my-skill"].name == "my-skill"
 
 
+def _mock_gcs_bucket_with_manifests(mock_client_class, manifests):
+  """Wires a mocked GCS client to a skill with the given manifest files.
+
+  Args:
+    mock_client_class: The patched google.cloud.storage.Client.
+    manifests: Maps each manifest file name in the skill directory to the
+      instructions body it holds.
+  """
+  mock_client = mock.MagicMock()
+  mock_client_class.return_value = mock_client
+  mock_bucket = mock.MagicMock()
+  mock_client.bucket.return_value = mock_bucket
+
+  mock_iterator = mock.MagicMock()
+  mock_iterator.prefixes = ["skills/my-skill/"]
+
+  def list_blobs_side_effect(prefix=None, delimiter=None):
+    return mock_iterator if delimiter == "/" else []
+
+  mock_bucket.list_blobs.side_effect = list_blobs_side_effect
+
+  def mock_blob_side_effect(path):
+    name = path.rsplit("/", 1)[-1]
+    m = mock.MagicMock()
+    m.exists.return_value = name in manifests
+    m.download_as_text.return_value = (
+        f"---\nname: my-skill\ndescription: A skill\n---\n{manifests.get(name)}"
+    )
+    return m
+
+  mock_bucket.blob.side_effect = mock_blob_side_effect
+  return mock_bucket
+
+
+@mock.patch("google.cloud.storage.Client")
+def test__list_skills_in_gcs_dir_accepts_lowercase_manifest(mock_client_class):
+  """Like the local and zip loaders, GCS accepts skill.md as the manifest."""
+  _mock_gcs_bucket_with_manifests(mock_client_class, {"skill.md": "Body"})
+
+  skills = _list_skills_in_gcs_dir("my-bucket", "skills/")
+
+  assert list(skills) == ["my-skill"]
+
+
+@mock.patch("google.cloud.storage.Client")
+def test__list_skills_in_gcs_dir_skips_prefix_without_manifest(
+    mock_client_class,
+):
+  """A GCS prefix with neither SKILL.md nor skill.md is not listed."""
+  _mock_gcs_bucket_with_manifests(mock_client_class, {})
+
+  skills = _list_skills_in_gcs_dir("my-bucket", "skills/")
+
+  assert not skills
+
+
+@mock.patch("google.cloud.storage.Client")
+def test__load_skill_from_gcs_dir_accepts_lowercase_manifest(
+    mock_client_class,
+):
+  """Falls back to skill.md after checking for SKILL.md first."""
+  mock_bucket = _mock_gcs_bucket_with_manifests(
+      mock_client_class, {"skill.md": "Body"}
+  )
+
+  skill = _load_skill_from_gcs_dir(
+      "my-bucket", "my-skill", skills_base_path="skills/"
+  )
+
+  assert skill.name == "my-skill"
+  assert skill.instructions == "Body"
+  assert [c.args[0] for c in mock_bucket.blob.call_args_list] == [
+      "skills/my-skill/SKILL.md",
+      "skills/my-skill/skill.md",
+  ]
+
+
+@mock.patch("google.cloud.storage.Client")
+def test__load_skill_from_gcs_dir_prefers_uppercase_manifest(
+    mock_client_class,
+):
+  """With both manifests present, SKILL.md is used and skill.md is ignored."""
+  mock_bucket = _mock_gcs_bucket_with_manifests(
+      mock_client_class,
+      {"SKILL.md": "Upper body", "skill.md": "Lower body"},
+  )
+
+  skill = _load_skill_from_gcs_dir(
+      "my-bucket", "my-skill", skills_base_path="skills/"
+  )
+
+  assert skill.instructions == "Upper body"
+  assert [c.args[0] for c in mock_bucket.blob.call_args_list] == [
+      "skills/my-skill/SKILL.md",
+  ]
+
+
+@mock.patch("google.cloud.storage.Client")
+def test__load_skill_from_gcs_dir_without_manifest_raises(mock_client_class):
+  """A GCS skill with neither SKILL.md nor skill.md raises FileNotFoundError."""
+  _mock_gcs_bucket_with_manifests(mock_client_class, {})
+
+  with pytest.raises(FileNotFoundError, match="SKILL.md not found"):
+    _load_skill_from_gcs_dir(
+        "my-bucket", "my-skill", skills_base_path="skills/"
+    )
+
+
 def _mock_gcs_bucket_with_one_invalid_skill(mock_client_class):
   """Wires a mocked GCS client to a bucket with one valid, one invalid skill."""
   mock_client = mock.MagicMock()
@@ -1060,7 +1168,7 @@ _BLOCKED_LOOP_TIMEOUT_SEC = 10
 # Each async wrapper and the blocking function it must offload, plus the
 # minimal positional args needed to call it.
 _ASYNC_WRAPPERS = [
-    ("_load_skill_from_dir_async", "_load_skill_from_dir", ("skill-dir",)),
+    ("_load_skill_from_dir_async", "load_skill_from_dir", ("skill-dir",)),
     ("_load_skills_from_dir_async", "_load_skills_from_dir", ("skills-dir",)),
     ("_list_skills_in_dir_async", "_list_skills_in_dir", ("skills-dir",)),
     (
@@ -1125,7 +1233,7 @@ async def test_async_wrapper_keeps_event_loop_responsive(monkeypatch):
       )
     return "loaded"
 
-  monkeypatch.setattr(_utils, "_load_skill_from_dir", _blocking_loader)
+  monkeypatch.setattr(_utils, "load_skill_from_dir", _blocking_loader)
 
   async def _release_once_entered():
     # Only makes progress if the event loop was not blocked by the wrapper.
@@ -1153,7 +1261,7 @@ async def test_async_wrappers_run_concurrently(monkeypatch):
     barrier.wait()
     return skill_dir
 
-  monkeypatch.setattr(_utils, "_load_skill_from_dir", _rendezvous)
+  monkeypatch.setattr(_utils, "load_skill_from_dir", _rendezvous)
 
   results = await asyncio.wait_for(
       asyncio.gather(*(_load_skill_from_dir_async(f"s{i}") for i in range(3))),
@@ -1609,3 +1717,12 @@ def test__validate_relative_resource_path_rejects_dot_prefixed_windows_drive():
   for unsafe_path in ("./C:/evil.py", ".\\C:\\evil.py", "./c:evil.py"):
     with pytest.raises(ValueError, match="Unsafe path"):
       _validate_relative_resource_path(unsafe_path)
+
+
+def test_legacy__load_skill_from_dir_alias():
+  """Temporary alias keeps the legacy underscore name working."""
+  assert (
+      _utils._load_skill_from_dir
+      is _utils.load_skill_from_dir
+      is _load_skill_from_dir
+  )

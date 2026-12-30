@@ -150,10 +150,12 @@ def convert_eval_set_to_pydantic_schema(
         "initial_session" in old_eval_case
         and len(old_eval_case["initial_session"]) > 0
     ):
+      initial_session_data = old_eval_case["initial_session"]
       session_input = SessionInput(
-          app_name=old_eval_case["initial_session"].get("app_name", ""),
-          user_id=old_eval_case["initial_session"].get("user_id", ""),
-          state=old_eval_case["initial_session"].get("state", {}),
+          app_name=initial_session_data.get("app_name", ""),
+          user_id=initial_session_data.get("user_id", ""),
+          state=initial_session_data.get("state", {}),
+          events=initial_session_data.get("events"),
       )
 
     new_eval_case = EvalCase(

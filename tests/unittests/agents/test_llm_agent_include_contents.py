@@ -17,6 +17,7 @@
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.agents.sequential_agent import SequentialAgent
+from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 import pytest
 
@@ -434,3 +435,36 @@ async def test_include_contents_none_sequential_agents():
   assert any(
       "Agent1 response" in str(content) for _, content in agent2_contents
   )
+
+
+async def test_include_contents_none_sequential_signature_only_reply():
+  """SequentialAgent with include_contents='none' falls back to user message when prior agent emits only a thought_signature."""
+  agent1_response = LlmResponse(
+      content=types.ModelContent(
+          [types.Part(text="", thought_signature=b"opaque-signature")]
+      ),
+      finish_reason=types.FinishReason.MAX_TOKENS,
+  )
+  agent1 = LlmAgent(
+      name="agent_a",
+      model=testing_utils.MockModel.create(responses=[agent1_response]),
+      instruction="You are Agent A",
+  )
+  agent2_model = testing_utils.MockModel.create(
+      responses=["Q3 summary complete."]
+  )
+  agent2 = LlmAgent(
+      name="agent_b",
+      model=agent2_model,
+      include_contents="none",
+      instruction="You are Agent B",
+  )
+
+  runner = testing_utils.InMemoryRunner(
+      SequentialAgent(name="sequential_sig_only", sub_agents=[agent1, agent2])
+  )
+  runner.run("Summarise the Q3 numbers.")
+
+  assert testing_utils.simplify_contents(agent2_model.requests[0].contents) == [
+      ("user", "Summarise the Q3 numbers.")
+  ]

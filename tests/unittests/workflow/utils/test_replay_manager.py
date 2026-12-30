@@ -21,15 +21,18 @@ from unittest.mock import MagicMock
 
 from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import InvocationContext
-from google.adk.events._abort_events import _build_abort_events
+from google.adk.events._abort_events import build_abort_events
 from google.adk.events._node_path_builder import NodePathBuilder
 from google.adk.events.event import Event
 from google.adk.events.event import NodeInfo
 from google.adk.events.event_actions import EventActions
+from google.adk.events.request_input import RequestInput
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
+from google.adk.workflow._errors import WorkflowDataError
 from google.adk.workflow.utils import _rehydration_utils
 from google.adk.workflow.utils import _replay_manager
+from google.adk.workflow.utils import _workflow_hitl_utils
 from google.adk.workflow.utils._replay_manager import ReplayManager
 from google.genai import types
 import pytest
@@ -1063,14 +1066,14 @@ def test_scan_workflow_events_registers_parent_sequence_barrier():
   assert barrier.sequence == ["alpha@1", "beta@1"]
 
 
-def _workflow_ctx(events: list[Event]) -> Context:
-  """A Context for workflow `wf@1` whose session holds `events`."""
+def _workflow_ctx(events: list[Event], *, path: str = "wf@1") -> Context:
+  """A workflow context whose session holds `events`."""
   ic = InvocationContext(
       invocation_id="inv-1",
       session=Session(id="s", app_name="app", user_id="u", events=events),
       session_service=InMemorySessionService(),
   )
-  return Context(ic, node_path="wf@1")
+  return Context(ic, node_path=path)
 
 
 def _child_event(child: str, **fields: Any) -> Event:
@@ -1170,7 +1173,15 @@ def test_scan_workflow_events_sequence_keeps_error_event_with_transfer() -> (
   assert sequence == ["router@1", "steady@1"]
 
 
-def _user_reply(fc_id, invocation_id, branch=None):
+def _user_reply(
+    fc_id: str,
+    invocation_id: str = "inv-1",
+    branch: str | None = None,
+    *,
+    result: Any = None,
+    name: str = "adk_request_input",
+) -> Event:
+  response = {"r": 1} if result is None else {"result": result}
   return Event(
       author="user",
       invocation_id=invocation_id,
@@ -1180,7 +1191,7 @@ def _user_reply(fc_id, invocation_id, branch=None):
           parts=[
               types.Part(
                   function_response=types.FunctionResponse(
-                      name="adk_request_input", id=fc_id, response={"r": 1}
+                      name=name, id=fc_id, response=response
                   )
               )
           ],
@@ -1397,7 +1408,7 @@ def test_abort_seal_rehydrates_static_and_dynamic_children() -> None:
       node_info=NodeInfo(path="wf@1/other_branch@1/peer@1", run_id="1"),
   )
   history = [partial_out, interrupt_ev, sibling_ev, peer_ev]
-  seals = _build_abort_events(
+  seals = build_abort_events(
       history,
       invocation_id="inv-1",
       root_agent_name="wf",
@@ -1649,3 +1660,471 @@ def test_error_function_response_seal_updates_sequence(
 
   assert recovered[owner_key].interrupt_ids == expected_interrupts
   assert sequence == expected_sequence
+
+
+def _scan_wf(
+    events: list[Event],
+) -> tuple[dict[str, _rehydration_utils.ChildScanState], list[str]]:
+  return ReplayManager().scan_workflow_events(_workflow_ctx(events))
+
+
+def _recover(evs: list[Event], path: str) -> _rehydration_utils.ChildScanState:
+  return _rehydration_utils._reconstruct_node_states(evs, path, "inv-1")[path]
+
+
+def _req_input_ev(
+    path: str, fid: str, *, schema: Any = None, inv: str = "inv-1"
+) -> Event:
+  ev = _workflow_hitl_utils.create_request_input_event(
+      RequestInput(interrupt_id=fid, response_schema=schema)
+  )
+  ev.node_info, ev.invocation_id = NodeInfo(path=path, run_id="1"), inv
+  return ev
+
+
+def _seal_ev(
+    fid: str, code: str, *, by: str = "node", path: str = "", inv: str = "inv-1"
+) -> Event:
+  fr = _workflow_hitl_utils.create_request_input_response(fid, {"error": code})
+  return Event(
+      author=by,
+      invocation_id=inv,
+      error_code=code,
+      node_info=NodeInfo(path=path),
+      content=types.UserContent(fr),
+  )
+
+
+_REPLIES_TO_X = [_user_reply("x"), _user_reply("sub", branch="wf@1.ask@x")]
+
+
+@pytest.mark.parametrize("seal_path", ["", "wf@1/a@1/task@1", "wf@1/a@1"])
+def test_user_authored_error_seal_is_not_indexed_in_root_prompts(
+    seal_path: str,
+) -> None:
+  """A user-authored seal reaches the emitter but not unrelated peers."""
+  path = "wf@1/a@1/task@1"
+  req = _req_input_ev(path, "x")
+  seal = _seal_ev("x", "RuntimeError", by="user", path=seal_path)
+  peer = _child_event("b@1/peer@1", output="done")
+  root = _req_input_ev("wf@1", "root")
+  abort = _seal_ev("root", "RuntimeError", by="user", path="wf@1")
+  ctx = _workflow_ctx([root, abort, req, seal, peer, *_REPLIES_TO_X])
+  rehydrate = ReplayManager().get_events_for_rehydration
+
+  events = rehydrate(ctx, path)
+
+  assert rehydrate(ctx, peer.node_info.path) == [peer]
+  assert events == [req, seal]
+  assert _recover(events, path).error_code == "RuntimeError"
+
+
+@pytest.mark.parametrize("emitter", ["ask@1", "ask@1/nested@1"])
+@pytest.mark.parametrize(
+    "path, remaining, pending",
+    [
+        ("wf@1/ask@1", set(), []),
+        ("wf@1", set(), []),
+        ("", set(), []),
+        ("wf@1", {"y"}, ["ask@1"]),
+        ("", {"y"}, ["ask@1"]),
+    ],
+)
+def test_user_seal_discards_interim_result(
+    emitter: str, path: str, remaining: set[str], pending: list[str]
+) -> None:
+  """A sealed child loses its result but keeps its slot if still waiting."""
+  actions = EventActions(route="next", transfer_to_agent="peer")
+  ctx = _workflow_ctx([
+      _child_event(emitter, long_running_tool_ids={"x"} | remaining),
+      _child_event("ask@1", output="interim", actions=actions),
+      _child_event("other@1/leaf@1", output="nested"),
+      _child_event("sib@1", output="sib_out"),
+      _seal_ev("x", "RuntimeError", by="user", path=path),
+  ])
+  mgr = ReplayManager()
+
+  recovered, sequence = mgr.scan_workflow_events(ctx)
+  dynamic = ReplayManager().prepare_parent_sequence_barrier(ctx, "wf@1")
+  st = recovered["ask@1"]
+
+  assert dynamic.sequence == sequence == [*pending, "sib@1"]
+  assert mgr.sequence_barrier is not None
+  assert dynamic.pending == mgr.sequence_barrier.pending == set(pending)
+  assert st.interrupt_ids == remaining
+  assert not st.resolved_ids and not st.finished_after_resume
+  assert (st.resolved_responses, st.error_code) == ({}, "RuntimeError")
+  assert st.output is st.route is st.transfer_to_agent is None
+
+
+@pytest.mark.parametrize("reply", _REPLIES_TO_X)
+def test_ambiguous_reply_is_not_routed(reply: Event) -> None:
+  """Reject ambiguous replies without poisoning the index for a retry."""
+  p = "wf@1/a@1/ask@1"
+  a, b = _req_input_ev(p, "x"), _req_input_ev("wf@1/b@1/ask@1", "x")
+  peer = _child_event("other@1/peer@1", output="done")
+  rehyd = ReplayManager().get_events_for_rehydration
+  rehyd(_workflow_ctx([a]), p)
+  with pytest.raises(WorkflowDataError, match="Ambiguous interrupt id"):
+    rehyd(_workflow_ctx([a, b, reply]), p)
+  # A pathless emission isn't a second waiting workflow node.
+  corrected = _workflow_ctx([a, _req_input_ev("", "x"), peer, reply])
+  assert rehyd(corrected, p) == [a, reply]
+  assert rehyd(corrected, peer.node_info.path) == [peer]
+
+
+def test_shared_abort_reaches_both_parents_once() -> None:
+  """An abort reaches each waiting parent once, but no unrelated peer."""
+  seal = _seal_ev("shared", "INVOCATION_ABORTED")
+  a = _child_event("a@1/ask@1", long_running_tool_ids={"shared"})
+  b = _child_event("b@1/ask@1", long_running_tool_ids={"shared"})
+  other = _child_event("other@1/peer@1", output="done")
+  ctx, mgr = _workflow_ctx([a, b, other, seal]), ReplayManager()
+  states, sequence = mgr.scan_workflow_events(ctx)
+  left, right = states["a@1"], states["b@1"]
+  assert not sequence and not left.interrupt_ids and not right.interrupt_ids
+  assert left.error_code == right.error_code == "INVOCATION_ABORTED"
+  rehyd = mgr.get_events_for_rehydration
+  assert rehyd(ctx, a.node_info.path) == [a, seal]
+  assert rehyd(ctx, b.node_info.path) == [b, seal]
+  assert rehyd(ctx, other.node_info.path) == [other]
+  assert rehyd(ctx, "wf@1/a@1") == [a, b, other, seal]
+
+
+@pytest.mark.parametrize(
+    "path", ["wf@1/worker@1/item_0@1", "wf@1/worker@1/item_0@1/ask@1"]
+)
+def test_sibling_seal_keeps_other_item_in_sequence(path: str) -> None:
+  """A sibling seal preserves the other item's wait and response schema."""
+  events = [
+      _req_input_ev("wf@1/worker@1/item_1@1", "zip", schema=str),
+      _req_input_ev(path, "zip", schema=int),
+      _seal_ev("zip", "RuntimeError", path="wf@1/worker@1/item_0@1"),
+      _user_reply("zip", result="94103"),
+  ]
+  worker = _workflow_ctx(events, path="wf@1/worker@1")
+
+  grouped, sequence = _scan_wf(events)
+  items, order = ReplayManager().scan_workflow_events(worker)
+  group = grouped["worker@1"]
+  live, sealed = items["item_1@1"], items["item_0@1"]
+
+  assert sequence == ["worker@1"] and order == ["item_1@1"]
+  assert group.interrupt_ids == group.resolved_ids == {"zip"}
+  assert live.interrupt_ids == live.resolved_ids == {"zip"}
+  assert group.resolved_responses == live.resolved_responses == {"zip": "94103"}
+  assert (sealed.interrupt_ids, sealed.resolved_responses) == (set(), {})
+
+
+@pytest.mark.parametrize("reply", _REPLIES_TO_X)
+def test_turn_one_reply_lets_turn_two_seal_clear_sequence(reply: Event) -> None:
+  """A new wait can be sealed even if the previous one was answered."""
+  recovered, sequence = _scan_wf([
+      _req_input_ev("wf@1/worker@1/item_0@1", "x"),
+      reply,
+      _req_input_ev("wf@1/worker@1/item_1@1", "x"),
+      _seal_ev("x", "RuntimeError", path="wf@1/worker@1/item_1@1"),
+  ])
+  assert not recovered["worker@1"].interrupt_ids and not sequence
+
+
+@pytest.mark.parametrize("reply", _REPLIES_TO_X)
+def test_answered_call_descendant_seal_keeps_sequence(reply: Event) -> None:
+  """A descendant seal leaves an answered call in replay order."""
+  recovered, sequence = _scan_wf([
+      _req_input_ev("wf@1/worker@1/item_0@1", "x"),
+      _child_event("sibling@1", output="sibling_out"),
+      reply,
+      _seal_ev("x", "SCOPE_ABORTED", path="wf@1/worker@1/item_0@1"),
+  ])
+  st = recovered["worker@1"]
+  assert st.interrupt_ids == st.resolved_ids == {"x"}
+  assert st.resolved_responses == {"x": {"r": 1}}
+  assert sequence == ["worker@1", "sibling@1"]
+
+
+@pytest.mark.parametrize(
+    ("close", "expected"),
+    [
+        (_user_reply("x", result="123"), {"x": 123}),
+        (_user_reply("sub", branch="wf@1.task@x", result="ok"), {"x": "ok"}),
+        (_seal_ev("x", "RuntimeError", path="wf@1/a@1/ask@1"), {}),
+        (_seal_ev("x", "INVOCATION_ABORTED"), {}),
+        (_user_reply("x", "inv-0"), {}),
+    ],
+    ids=["direct", "branch", "stamped", "pathless", "prior_inv"],
+)
+def test_reuse_releases_previous_parent_and_schema(
+    close: Event, expected: dict[str, Any]
+) -> None:
+  """A reused ID routes to the new parent without the old schema."""
+  a, b = "wf@1/a@1/ask@1", "wf@1/b@1/ask@1"
+  first = _req_input_ev(a, "x", schema=int, inv=close.invocation_id)
+  keep = _child_event("a@1/keep@1", output="done")
+  reply = _user_reply("x", result="hello")
+  ctx = _workflow_ctx([first, close, keep, _req_input_ev(b, "x"), reply])
+  mgr = ReplayManager()
+  states, _ = mgr.scan_workflow_events(ctx)
+  assert states["a@1"].resolved_responses == expected
+  assert states["b@1"].resolved_responses == {"x": "hello"}
+  assert reply not in mgr.get_events_for_rehydration(ctx, a)
+  assert reply in mgr.get_events_for_rehydration(ctx, b)
+
+
+@pytest.mark.parametrize("parts, retries", [(2, 0), (1, 1)])
+def test_repeated_sub_branch_reply_does_not_close_outer_interrupt(
+    parts: int, retries: int
+) -> None:
+  """Repeating a nested reply leaves the outer call open for a seal."""
+  reply = _user_reply("int-2", branch="wf@1.sub@int-1", result="inner")
+  reply.content.parts *= parts
+  repeats = [reply.model_copy(deep=True)] * retries
+  recovered, sequence = _scan_wf([
+      _req_input_ev("wf@1/node_a@1/x@1", "int-1"),
+      _req_input_ev("wf@1/node_a@1/x@1/sub@1", "int-2"),
+      reply,
+      *repeats,
+      _seal_ev("int-1", "RuntimeError", path="wf@1/node_a@1/x@1"),
+  ])
+  assert recovered["node_a@1"].resolved_responses == {"int-2": "inner"}
+  assert not sequence
+
+
+def _done_fr(delegated: bool = False, **kw: Any) -> Event:
+  if delegated:
+    info = NodeInfo(path="wf@1/a@1/b", output_for=["wf@1/a@1"])
+    return Event(node_info=info, invocation_id="inv-1", **kw)
+  return _child_event("a@1", content=_user_reply("f").content, **kw)
+
+
+@pytest.mark.parametrize("first_id", ["x", "sub"])
+@pytest.mark.parametrize(
+    "done, finished, out",
+    [
+        (_child_event("a@1", output="done"), True, "done"),
+        (_done_fr(output="done"), False, "done"),
+        (_done_fr(actions=EventActions(route="next")), False, None),
+        (_done_fr(actions=EventActions(transfer_to_agent="b")), False, None),
+        (_done_fr(delegated=True, output="done"), False, "done"),
+    ],
+)
+def test_late_replies_preserve_completed_request(
+    first_id: str, done: Event, finished: bool, out: str | None
+) -> None:
+  """Results without a final flag still complete a node."""
+  stale = _user_reply("other", branch="wf@1.sub@x", result="not-an-int")
+  peer = _child_event("b@1/peer@1", output="sib")
+  ctx = _workflow_ctx([
+      _req_input_ev("wf@1/a@1", "x", schema=int),
+      _user_reply(first_id, branch="wf@1.sub@x", result="42"),
+      done,
+      _user_reply("x", result="99"),
+      stale,
+      peer,
+  ])
+  mgr = ReplayManager()
+  st = mgr.scan_workflow_events(ctx)[0]["a@1"]
+  assert (st.resolved_responses, st.output) == ({"x": 42}, out)
+  assert st.finished_after_resume == finished
+  assert stale not in mgr.get_events_for_rehydration(ctx, "wf@1/a@1")
+  assert mgr.get_events_for_rehydration(ctx, peer.node_info.path) == [peer]
+
+
+@pytest.mark.parametrize("action_field", ["route", "transfer_to_agent"])
+def test_pre_pause_action_allows_reply_update(action_field: str) -> None:
+  """Actions before a pause do not make the first reply final."""
+  pre = _child_event("a@1", actions=EventActions(**{action_field: "next"}))
+  ev = [pre, _req_input_ev("wf@1/a@1", "x"), _user_reply("x", result="a")]
+  st = _scan_wf([*ev, _user_reply("x", result="b")])[0]["a@1"]
+  assert st.resolved_responses == {"x": "b"}
+  assert getattr(st, action_field) == "next"
+
+
+def test_abort_seal_routes_and_clears_branch_answered_interrupt() -> None:
+  """An abort invalidates interim output but keeps the branch response."""
+  history = [
+      _req_input_ev("wf@1/sub@1/node_a@1", "outer"),
+      _user_reply("inner", branch="wf@1.sub@outer", result="progress"),
+      _child_event("sub@1", output="interim"),
+      _child_event("sibling@1", output="sib_out"),
+      _child_event("other@1/peer@1", output="peer_out"),
+  ]
+  [seal] = build_abort_events(
+      history, invocation_id="inv-1", root_agent_name="wf", branch=None
+  )
+  ctx, mgr = _workflow_ctx([*history, seal]), ReplayManager()
+  recovered, sequence = mgr.scan_workflow_events(ctx)
+  sub = recovered["sub@1"]
+  assert not seal.node_info.path and not sub.finished_after_resume
+  assert (sub.interrupt_ids, sub.output) == (set(), None)
+  assert sub.error_code == "INVOCATION_ABORTED"
+  assert sub.resolved_responses == {"outer": "progress"}
+  assert (recovered["sibling@1"].output, sequence) == ("sib_out", ["sibling@1"])
+  assert seal in mgr.get_events_for_rehydration(ctx, "wf@1/sub@1/node_a@1")
+  assert seal not in mgr.get_events_for_rehydration(ctx, "wf@1/other@1/peer@1")
+
+
+def test_direct_reply_clears_branch_answered_abort_seal_routing() -> None:
+  """After a direct answer an abort cannot undo the completed result."""
+  seal = _seal_ev("outer", "INVOCATION_ABORTED", by="wf")
+  ctx = _workflow_ctx([
+      _node_ev("wf@1/sub@1/node_a@1", "inv-1", interrupt_ids=["outer"]),
+      _user_reply("inner_1", branch="wf@1.sub_tool@outer"),
+      _user_reply("outer", result="final"),
+      _child_event("sub@1", output="done"),
+      seal,
+  ])
+  mgr = ReplayManager()
+  recovered, sequence = mgr.scan_workflow_events(ctx)
+  sub = recovered["sub@1"]
+  assert (sub.interrupt_ids, sub.output) == ({"outer"}, "done")
+  assert (sub.finished_after_resume, sub.error_code) == (True, None)
+  assert (sub.resolved_responses, sequence) == ({"outer": "final"}, ["sub@1"])
+  assert seal not in mgr.get_events_for_rehydration(ctx, "wf@1/sub@1/node_a@1")
+
+
+@pytest.mark.parametrize(
+    "answer_id, path, later",
+    [
+        ("x", "", _user_reply("x")),
+        ("x", "", _user_reply("sub", branch="other.a@x")),
+        ("x", "wf@1", _user_reply("x")),
+        ("sub", "", _seal_ev("x", "INVOCATION_ABORTED")),
+    ],
+    ids=["pathless_direct", "pathless_branch", "root", "abort"],
+)
+def test_reemit_keeps_result(answer_id: str, path: str, later: Event) -> None:
+  """Reissuing an ID elsewhere leaves the completed result intact."""
+  ask, prompt = "wf@1/ask@1", _prompt("inv-1")
+  ctx = _workflow_ctx([
+      _child_event("ask@1", long_running_tool_ids={"x"}),
+      _user_reply(answer_id, branch="wf@1.a@x", result="ok"),
+      _child_event("ask@1", output="done"),
+      _node_ev(path, "inv-1", interrupt_ids=["x"]),
+      later,
+      prompt,
+  ])
+  mgr = ReplayManager()
+  states, sequence = mgr.scan_workflow_events(ctx)
+  events = mgr.get_events_for_rehydration(ctx, ask)
+  dynamic = _recover(events, ask)
+  state = states["ask@1"]
+  assert later not in events and prompt in events
+  assert state.output == dynamic.output == "done"
+  assert state.finished_after_resume and dynamic.finished_after_resume
+  assert state.resolved_responses == dynamic.resolved_responses == {"x": "ok"}
+  assert state.error_code is None and sequence == ["ask@1"]
+
+
+@pytest.mark.parametrize("path", ["", "other@1/ask@1"])
+def test_batched_reply_ignores_reissued_id(path: str) -> None:
+  """A batch can answer a live wait without changing an older result."""
+  reply = _user_reply("x", result="other")
+  reply.content.parts.extend(_user_reply("y", result="live").content.parts)
+  states, _ = _scan_wf([
+      _child_event("a@1", long_running_tool_ids={"x"}),
+      _user_reply("x", result="first"),
+      _child_event("a@1", output="done"),
+      _req_input_ev(path, "x"),
+      _req_input_ev("wf@1/b@1", "y"),
+      reply,
+  ])
+  assert states["a@1"].output == "done"
+  assert states["a@1"].resolved_responses == {"x": "first"}
+  assert states["b@1"].resolved_responses == {"y": "live"}
+
+
+def test_final_tool_reply_supersedes_progress() -> None:
+  """A final tool update replaces progress even after an interim result."""
+  call = types.FunctionCall(id="x", name="job", args={})
+  content = types.ModelContent(types.Part(function_call=call))
+  states, _ = _scan_wf([
+      _child_event("job@1", long_running_tool_ids={"x"}, content=content),
+      _user_reply("x", name="job", result="running"),
+      _child_event("job@1", output="interim"),
+      _user_reply("x", name="job", result="done"),
+  ])
+  st = states["job@1"]
+  assert st.resolved_responses == {"x": "done"}
+  assert st.output is None and not st.finished_after_resume
+
+
+@pytest.mark.parametrize("prefix", ["wf_auth", "wf_tool_confirmation"])
+def test_only_path_owner_receives_updates(prefix: str) -> None:
+  """Updates reach the owning request until its node completes."""
+  owner, peer = "wf@1/a@1/tool@1", "wf@1/b@1/peer@1"
+  fid = f"{prefix}:{owner}"
+  first, final = _user_reply(fid, result="a"), _user_reply(fid, result="b")
+  claim, retry = _req_input_ev(peer, fid), _req_input_ev(peer, fid)
+  emit = _node_ev(owner, "inv-1", interrupt_ids=[fid])
+  late = _user_reply(fid, result="late")
+  done = _child_event("a@1", output="done")
+  part1 = [claim, emit, first, retry]
+  ctx = _workflow_ctx([*part1, _req_input_ev("", fid), final, done, late])
+  mgr = ReplayManager()
+  states, sequence = mgr.scan_workflow_events(ctx)
+  peer_ev = mgr.get_events_for_rehydration(ctx, peer)
+  owner_ev = mgr.get_events_for_rehydration(ctx, owner)
+  dynamic = _recover(peer_ev, peer)
+  assert owner_ev == [emit, first, final, late] and peer_ev == [claim, retry]
+  assert sequence == ["a@1"] and states["a@1"].output == "done"
+  assert states["a@1"].resolved_responses == {fid: "b"}
+  other = states["b@1"]
+  assert not other.interrupt_ids and not other.resolved_ids
+  assert not other.resolved_responses
+  assert not (dynamic.interrupt_ids or dynamic.resolved_responses)
+
+
+@pytest.mark.parametrize(
+    "invocation, expected", [("inv-1", {"x": 42}), ("inv-0", {})]
+)
+def test_branch_match_skips_answered_parent(
+    invocation: str, expected: dict[str, int]
+) -> None:
+  """A branch reply bypasses a parent that already has its answer."""
+  ask_path, sib_path = "wf@1/a@1/ask@1", "wf@1/b@1/sub@1"
+  reply = _user_reply("other", branch="wf@1.sib@x.sub@y", result="not-an-int")
+  ctx = _workflow_ctx([
+      _req_input_ev(ask_path, "x", schema=int, inv=invocation),
+      _user_reply("x", invocation, result="42"),
+      _child_event("a@1/ask@1", output="done"),
+      _child_event("a@1", output="done"),
+      _req_input_ev(sib_path, "y"),
+      reply,
+  ])
+  mgr = ReplayManager()
+  recovered, _ = mgr.scan_workflow_events(ctx)
+  ask_ev = mgr.get_events_for_rehydration(ctx, ask_path)
+  ask_dyn = _recover(ask_ev, ask_path)
+  assert reply in mgr.get_events_for_rehydration(ctx, sib_path)
+  assert reply not in ask_ev
+  assert recovered["b@1"].resolved_responses == {"y": "not-an-int"}
+  st = recovered["a@1"]
+  assert st.output == ask_dyn.output == "done"
+  assert st.finished_after_resume and ask_dyn.finished_after_resume
+  assert st.resolved_responses == ask_dyn.resolved_responses == expected
+
+
+_OTHER_REEMIT = _node_ev("wf@1/b", "inv-2", interrupt_ids=["x"])
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        [_OTHER_REEMIT],
+        [_OTHER_REEMIT, _user_reply("x", "inv-2")],
+        [_OTHER_REEMIT, _seal_ev("x", "INVOCATION_ABORTED", inv="inv-2")],
+        [_seal_ev("x", "INVOCATION_ABORTED", inv="inv-2")],
+    ],
+    ids=["reemit", "answered", "reemit_aborted", "aborted"],
+)
+@pytest.mark.parametrize("reply", _REPLIES_TO_X)
+def test_other_invocation_does_not_overwrite_or_seal_open_wait(
+    other: list[Event], reply: Event
+) -> None:
+  """Events in another invocation cannot steal or close the open wait."""
+  ask = _req_input_ev("wf@1/a@1/ask@1", "x")
+  peer = _child_event("other@1/peer@1", output="done")
+  ctx, mgr = _workflow_ctx([ask, peer, *other, reply]), ReplayManager()
+  assert mgr.get_events_for_rehydration(ctx, ask.node_info.path) == [ask, reply]
+  assert mgr.get_events_for_rehydration(ctx, peer.node_info.path) == [peer]

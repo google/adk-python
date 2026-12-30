@@ -19,11 +19,11 @@ import socket
 from unittest import mock
 
 from google.adk.tools._url_validator import _embedded_ipv4
-from google.adk.tools._url_validator import _is_blocked_address
-from google.adk.tools._url_validator import _is_blocked_hostname
-from google.adk.tools._url_validator import _parse_request_target
-from google.adk.tools._url_validator import _resolve_direct_addresses
 from google.adk.tools._url_validator import _resolve_host_addresses
+from google.adk.tools._url_validator import is_blocked_address
+from google.adk.tools._url_validator import is_blocked_hostname
+from google.adk.tools._url_validator import parse_request_target
+from google.adk.tools._url_validator import resolve_direct_addresses
 import google.adk.tools._url_validator as url_validator
 import pytest
 
@@ -62,7 +62,7 @@ def _broken_dns(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
   )
 
 
-# --- _parse_request_target ---------------------------------------------------
+# --- parse_request_target ----------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -80,7 +80,7 @@ def _broken_dns(monkeypatch: pytest.MonkeyPatch, error: Exception) -> None:
 def test_parse_request_target_accepts_http_urls(
     url: str, expected_hostname: str, expected_host_header: str
 ):
-  target = _parse_request_target(url)
+  target = parse_request_target(url)
 
   assert target.hostname == expected_hostname
   assert target.host_header == expected_host_header
@@ -99,10 +99,10 @@ def test_parse_request_target_rejects_invalid_urls(
     url: str, expected_error: str
 ):
   with pytest.raises(ValueError, match=expected_error):
-    _parse_request_target(url)
+    parse_request_target(url)
 
 
-# --- _is_blocked_hostname ----------------------------------------------------
+# --- is_blocked_hostname -----------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -119,12 +119,12 @@ def test_parse_request_target_rejects_invalid_urls(
     ],
 )
 def test_is_blocked_hostname_blocks_internal_names(hostname: str):
-  assert _is_blocked_hostname(hostname)
+  assert is_blocked_hostname(hostname)
 
 
 @pytest.mark.parametrize('hostname', ['example.com', 'localhost.example.com'])
 def test_is_blocked_hostname_allows_other_names(hostname: str):
-  assert not _is_blocked_hostname(hostname)
+  assert not is_blocked_hostname(hostname)
 
 
 # --- _embedded_ipv4 ----------------------------------------------------------
@@ -152,19 +152,19 @@ def test_embedded_ipv4_returns_none_without_an_embedded_address(ip: str):
   assert _embedded_ipv4(ipaddress.ip_address(ip)) is None
 
 
-# --- _is_blocked_address -----------------------------------------------------
+# --- is_blocked_address ------------------------------------------------------
 
 
 @pytest.mark.parametrize('ip', [_PUBLIC_IPV4, _PUBLIC_IPV6, _PUBLIC_VIA_NAT64])
 def test_is_blocked_address_allows_public_addresses(ip: str):
-  assert not _is_blocked_address(ipaddress.ip_address(ip))
+  assert not is_blocked_address(ipaddress.ip_address(ip))
 
 
 @pytest.mark.parametrize(
     'ip', [_LOOPBACK_IPV4, _LOOPBACK_IPV6, _PRIVATE_IPV4, _METADATA_IPV4]
 )
 def test_is_blocked_address_blocks_non_public_addresses(ip: str):
-  assert _is_blocked_address(ipaddress.ip_address(ip))
+  assert is_blocked_address(ipaddress.ip_address(ip))
 
 
 @pytest.mark.parametrize(
@@ -177,7 +177,7 @@ def test_is_blocked_address_blocks_non_public_addresses(ip: str):
     ],
 )
 def test_is_blocked_address_blocks_ipv6_wrapping_non_public_ipv4(ip: str):
-  assert _is_blocked_address(ipaddress.ip_address(ip))
+  assert is_blocked_address(ipaddress.ip_address(ip))
 
 
 # --- _resolve_host_addresses -------------------------------------------------
@@ -199,7 +199,7 @@ def test_resolve_host_addresses_reports_dns_failure(monkeypatch):
     _resolve_host_addresses('example.com')
 
 
-# --- _resolve_direct_addresses -----------------------------------------------
+# --- resolve_direct_addresses ------------------------------------------------
 
 
 def test_resolve_direct_addresses_returns_unique_public_addresses(
@@ -207,7 +207,7 @@ def test_resolve_direct_addresses_returns_unique_public_addresses(
 ):
   _fake_dns(monkeypatch, _PUBLIC_IPV4, _PUBLIC_IPV4)
 
-  assert _resolve_direct_addresses('example.com') == (
+  assert resolve_direct_addresses('example.com') == (
       ipaddress.ip_address(_PUBLIC_IPV4),
   )
 
@@ -218,9 +218,16 @@ def test_resolve_direct_addresses_blocks_host_with_any_non_public_address(
   _fake_dns(monkeypatch, _PUBLIC_IPV4, _METADATA_IPV4)
 
   with pytest.raises(ValueError, match='Blocked host'):
-    _resolve_direct_addresses('example.com')
+    resolve_direct_addresses('example.com')
 
 
 def test_resolve_direct_addresses_blocks_non_public_ip_literal():
   with pytest.raises(ValueError, match='Blocked host'):
-    _resolve_direct_addresses(_LOOPBACK_IPV4)
+    resolve_direct_addresses(_LOOPBACK_IPV4)
+
+
+def test_legacy_private_aliases_point_to_public_helpers():
+  """Verifies legacy private aliases point to the renamed helpers."""
+  # pylint: disable=protected-access
+  assert url_validator._is_blocked_hostname is is_blocked_hostname
+  assert url_validator._parse_request_target is parse_request_target

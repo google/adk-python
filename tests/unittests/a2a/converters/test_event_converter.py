@@ -22,6 +22,7 @@ from a2a.types import Task
 from a2a.types import TaskStatus
 from a2a.types import TaskStatusUpdateEvent
 from google.adk.a2a import _compat
+from google.adk.a2a.converters import part_converter
 from google.adk.a2a.converters.event_converter import _create_artifact_id
 from google.adk.a2a.converters.event_converter import _create_error_status_event
 from google.adk.a2a.converters.event_converter import _create_status_update_event
@@ -34,6 +35,7 @@ from google.adk.a2a.converters.event_converter import convert_a2a_message_to_eve
 from google.adk.a2a.converters.event_converter import convert_a2a_task_to_event
 from google.adk.a2a.converters.event_converter import convert_event_to_a2a_events
 from google.adk.a2a.converters.part_converter import convert_genai_part_to_a2a_part
+from google.adk.a2a.converters.utils import A2A_CLIENT_ERROR_CODE
 from google.adk.a2a.converters.utils import A2A_TASK_FAILED_ERROR_CODE
 from google.adk.a2a.converters.utils import ADK_METADATA_KEY_PREFIX
 from google.adk.agents.invocation_context import InvocationContext
@@ -41,6 +43,7 @@ from google.adk.events import _internal_metadata
 from google.adk.events._internal_metadata import INTERNAL_METADATA_PREFIX
 from google.adk.events._internal_metadata import RESTORED_EVENT_KEY
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
 from google.genai import types as genai_types
 import pytest
 
@@ -422,6 +425,62 @@ class TestEventConverter:
     )
 
     assert result == []
+
+  @pytest.mark.parametrize(
+      "actions",
+      [
+          EventActions(artifact_delta={"report.txt": 0}),
+          EventActions(state_delta={"step": "done"}),
+      ],
+      ids=["artifact_delta", "state_delta"],
+  )
+  def test_convert_event_to_a2a_events_session_delta_without_content(
+      self, actions
+  ):
+    """An event that only changes the session is reported as working."""
+    event = Event(author="test-author", invocation_id="inv-1", actions=actions)
+
+    result = convert_event_to_a2a_events(
+        event, self.mock_invocation_context, "task-1", "ctx-1"
+    )
+
+    assert len(result) == 1
+    assert isinstance(result[0], TaskStatusUpdateEvent)
+    assert result[0].status.state == _compat.TS_WORKING
+    assert _compat.normalize_message(result[0].status.message) is None
+    metadata = _compat.meta_to_dict(result[0].metadata)
+    assert metadata[
+        _get_adk_metadata_key("actions")
+    ] == _serialize_metadata_value(actions)
+
+  @pytest.mark.parametrize(
+      "actions",
+      [EventActions(), EventActions(end_of_agent=True)],
+      ids=["default", "end_of_agent"],
+  )
+  def test_convert_event_to_a2a_events_no_content_no_delta(self, actions):
+    """An event with no content that changes nothing produces no events."""
+    event = Event(author="test-author", invocation_id="inv-1", actions=actions)
+
+    result = convert_event_to_a2a_events(event, self.mock_invocation_context)
+
+    assert result == []
+
+  def test_convert_event_to_a2a_events_error_with_session_delta(self):
+    """An error event with a session delta yields only the failed status."""
+    event = Event(
+        author="test-author",
+        invocation_id="inv-1",
+        error_code="SAFETY",
+        actions=EventActions(artifact_delta={"report.txt": 0}),
+    )
+
+    result = convert_event_to_a2a_events(
+        event, self.mock_invocation_context, "task-1", "ctx-1"
+    )
+
+    assert len(result) == 1
+    assert result[0].status.state == _compat.TS_FAILED
 
   def test_convert_event_to_a2a_events_none_event(self):
     """Test event to A2A events conversion with None event."""
@@ -942,6 +1001,25 @@ class TestA2AToEventConverters:
     assert result.error_code == "SAFETY"
     assert result.error_message == "Blocked"
 
+  def test_convert_a2a_task_to_event_failed_status_maps_relayed_client_error(
+      self,
+  ):
+    """Test failed A2A task status remaps relayed A2A_CLIENT_ERROR."""
+    from google.adk.a2a.converters.event_converter import _mark_a2a_task_failed
+
+    event = Event(
+        author="test-author",
+        invocation_id="inv-1",
+        error_code=A2A_CLIENT_ERROR_CODE,
+        content=genai_types.Content(
+            role="model",
+            parts=[genai_types.Part.from_text(text="Nested hop failed")],
+        ),
+    )
+    result = _mark_a2a_task_failed(event)
+    assert result.error_code == A2A_TASK_FAILED_ERROR_CODE
+    assert result.error_message == "Nested hop failed"
+
   def test_convert_a2a_task_to_event_failed_status_without_message(self):
     """Test failed A2A task without a message still emits an error event."""
     task = _compat.make_task(
@@ -1167,6 +1245,30 @@ class TestA2AToEventConverters:
       assert result.invocation_id == "test-invocation-id"
       assert result.content.role == "model"
       # Parts will be empty since conversion returned None, but that's expected for this test
+
+  def test_convert_a2a_message_to_event_long_running_without_id(self):
+    """A long-running function call without an id must not fail conversion."""
+    a2a_part = _compat.make_data_part(
+        data={"name": "wait_for_human", "args": {}},  # no "id": optional
+        metadata={
+            _get_adk_metadata_key(
+                part_converter.A2A_DATA_PART_METADATA_TYPE_KEY
+            ): part_converter.A2A_DATA_PART_METADATA_TYPE_FUNCTION_CALL,
+            _get_adk_metadata_key(
+                part_converter.A2A_DATA_PART_METADATA_IS_LONG_RUNNING_KEY
+            ): True,
+        },
+    )
+    message = _compat.make_message(
+        message_id="m1",
+        role=_compat.ROLE_AGENT,
+        parts=[a2a_part],
+    )
+    event = convert_a2a_message_to_event(
+        message, "test-author", self.mock_invocation_context
+    )
+    assert event.long_running_tool_ids is None
+    assert event.content.parts[0].function_call.name == "wait_for_human"
 
   def test_convert_a2a_message_to_event_empty_parts(self):
     """Test conversion with empty parts list."""

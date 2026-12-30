@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from collections import deque
 from contextlib import asynccontextmanager
 import contextvars
 from dataclasses import dataclass
@@ -28,7 +29,9 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
+import threading
 import time
 import traceback
 import typing
@@ -645,10 +648,129 @@ class _DefaultAppRewriteMiddleware:
     await self._app(scope, receive, send)
 
 
+class _BearerAuthMiddleware:
+  """ASGI middleware that enforces Bearer token auth when ADK_API_TOKEN is set.
+
+  Behavior:
+    * If ADK_API_TOKEN is unset (the default), the middleware passes every
+      request through unchanged. This preserves the existing behavior for
+      deployments that already gate access at a different layer (reverse
+      proxy, sidecar, network policy, IAP, etc).
+    * If ADK_API_TOKEN is set, every request other than to the public health
+      and version endpoints must carry an ``Authorization: Bearer <token>``
+      header whose token equals ADK_API_TOKEN, otherwise the request is
+      rejected with HTTP 401 (or WebSocket close code 1008). Trigger routes
+      pass through only when a trigger verifier is configured (to allow
+      trigger-specific authentication such as Google OIDC ID tokens); when
+      no trigger verifier is configured, they require ADK_API_TOKEN.
+
+  The middleware exists because the ApiServer registers a number of routes
+  that reach in-process code execution (``/run``, ``/run_sse``, ``/run_live``)
+  and per-user session state (``/apps/.../users/.../sessions/...``) without
+  per-route authentication. When an operator binds the server to a
+  network-reachable address without an upstream auth layer, setting
+  ADK_API_TOKEN is the smallest mitigation that turns those routes into
+  authenticated endpoints without breaking any existing deployment.
+  """
+
+  _PUBLIC_PATHS = frozenset({"/health", "/version"})
+  _TRIGGER_PATH_PATTERN = re.compile(r"^(?:/apps/[^/]+)?/trigger(?:/.*)?$")
+
+  def __init__(
+      self,
+      app: Any,
+      token: Optional[str] = None,
+      *,
+      exempt_trigger_routes: bool = False,
+  ) -> None:
+    self._app = app
+    self._token = token if token else None
+    self._exempt_trigger_routes = exempt_trigger_routes
+
+  async def __call__(
+      self,
+      scope: dict[str, Any],
+      receive: Any,
+      send: Any,
+  ) -> None:
+    if self._token is None:
+      await self._app(scope, receive, send)
+      return
+
+    if scope["type"] not in ("http", "websocket"):
+      await self._app(scope, receive, send)
+      return
+
+    if scope.get("method") == "OPTIONS":
+      await self._app(scope, receive, send)
+      return
+
+    path = scope.get("path", "")
+    if path in self._PUBLIC_PATHS or (
+        self._exempt_trigger_routes and self._TRIGGER_PATH_PATTERN.match(path)
+    ):
+      await self._app(scope, receive, send)
+      return
+
+    auth_header: Optional[str] = None
+    for candidate_name, candidate_value in scope.get("headers", []):
+      if candidate_name.lower() == b"authorization":
+        auth_header = candidate_value.decode("latin-1")
+        break
+
+    if auth_header is not None:
+      scheme, sep, token = auth_header.strip().partition(" ")
+      if sep and scheme.lower() == "bearer":
+        token = token.lstrip()
+        if secrets.compare_digest(
+            token.encode("utf-8"), self._token.encode("utf-8")
+        ):
+          await self._app(scope, receive, send)
+          return
+
+    if scope["type"] == "websocket":
+      await send({
+          "type": "websocket.close",
+          "code": 1008,
+          "reason": "authentication required",
+      })
+      return
+
+    response_body = b'{"error":"authentication required"}'
+    await send({
+        "type": "http.response.start",
+        "status": 401,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"www-authenticate", b'Bearer realm="adk"'),
+            (b"content-length", str(len(response_body)).encode()),
+        ],
+    })
+    await send({
+        "type": "http.response.body",
+        "body": response_body,
+    })
+
+
+# Debug-UI buffers. Production (`web=False`) does not install these exporters.
+# Caps keep `adk web` from retaining every span for the life of the process.
+_DEBUG_TRACE_EVENT_LIMIT = 512
+_DEBUG_SPAN_LIMIT = 4096
+_DEBUG_SESSION_TRACE_LIMIT = 512
+
+
+def _evict_oldest(store: dict[Any, Any], max_size: int) -> None:
+  """Drop insertion-oldest keys until store fits in max_size."""
+  while len(store) > max_size:
+    store.pop(next(iter(store)))
+
+
 class ApiServerSpanExporter(export_lib.SpanExporter):
 
   def __init__(self, trace_dict: dict[str, dict[str, AttributeValue]]) -> None:
     self.trace_dict = trace_dict
+    # SimpleSpanProcessor exports on whichever thread ends the span.
+    self._lock = threading.Lock()
 
   def export(
       self, spans: typing.Sequence[ReadableSpan]
@@ -673,7 +795,9 @@ class ApiServerSpanExporter(export_lib.SpanExporter):
         if attributes.get("gcp.vertex.agent.event_id", None):
           # ADK tracing sets this attribute from the str Event.id.
           event_id = cast(str, attributes["gcp.vertex.agent.event_id"])
-          self.trace_dict[event_id] = attributes
+          with self._lock:
+            self.trace_dict[event_id] = attributes
+            _evict_oldest(self.trace_dict, _DEBUG_TRACE_EVENT_LIMIT)
     return export_lib.SpanExportResult.SUCCESS
 
   def force_flush(self, timeout_millis: int = 30000) -> bool:
@@ -684,8 +808,10 @@ class InMemoryExporter(export_lib.SpanExporter):
 
   def __init__(self, trace_dict: dict[str, list[int]]) -> None:
     super().__init__()
-    self._spans: list[ReadableSpan] = []
+    self._spans: deque[ReadableSpan] = deque(maxlen=_DEBUG_SPAN_LIMIT)
     self.trace_dict = trace_dict
+    # SimpleSpanProcessor exports on whichever thread ends the span.
+    self._lock = threading.Lock()
 
   @override
   def export(
@@ -700,9 +826,11 @@ class InMemoryExporter(export_lib.SpanExporter):
       ) or attributes.get("gen_ai.conversation.id", None)
       if session_id:
         # ADK tracing sets both attributes from the str Session.id.
-        trace_ids = self.trace_dict.setdefault(cast(str, session_id), [])
-        if trace_id not in trace_ids:
-          trace_ids.append(trace_id)
+        with self._lock:
+          trace_ids = self.trace_dict.setdefault(cast(str, session_id), [])
+          if trace_id not in trace_ids:
+            trace_ids.append(trace_id)
+          _evict_oldest(self.trace_dict, _DEBUG_SESSION_TRACE_LIMIT)
     self._spans.extend(spans)
     return export_lib.SpanExportResult.SUCCESS
 
@@ -714,7 +842,7 @@ class InMemoryExporter(export_lib.SpanExporter):
     trace_ids = self.trace_dict.get(session_id, None)
     if trace_ids is None or not trace_ids:
       return []
-    return [x for x in self._spans if x.context.trace_id in trace_ids]
+    return [x for x in list(self._spans) if x.context.trace_id in trace_ids]
 
   def clear(self) -> None:
     self._spans.clear()
@@ -1600,6 +1728,17 @@ class ApiServer:
     app.add_middleware(
         _DefaultAppRewriteMiddleware,
         default_app_name=self.default_app_name,
+    )
+
+    has_trigger_verifier = bool(
+        self.trigger_sources
+        and (self.trigger_auth_verifier or self.trigger_oidc_audience)
+    )
+
+    app.add_middleware(
+        _BearerAuthMiddleware,
+        token=os.environ.get("ADK_API_TOKEN"),
+        exempt_trigger_routes=has_trigger_verifier,
     )
 
     # Register production endpoints (23 total)

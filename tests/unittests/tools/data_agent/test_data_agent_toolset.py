@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import inspect
 from unittest import mock
 
 from google.adk.tools.data_agent.config import DataAgentToolConfig
@@ -45,6 +46,7 @@ async def test_data_agent_toolset_tools_default():
 
   assert len(tools) == 3
   assert all(isinstance(tool, GoogleTool) for tool in tools)
+  assert all(inspect.iscoroutinefunction(tool.func) for tool in tools)
 
   expected_tool_names = set([
       "list_accessible_data_agents",

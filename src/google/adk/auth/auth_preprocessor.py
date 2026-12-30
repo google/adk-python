@@ -24,12 +24,11 @@ from ..agents.invocation_context import InvocationContext
 from ..agents.readonly_context import ReadonlyContext
 from ..events.event import Event
 from ..flows.llm_flows._base_llm_processor import BaseLlmRequestProcessor
+from ..flows.llm_flows.tools import _toolset_auth
 from ..flows.llm_flows.tools._functions import handle_function_calls_async
 from ..models.llm_request import LlmRequest
 from ..sessions.state import State
 from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
-from ._auth_resume import find_requested_auth_configs
-from ._auth_resume import store_auth_response
 
 # Prefix used by toolset auth credential IDs.
 # Auth requests with this prefix are for toolset authentication (before tool
@@ -62,9 +61,14 @@ async def _store_auth_and_collect_resume_targets(
   Returns:
     Set of original function call IDs to resume.
   """
+  # Deferred so an LlmAgent's first turn skips the OAuth stack.
+  from ._auth_resume import find_requested_auth_configs
+  from ._auth_resume import store_auth_response
+
   requested_by_id = find_requested_auth_configs(events, auth_fc_ids)
 
   authorized_keys: set[str] = set()
+  tools_to_resume: set[str] = set()
   for fc_id in auth_fc_ids:
     if fc_id not in auth_responses:
       continue
@@ -83,11 +87,10 @@ async def _store_auth_and_collect_resume_targets(
         state=state,
         interrupt_id=fc_id,
     )
-    if stored_config is not None and stored_config.credential_key:
+    if stored_config is None:
+      continue
+    if stored_config.credential_key:
       authorized_keys.add(stored_config.credential_key)
-
-  tools_to_resume: set[str] = set()
-  for requested_args in requested_by_id.values():
     if not requested_args.function_call_id.startswith(
         TOOLSET_AUTH_CREDENTIAL_ID_PREFIX
     ):
@@ -195,15 +198,34 @@ class _AuthLlmRequestProcessor(BaseLlmRequestProcessor):
         # (potentially differently-scoped) canonical_tools.
         if event.author != agent.name:
           continue
+        # Runs before `toolset_auth`, so put toolset credentials in place
+        # before the tools are listed.
+        missing_credentials = await _toolset_auth.resolve_toolset_credentials(
+            invocation_context, agent
+        )
+        tools_dict = {
+            tool.name: tool
+            for tool in await agent.canonical_tools(
+                ReadonlyContext(invocation_context)
+            )
+        }
+        if missing_credentials and any(
+            function_call.id in tools_to_resume
+            and function_call.name not in tools_dict
+            for function_call in function_calls
+        ):
+          logger.warning(
+              "Resuming a call whose tool is not listed. Toolsets with no"
+              " credential, whose tools may be missing: %s.",
+              ", ".join(
+                  toolset_id.removeprefix(TOOLSET_AUTH_CREDENTIAL_ID_PREFIX)
+                  for toolset_id in missing_credentials
+              ),
+          )
         if function_response_event := await handle_function_calls_async(
             invocation_context,
             event,
-            {
-                tool.name: tool
-                for tool in await agent.canonical_tools(
-                    ReadonlyContext(invocation_context)
-                )
-            },
+            tools_dict,
             tools_to_resume,
         ):
           yield function_response_event

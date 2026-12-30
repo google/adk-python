@@ -25,10 +25,13 @@ from pydantic import BaseModel
 
 from ....agents.base_agent import BaseAgent
 from ....agents.invocation_context import InvocationContext
+from ....agents.readonly_context import ReadonlyContext
 from ....agents.run_config import RunConfig
+from ....models.llm_request import LlmRequest
 
 if TYPE_CHECKING:
   from ....agents.llm_agent import LlmAgent
+  from ....models.base_llm import BaseLlm
 
 _ModelT = TypeVar('_ModelT', bound=BaseModel)
 
@@ -111,6 +114,78 @@ def as_llm_agent(invocation_context: InvocationContext) -> LlmAgent:
   if agent is None:
     raise TypeError('LLM flow requires an agent in InvocationContext.')
   return cast('LlmAgent', agent)
+
+
+def supplies_model(agent: object, *, live: bool = False) -> bool:
+  """Whether an agent offers a model at all.
+
+  The async accessor is tested first. An `LlmAgent` always has it, so the
+  synchronous property is only ever reached for an agent that does not define
+  the async one. The order is what makes this a presence check rather than a
+  read: ``hasattr`` reports absence only for `AttributeError`, so a property
+  that raises anything else propagates out of it.
+
+  Args:
+    agent: The agent to test.
+    live: Whether to test for the live-mode model.
+
+  Returns:
+    Whether the agent supplies the model asked about.
+  """
+  if live:
+    return hasattr(agent, 'canonical_live_model_async') or hasattr(
+        agent, 'canonical_live_model'
+    )
+  return hasattr(agent, 'canonical_model_async') or hasattr(
+      agent, 'canonical_model'
+  )
+
+
+async def resolve_model_async(
+    agent: LlmAgent,
+    invocation_context: InvocationContext,
+    *,
+    live: bool = False,
+    llm_request: LlmRequest | None = None,
+) -> BaseLlm:
+  """Returns the model an agent calls for this invocation.
+
+  Resolution goes through the agent's async accessor, so that it can depend on
+  the invocation and can await. An agent that supplies only the synchronous
+  property, a shape :func:`as_llm_agent` documents, is read through that
+  instead.
+
+  When ``llm_request`` is passed, the resolved model is cached on it for the
+  same ``agent`` object and ``live`` flag, keeping every read within one step
+  consistent and avoiding repeated async lookups.
+
+  Args:
+    agent: The agent whose model to resolve.
+    invocation_context: The invocation being served.
+    live: Whether to resolve the live-mode model.
+    llm_request: Optional request carrying the per-step cache.
+
+  Returns:
+    The model to call.
+  """
+  cache = LlmRequest._get_model_cache(llm_request)  # pylint: disable=protected-access
+  if cache is not None:
+    cached = cache.get(agent, live=live)
+    if cached is not None:
+      return cached
+  ctx = ReadonlyContext(invocation_context)
+  if live:
+    if hasattr(agent, 'canonical_live_model_async'):
+      model = await agent.canonical_live_model_async(ctx)
+    else:
+      model = agent.canonical_live_model
+  elif hasattr(agent, 'canonical_model_async'):
+    model = await agent.canonical_model_async(ctx)
+  else:
+    model = agent.canonical_model
+  if cache is not None:
+    cache.put(agent, live=live, model=model)
+  return model
 
 
 def require_agent_name(invocation_context: InvocationContext) -> str:

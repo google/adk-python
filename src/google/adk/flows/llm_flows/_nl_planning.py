@@ -21,10 +21,10 @@ all symbols for backward compatibility.
 
 from __future__ import annotations
 
-from .extensions._planning import _get_planner as _get_planner
 from .extensions._planning import _NlPlanningRequestProcessor as _NlPlanningRequestProcessor
 from .extensions._planning import _NlPlanningResponse as _NlPlanningResponse
-from .extensions._planning import _remove_thought_from_request as _remove_thought_from_request
+from .extensions._planning import get_planner as _get_planner
+from .extensions._planning import remove_thought_from_request as _remove_thought_from_request
 from .extensions._planning import request_processor as request_processor
 from .extensions._planning import response_processor as response_processor
 

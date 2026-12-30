@@ -92,9 +92,12 @@ The service distinguishes between three scopes of state based on key prefixes:
 
 When a session is retrieved, the service merges these scopes into a single
 dictionary. Application and user states are written natively to Firestore,
-preserving rich types such as `datetime` objects. Session-specific state is
-serialized to a JSON string, and the service coerces values to JSON-safe formats
-to ensure storage compatibility.
+preserving rich types such as `datetime` objects. Values that Firestore cannot
+store, such as `date`, `UUID`, `Decimal`, `Enum` or Pydantic models, are coerced
+to their JSON-safe form and read back in that form, and non-string keys in
+nested maps are converted to strings. Session-specific state is serialized to a
+JSON string, and the service coerces values to JSON-safe formats to ensure
+storage compatibility.
 
 ### Concurrency and locking
 
