@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import logging
 import re
@@ -21,6 +22,7 @@ import time
 from typing import Any
 from typing import cast
 from typing import Protocol
+import weakref
 
 from google.adk.runners import Runner
 from google.genai import types
@@ -67,6 +69,9 @@ class SlackRunner:
     self._processed_events: collections.OrderedDict[tuple[str, str], float] = (
         collections.OrderedDict()
     )
+    self._session_locks: weakref.WeakValueDictionary[
+        tuple[str, str], asyncio.Lock
+    ] = weakref.WeakValueDictionary()
     self._setup_handlers()
 
   def _is_duplicate_event(self, channel_id: str, ts: str | None) -> bool:
@@ -126,6 +131,30 @@ class SlackRunner:
         f"{channel_id}-{thread_ts}" if thread_ts else channel_id
     )
 
+    # A message sent during another run can make the session service refuse
+    # that run's next event, such as the result of a tool that already ran.
+    lock = self._session_locks.setdefault((user_id, session_id), asyncio.Lock())
+    async with lock:
+      await self._run_agent(
+          text=text,
+          user_id=user_id,
+          session_id=session_id,
+          channel_id=channel_id,
+          thread_ts=thread_ts,
+          say=say,
+      )
+
+  async def _run_agent(
+      self,
+      *,
+      text: str,
+      user_id: str,
+      session_id: str,
+      channel_id: str,
+      thread_ts: str | None,
+      say: Any,
+  ) -> None:
+    """Runs the agent on a message and posts its replies."""
     new_message = types.Content(role="user", parts=[types.Part(text=text)])
 
     thinking_ts: str | None = None
