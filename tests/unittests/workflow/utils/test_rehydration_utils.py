@@ -580,10 +580,14 @@ class TestScanNodeEvents:
     )
 
   @pytest.mark.parametrize("branch", [None, "wf@1.node_a@int-1"])
-  def test_scan_interrupt_id_shared_by_two_waiting_nodes_raises(self, branch):
+  @pytest.mark.parametrize("other", ["node_b@1", "node_a@1/nested@1"])
+  def test_scan_interrupt_id_shared_by_two_waiting_nodes_raises(
+      self, branch: str | None, other: str
+  ) -> None:
+    """Two emitters make a reply ambiguous even under one direct child."""
     events = [
         self._interrupt_event("node_a@1"),
-        self._interrupt_event("node_b@1"),
+        self._interrupt_event(other),
         self._user_reply("ok", branch),
     ]
     with pytest.raises(WorkflowDataError, match="Ambiguous interrupt id"):
@@ -663,6 +667,21 @@ class TestScanNodeEvents:
     assert results["node_a@1"].finished_after_resume is True
     if ask_b:
       assert results["node_b@1"].resolved_responses == {"int-1": "plain"}
+
+  def test_direct_reply_outside_scan_does_not_answer_outer_wait(self) -> None:
+    """The reply's own ID wins even when scanning only the outer path."""
+    events = [
+        self._interrupt_event("outer"),
+        Event(
+            node_info=NodeInfo(path="/wf@1/other"),
+            long_running_tool_ids={"resp-ok"},
+            invocation_id="test_id",
+        ),
+        self._user_reply("ok", "wf@1.outer@int-1"),
+    ]
+    path = "/wf@1/outer"
+    state = _reconstruct_node_states(events, path, "test_id")[path]
+    assert state.interrupt_ids - state.resolved_ids == {"int-1"}
 
   def test_scan_clears_output_emitted_before_the_node_paused(self):
     # What a node emitted before stopping to ask is not its result; leaving it
@@ -1910,6 +1929,15 @@ class TestIsTerminalEvent:
     """Pausing for human input ends the node's turn in the recorded order."""
     event = Event(author="node", long_running_tool_ids=["fc-1"])
     assert is_terminal_event(event) is True
+
+  def test_non_owning_path_scoped_interrupt_is_not_terminal(self) -> None:
+    """A path-scoped interrupt emitted by a different node is not terminal."""
+    event = Event(
+        author="peer",
+        node_info=NodeInfo(path="wf@1/peer@1"),
+        long_running_tool_ids=["wf_auth:wf@1/tool@1"],
+    )
+    assert not is_terminal_event(event)
 
   def test_request_input_call_without_long_running_ids_is_terminal(self):
     """Older sessions stored the interrupt only as a function call."""

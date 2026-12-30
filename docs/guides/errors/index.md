@@ -131,15 +131,14 @@ differences tend to surface as a surprise when you switch backends:
 | :--- | :--- | :--- | :--- |
 | `inline_data` with no bytes | stored | rejected | rejected |
 | `file_data` with no URI | stored | rejected | rejected |
-| Any `file_data` at all | stored | rejected | stored |
+| Any `file_data` at all | stored | stored | stored |
 | Empty `Part` | rejected | rejected | rejected |
 
-`InMemoryArtifactService` and `GcsArtifactService` also reject a malformed
-`artifact://` reference URI, along with a reference that points outside the
-caller's own app, user or session scope. `FileArtifactService` stores no
-references at all, so it turns away every `file_data` part long before that
-question comes up. It has one guard the others do not: it rejects a filename that
-would collide with the metadata document it writes beside each version.
+All three services also reject a malformed `artifact://` reference URI, along
+with a reference that points outside the caller's own app, user or session
+scope. `FileArtifactService` has one guard the others do not: it rejects a
+filename that would collide with the metadata document it writes beside each
+version.
 
 **Means** a value that arrived from outside your code is either unsafe or
 unusable, and in practice it usually arrived from a model-generated tool call.

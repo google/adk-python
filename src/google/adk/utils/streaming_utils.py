@@ -522,23 +522,26 @@ class StreamingResponseAggregator:
       return
 
     # ========== Non-Progressive SSE Streaming (old behavior) ==========
+    # Gate on the first part so a chunk led by a function call stays a
+    # non-partial event and the call still runs.
     if (
         llm_response.content
         and llm_response.content.parts
         and llm_response.content.parts[0].text
     ):
-      part0 = llm_response.content.parts[0]
-      part_text = part0.text or ''
-      if part0.thought:
-        self._thought_text.append(part_text)
-      else:
-        self._text.append(part_text)
+      for part in llm_response.content.parts:
+        if not part.text:
+          continue
+        if part.thought:
+          self._thought_text.append(part.text)
+        else:
+          self._text.append(part.text)
       llm_response.partial = True
     elif (self._thought_text or self._text) and (
         not llm_response.content
         or not llm_response.content.parts
         # don't yield the merged text event when receiving audio data
-        or not llm_response.content.parts[0].inline_data
+        or not all(part.inline_data for part in llm_response.content.parts)
     ):
       parts = []
       if self._thought_text:

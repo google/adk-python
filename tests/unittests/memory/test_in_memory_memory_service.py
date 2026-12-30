@@ -460,6 +460,11 @@ async def test_search_memory_does_not_collide_on_slash_in_identifiers():
         ('Room 1️⃣ is free', '1️⃣', 1),
         ('Room 1 is free', '1️⃣', 0),
         ('Room 2 is busy', '1️⃣', 0),
+        # Keycap emoji written directly before or after a word
+        ('1️⃣Install', 'Install', 1),
+        ('Step1️⃣', 'Step', 1),
+        ('1️⃣Install', '1️⃣', 1),
+        ('1️⃣Install', '2️⃣', 0),
         # Latin word with non-precomposed combining marks must not split
         ('ọ̀rọ̀ Yorùbá', 'ọ̀rọ̀', 1),
         ('ọmọ Yorùbá', 'ọ̀rọ̀', 0),
@@ -518,12 +523,12 @@ async def test_search_memory_non_latin(event_text, query, expected_count):
   assert len(result.memories) == expected_count
 
 
-def _text_event(tag: str, text: str) -> Event:
+def _text_event(tag: str, text: str, *, timestamp: float = 1.0) -> Event:
   return Event(
       id=f'event-{tag}',
       invocation_id=f'inv-{tag}',
       author='user',
-      timestamp=1.0,
+      timestamp=timestamp,
       content=types.Content(parts=[types.Part(text=text)]),
   )
 
@@ -578,10 +583,98 @@ async def test_search_memory_returns_at_most_ten_memories():
   )
 
   texts = [memory.content.parts[0].text for memory in result.memories]
-  # The best match is stored last but ranks first, and the rest tie, so they
-  # keep the order they were added in.
+  # The best match is stored last but ranks first. The rest tie and share a
+  # timestamp, so they keep the order they were added in.
   assert texts == ['the backlog note about work'] + [
       f'note {i} about work' for i in range(9)
+  ]
+
+
+@pytest.mark.asyncio
+async def test_search_memory_keeps_the_newest_of_equally_good_matches():
+  """Tests that ten old memories cannot hide everything said after them."""
+  memory_service = InMemoryMemoryService()
+  for day in range(1, 13):
+    await memory_service.add_session_to_memory(
+        Session(
+            app_name=MOCK_APP_NAME,
+            user_id=MOCK_USER_ID,
+            id=f'session-day-{day}',
+            last_update_time=day,
+            events=[
+                _text_event(
+                    f'day-{day}',
+                    f'Blood pressure on day {day}.',
+                    timestamp=float(day),
+                )
+            ],
+        )
+    )
+
+  result = await memory_service.search_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      query='What is my latest blood pressure?',
+  )
+
+  assert [memory.content.parts[0].text for memory in result.memories] == [
+      f'Blood pressure on day {day}.' for day in range(12, 2, -1)
+  ]
+
+
+@pytest.mark.asyncio
+async def test_search_memory_breaks_ties_by_event_time_not_ingestion_order():
+  """Tests that importing an old session late does not make it look recent."""
+  memory_service = InMemoryMemoryService()
+  for tag, timestamp in (('current', 2000.0), ('imported', 1000.0)):
+    await memory_service.add_session_to_memory(
+        Session(
+            app_name=MOCK_APP_NAME,
+            user_id=MOCK_USER_ID,
+            id=f'session-{tag}',
+            last_update_time=3000,
+            events=[
+                _text_event(tag, f'The {tag} address.', timestamp=timestamp)
+            ],
+        )
+    )
+
+  result = await memory_service.search_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, query='address'
+  )
+
+  assert [memory.content.parts[0].text for memory in result.memories] == [
+      'The current address.',
+      'The imported address.',
+  ]
+
+
+@pytest.mark.asyncio
+async def test_search_memory_ranks_a_better_match_above_a_newer_one():
+  """Tests that recency only breaks ties and never outranks relevance."""
+  memory_service = InMemoryMemoryService()
+  await memory_service.add_session_to_memory(
+      Session(
+          app_name=MOCK_APP_NAME,
+          user_id=MOCK_USER_ID,
+          id='session-better-match',
+          last_update_time=2000,
+          events=[
+              _text_event(
+                  'old', 'The deploy key is rotated.', timestamp=1000.0
+              ),
+              _text_event('new', 'The deploy is done.', timestamp=2000.0),
+          ],
+      )
+  )
+
+  result = await memory_service.search_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, query='deploy key'
+  )
+
+  assert [memory.content.parts[0].text for memory in result.memories] == [
+      'The deploy key is rotated.',
+      'The deploy is done.',
   ]
 
 
