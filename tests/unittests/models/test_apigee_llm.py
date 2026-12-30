@@ -1289,9 +1289,17 @@ def test_parse_response_usage_metadata_keeps_reported_zero() -> None:
         ({'reasoning_tokens': 0}, 5, 0),
         ({}, 5, None),
         (None, 5, None),
+        ({'reasoning_tokens': 5}, 0, 5),
         ({'reasoning_tokens': 9}, 0, 5),
     ],
-    ids=['reasoning', 'zero', 'empty_details', 'no_details', 'clamped'],
+    ids=[
+        'reasoning',
+        'zero',
+        'empty_details',
+        'no_details',
+        'all_reasoning',
+        'clamped',
+    ],
 )
 @pytest.mark.parametrize('stream', [False, True], ids=['unary', 'stream'])
 def test_usage_output_tokens_match_completion_tokens(
