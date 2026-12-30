@@ -2128,3 +2128,64 @@ def test_other_invocation_does_not_overwrite_or_seal_open_wait(
   ctx, mgr = _workflow_ctx([ask, peer, *other, reply]), ReplayManager()
   assert mgr.get_events_for_rehydration(ctx, ask.node_info.path) == [ask, reply]
   assert mgr.get_events_for_rehydration(ctx, peer.node_info.path) == [peer]
+
+
+@pytest.mark.parametrize(
+    "node_path, expected",
+    [
+        ("wf@1", True),
+        ("wf@1/child@1", True),
+        ("wf@1/child@1/leaf@1", True),
+        ("wf@1/child@2", False),
+        ("wf@1/chi", False),
+        ("wf@1/other@1", False),
+    ],
+)
+def test_has_node_events_matches_the_path_and_its_ancestors(
+    node_path, expected
+):
+  """A node has events when one is recorded at its path or below it."""
+  session_events = [
+      Event(
+          author="node",
+          node_info=NodeInfo(path="wf@1/child@1/leaf@1"),
+          invocation_id="inv-1",
+      ),
+      Event(
+          author="node",
+          node_info=NodeInfo(path="wf@1/other@1"),
+          invocation_id="inv-2",
+      ),
+  ]
+  ctx = MagicMock()
+  ctx._invocation_context.invocation_id = "inv-1"
+  ctx._invocation_context.session.events = session_events
+  mgr = ReplayManager()
+
+  assert mgr.has_node_events(ctx, node_path) is expected
+
+
+def test_has_node_events_sees_events_appended_after_indexing():
+  """The recorded paths are extended as the session grows."""
+  session_events = [
+      Event(
+          author="node",
+          node_info=NodeInfo(path="wf@1/child@1"),
+          invocation_id="inv-1",
+      )
+  ]
+  ctx = MagicMock()
+  ctx._invocation_context.invocation_id = "inv-1"
+  ctx._invocation_context.session.events = session_events
+  mgr = ReplayManager()
+  assert not mgr.has_node_events(ctx, "wf@1/child@2")
+
+  session_events.append(
+      Event(
+          author="node",
+          node_info=NodeInfo(path="wf@1/child@2"),
+          invocation_id="inv-1",
+      )
+  )
+
+  assert mgr.has_node_events(ctx, "wf@1/child@2")

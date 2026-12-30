@@ -45,6 +45,8 @@ class ReplayManager:
     self._interrupts = InterruptTracker()
     self._sealed_parents: set[str] = set()
     self._root_user_prompts: list[Event] = []
+    # Every node path with an indexed event at or below it.
+    self._node_paths: set[str] = set()
     self._live_events: list[Event] = []
     self._indexed_invocation_id: str | None = None
     self._indexed_event_count: int = 0
@@ -138,6 +140,7 @@ class ReplayManager:
     self._interrupts = InterruptTracker()
     self._sealed_parents.clear()
     self._root_user_prompts = []
+    self._node_paths = set()
     self._live_events = [e for e in events if self._in_scope(e)]
     self._index_events(events)
     self._record_indexed_through(events)
@@ -168,6 +171,7 @@ class ReplayManager:
       path = (event.node_info.path if event.node_info else None) or ""
       if path and in_scope:
         self._add_event_to_index(parent_node_path(path), event)
+        self._record_node_path(path)
       if event.error_code is not None:
         for _, owner in self._interrupts.seal(event, path):
           if in_scope:
@@ -234,6 +238,21 @@ class ReplayManager:
     if not self._indexed_event_count:
       return None
     return self._ensure_index(ctx)
+
+  def _record_node_path(self, path: str) -> None:
+    """Records `path` and its ancestors as having events."""
+    while path and path not in self._node_paths:
+      self._node_paths.add(path)
+      path = parent_node_path(path)
+
+  def has_node_events(self, ctx: Context, node_path: str) -> bool:
+    """Whether ctx's invocation has an event at `node_path` or below it.
+
+    A node without one has no state to rehydrate, which this answers without
+    scanning the session.
+    """
+    self._ensure_index(ctx)
+    return node_path in self._node_paths
 
   def _add_event_to_index(self, parent_path: str, event: Event) -> None:
     """Indexes an event under its direct parent and all ancestor paths up to root."""

@@ -365,8 +365,15 @@ class NodeRunner:
             if self._prior_interrupt_ids or _has_node_event(ic.session.events)
             else []
         )
+        has_node_events = _has_node_event(live_events)
+      else:
+        # The index that returned the events also knows their node paths.
+        scheduler = self._parent_ctx._workflow_scheduler
+        has_node_events = scheduler._replay_manager.has_node_events(
+            ctx, node_path
+        )
 
-      if self._prior_interrupt_ids or _has_node_event(live_events):
+      if self._prior_interrupt_ids or has_node_events:
         from .utils._rehydration_utils import _reconstruct_node_states
 
         states = _reconstruct_node_states(
