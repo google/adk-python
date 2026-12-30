@@ -452,7 +452,7 @@ class FunctionNode(BaseNode):
     ``output_schema`` from the return type hint.
     """
     from ..tools._function_tool_declarations import _build_parameters_json_schema
-    from ..tools._function_tool_declarations import _build_response_json_schema
+    from ..tools._function_tool_declarations import build_response_json_schema
 
     ignore_params: list[str] = [self._context_param_name]
     try:
@@ -472,7 +472,7 @@ class FunctionNode(BaseNode):
           e,
       )
       self.input_schema = None
-    response_schema = _build_response_json_schema(func)
+    response_schema = build_response_json_schema(func)
     if response_schema is not None:
       self.output_schema = response_schema
 

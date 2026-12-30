@@ -28,6 +28,7 @@ from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
+import pytest
 
 _FUNCTION_CALL_ID = 'call-1'
 
@@ -139,4 +140,71 @@ async def test_non_bool_confirmation_answer_proceeds():
   response = await apply_confirmation_gate(tool, {}, tool_context)
 
   assert response is None
+  assert not tool_context.actions.requested_tool_confirmations
+
+
+class _CustomHintTool(BaseTool):
+  """A gated tool that supplies a call-specific confirmation hint."""
+
+  def __init__(self, *, requires_confirmation: bool = True):
+    super().__init__(name='custom_hint', description='Supplies a custom hint.')
+    self._requires_confirmation = requires_confirmation
+    self.hint_calls: list[tuple[dict[str, Any], ToolContext]] = []
+
+  async def check_require_confirmation(
+      self, args: dict[str, Any], tool_context: ToolContext
+  ) -> bool:
+    return self._requires_confirmation
+
+  def _get_confirmation_hint(
+      self, args: dict[str, Any], tool_context: ToolContext
+  ) -> str:
+    self.hint_calls.append((args, tool_context))
+    return f'Delete {args["path"]}?'
+
+
+async def test_tool_supplied_confirmation_hint_is_requested():
+  """The gate asks with the hint returned by `_get_confirmation_hint`."""
+  tool = _CustomHintTool()
+  tool_context = _make_tool_context()
+  args = {'path': '/prod/a'}
+
+  response = await apply_confirmation_gate(tool, args, tool_context)
+
+  assert response == {
+      'error': 'This tool call requires confirmation, please approve or reject.'
+  }
+  assert tool.hint_calls == [(args, tool_context)]
+  requested = tool_context.actions.requested_tool_confirmations[
+      _FUNCTION_CALL_ID
+  ]
+  assert requested.hint == 'Delete /prod/a?'
+
+
+@pytest.mark.parametrize(
+    ('requires_confirmation', 'confirmation', 'expected_response'),
+    [
+        (False, None, None),
+        (True, ToolConfirmation(confirmed=True), None),
+        (
+            True,
+            ToolConfirmation(confirmed=False),
+            {'error': 'This tool call is rejected.'},
+        ),
+    ],
+    ids=['ungated', 'approved', 'rejected'],
+)
+async def test_confirmation_hint_hook_not_called_unless_call_is_held(
+    requires_confirmation: bool,
+    confirmation: ToolConfirmation | None,
+    expected_response: dict[str, str] | None,
+):
+  """Ungated and answered calls do not invoke `_get_confirmation_hint`."""
+  tool = _CustomHintTool(requires_confirmation=requires_confirmation)
+  tool_context = _make_tool_context(confirmation)
+
+  response = await apply_confirmation_gate(tool, {'path': 'a'}, tool_context)
+
+  assert response == expected_response
+  assert not tool.hint_calls
   assert not tool_context.actions.requested_tool_confirmations

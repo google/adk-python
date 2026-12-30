@@ -2737,6 +2737,34 @@ def test_cli_eval_with_num_runs_in_live_mode(
   assert [(c.use_live, c.num_runs) for c in inference_configs] == [(True, 2)]
 
 
+@pytest.mark.parametrize(
+    ("extra", "expected_sse"),
+    [({"enableSseStreaming": True}, True), ({}, False)],
+)
+def test_cli_eval_forwards_enable_sse_streaming_from_eval_config(
+    mock_get_root_agent, monkeypatch, tmp_path: Path, extra, expected_sse: bool
+):
+  """`adk eval` forwards `enableSseStreaming` from config to InferenceConfig."""
+  eval_set = "eval_set_sse"
+  agent_path = _make_agent_with_eval_set(tmp_path, "app_sse", eval_set)
+  cfg_path = tmp_path / "cfg.json"
+  cfg_path.write_text(
+      json.dumps({"criteria": {"response_match_score": 0.8}, **extra})
+  )
+  configs = _fake_inference_and_scoring(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set, score=1.0, repetition_index=0)],
+  )
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      ["eval", str(agent_path), eval_set, "--config_file_path", str(cfg_path)],
+  )
+  assert result.exit_code == 0
+  assert [
+      (c.use_live, c.num_runs, c.enable_sse_streaming) for c in configs
+  ] == [(False, 1, expected_sse)]
+
+
 @pytest.mark.unmute_click
 def test_cli_eval_with_num_runs_prints_runs_after_the_case_verdict(
     mock_get_root_agent,

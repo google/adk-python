@@ -229,7 +229,7 @@ class _AgentInvocationScope(_Accumulator):
 
 
 @dataclasses.dataclass(kw_only=True)
-class _WorkflowScope(_Accumulator):
+class WorkflowScope(_Accumulator):
   """State accumulated across one `invoke_workflow`, root or nested.
 
   Exactly one `invoke_workflow` per turn is unnested, so the root instance is
@@ -249,7 +249,7 @@ class _WorkflowScope(_Accumulator):
   workflow_name: str | None
   """The name the datapoint is filed under. Set by the reporting span."""
 
-  parent: _WorkflowScope | None
+  parent: WorkflowScope | None
   """The enclosing scope, None on the root. Its presence is what
   `gen_ai.workflow.nested` reports."""
 
@@ -266,13 +266,13 @@ class _WorkflowScope(_Accumulator):
   Published by `node_tracing._use_invoke_workflow_span` rather than attached, so
   the runner can hand the scope it opened to its root workflow."""
 
-  def self_and_enclosing(self) -> Iterator[_WorkflowScope]:
+  def self_and_enclosing(self) -> Iterator[WorkflowScope]:
     """Yields this scope, then each one enclosing it, outermost last.
 
     What a call spends belongs to every workflow it ran inside, so anything
     accumulated per call walks this chain rather than stopping here.
     """
-    scope: _WorkflowScope | None = self
+    scope: WorkflowScope | None = self
     while scope is not None:
       yield scope
       scope = scope.parent
@@ -385,7 +385,7 @@ def record_invocation(
     entrypoint_node: BaseNode | None,
     conversation_id: str,
     run_config: RunConfig | None = None,
-) -> Iterator[tuple[context_api.Context, _WorkflowScope | None]]:
+) -> Iterator[tuple[context_api.Context, WorkflowScope | None]]:
   """Top-level invocation span for a runner invocation.
 
   Schema v1 emits the legacy ``invocation`` span. Schema v2 replaces it with an
@@ -738,7 +738,7 @@ def _flush_invoke_agent_metrics(
   )
 
 
-def _flush_workflow_metrics(scope: _WorkflowScope) -> None:
+def _flush_workflow_metrics(scope: WorkflowScope) -> None:
   """Flushes one workflow's metrics; called once, by the scope's owner."""
   nested = scope.parent is not None
   # We always record call counts because a count of 0 is a valid, accurate
@@ -798,18 +798,18 @@ def inference_scope(
 
 def _workflow_scope(
     otel_context: context_api.Context | None = None,
-) -> _WorkflowScope | None:
+) -> WorkflowScope | None:
   """Returns the innermost workflow scope, whose totals these are.
 
   Args:
     otel_context: Context to read from; defaults to the one in force.
   """
   value = context_api.get_value(_WORKFLOW_SCOPE_KEY, otel_context)
-  return value if isinstance(value, _WorkflowScope) else None
+  return value if isinstance(value, WorkflowScope) else None
 
 
 def _accumulating_scopes(
-    workflow_scope: _WorkflowScope | None,
+    workflow_scope: WorkflowScope | None,
 ) -> tuple[_Accumulator, ...]:
   """Returns every accumulating scope this call belongs to, outermost last.
 
@@ -840,7 +840,7 @@ def _busy_intervals() -> _BusyIntervals | None:
   return value if isinstance(value, _BusyIntervals) else None
 
 
-def _accumulate_tool_call(workflow_scope: _WorkflowScope | None) -> None:
+def _accumulate_tool_call(workflow_scope: WorkflowScope | None) -> None:
   """Counts one tool call against every scope it belongs to.
 
   Args:
@@ -850,7 +850,7 @@ def _accumulate_tool_call(workflow_scope: _WorkflowScope | None) -> None:
     scope.tool_call_count += 1
 
 
-def _accumulate_inference_call(workflow_scope: _WorkflowScope | None) -> None:
+def _accumulate_inference_call(workflow_scope: WorkflowScope | None) -> None:
   """Counts one model call against every scope it belongs to.
 
   Args:
@@ -860,7 +860,7 @@ def _accumulate_inference_call(workflow_scope: _WorkflowScope | None) -> None:
     scope.inference_call_count += 1
 
 
-def _accumulate_skill_load(workflow_scope: _WorkflowScope | None) -> None:
+def _accumulate_skill_load(workflow_scope: WorkflowScope | None) -> None:
   """Counts one skill load against every scope it belongs to.
 
   Args:
@@ -953,7 +953,7 @@ def attach_skill_telemetry(
 
 def _accumulate_tokens(
     usage: _token_usage.TokenUsage,
-    workflow_scope: _WorkflowScope | None,
+    workflow_scope: WorkflowScope | None,
 ) -> None:
   """Adds one model call's token usage to every scope it belongs to.
 
@@ -1247,7 +1247,7 @@ def _dispatch_skill_telemetry(
     span: trace.Span,
     skill_telemetry: SkillTelemetry,
     invocation_context: InvocationContext,
-    workflow_scope: _WorkflowScope | None,
+    workflow_scope: WorkflowScope | None,
     error: Exception | None = None,
     error_type: str | None = None,
 ) -> None:

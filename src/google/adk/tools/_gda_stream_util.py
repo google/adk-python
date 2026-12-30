@@ -26,6 +26,11 @@ from ..utils import _mtls_utils
 GDA_CLIENT_ID = "GOOGLE_ADK"
 _GDA_CLIENT_TOOL_TOKEN_PREFIX = "gda-tool/"
 _GDA_CLIENT_TOOL_NAME_RE = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
+PROJECT_ID_PATTERN = (
+    r"(?:[a-zA-Z0-9][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9-]*)+:)?"
+    r"[a-zA-Z0-9][a-zA-Z0-9_.-]*"
+)
+_PROJECT_ID_RE = re.compile(rf"\A{PROJECT_ID_PATTERN}\Z")
 
 _GDA_DEFAULT_TEMPLATE = "https://geminidataanalytics.googleapis.com"
 _GDA_MTLS_TEMPLATE = "https://geminidataanalytics.mtls.googleapis.com"
@@ -37,6 +42,16 @@ _GDA_REGIONAL_TEMPLATE = "https://geminidataanalytics-{location}.googleapis.com"
 _GDA_REGIONAL_MTLS_TEMPLATE = (
     "https://geminidataanalytics-{location}.mtls.googleapis.com"
 )
+
+
+def validate_project_id(project_id: str) -> None:
+  """Raises ValueError if project_id is not a valid GCP project ID."""
+  if not isinstance(project_id, str) or not _PROJECT_ID_RE.match(project_id):
+    raise ValueError(
+        "Invalid project_id format. Expected alphanumeric characters,"
+        " hyphens, underscores, or periods (with an optional 'domain:'"
+        f" prefix), got: '{project_id}'"
+    )
 
 
 def get_gda_endpoint(

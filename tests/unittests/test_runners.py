@@ -50,6 +50,7 @@ from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.cli.utils.agent_loader import AgentLoader
+from google.adk.errors import SessionPersistenceError
 from google.adk.errors import StaleSessionError
 from google.adk.errors.session_not_found_error import SessionNotFoundError
 from google.adk.events._internal_metadata import INTERNAL_METADATA_PREFIX
@@ -58,7 +59,9 @@ from google.adk.events.event import Event
 from google.adk.events.event import EventActions
 from google.adk.events.event import NodeInfo
 from google.adk.events.event import TOOL_DISPLAY_NAMES_METADATA_KEY
+from google.adk.models.base_llm import BaseLlm
 from google.adk.models.google_llm import Gemini
+from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
 from google.adk.sessions.base_session_service import BaseSessionService
@@ -111,6 +114,153 @@ class MockAgent(BaseAgent):
             role="model", parts=[types.Part(text="Test response")]
         ),
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "root_kind,failure,resume",
+    [
+        (root, failure, resume)
+        for root in ("sequential", "parallel", "loop", "llm", "node")
+        for failure, resume in (
+            ("message", False),
+            ("append", False),
+            ("execution", False),
+            ("message", True),
+            ("append", True),
+            ("execution", True),
+            ("state_append", True),
+        )
+    ],
+)
+async def test_run_async_notifies_setup_error_once(
+    root_kind: str, failure: str, resume: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """Setup and execution errors preserve their identity and notify once."""
+  from google.adk.agents import LoopAgent
+  from google.adk.agents import SequentialAgent
+
+  class EchoNode(BaseNode):
+
+    async def _run_impl(
+        self, *, ctx: Context, node_input: Any
+    ) -> AsyncGenerator[Event, None]:
+      yield Event(
+          author=self.name,
+          content=types.ModelContent(parts=[types.Part(text="reply")]),
+      )
+
+  child = LlmAgent(
+      name="child", model=testing_utils.MockModel.create(responses=["reply"])
+  )
+  root: BaseNode
+  if root_kind == "llm":
+    root = child
+  elif root_kind == "node":
+    root = EchoNode(name="echo")
+  else:
+    root_type = {
+        "sequential": SequentialAgent,
+        "parallel": ParallelAgent,
+        "loop": LoopAgent,
+    }[root_kind]
+    options = {"max_iterations": 1} if root_kind == "loop" else {}
+    root = root_type(name="root", sub_agents=[child], **options)
+  service = InMemorySessionService()
+  plugin = BasePlugin(name="probe")
+  runner = Runner(
+      app=App(
+          name=TEST_APP_ID,
+          root_agent=root,
+          plugins=[plugin],
+          resumability_config=ResumabilityConfig(is_resumable=resume),
+      ),
+      session_service=service,
+  )
+  session = await service.create_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID
+  )
+
+  error = ValueError("setup failed")
+  error_hook = AsyncMock(return_value=None)
+  after_hook = AsyncMock(return_value=None)
+  monkeypatch.setattr(plugin, "on_run_error_callback", error_hook)
+  monkeypatch.setattr(plugin, "after_run_callback", after_hook)
+  if failure == "message":
+    monkeypatch.setattr(
+        plugin, "on_user_message_callback", AsyncMock(side_effect=error)
+    )
+  elif failure == "execution":
+    monkeypatch.setattr(
+        plugin, "on_event_callback", AsyncMock(side_effect=error)
+    )
+  else:
+    monkeypatch.setattr(service, "append_event", AsyncMock(side_effect=error))
+  invocation_id = "inv_resume" if resume else None
+  if invocation_id:
+    # Bypass the failing append mock while seeding the previous invocation.
+    await InMemorySessionService.append_event(
+        service,
+        session,
+        Event(
+            author="user",
+            invocation_id=invocation_id,
+            content=types.UserContent(parts=[types.Part(text="original")]),
+        ),
+    )
+  if invocation_id and failure != "state_append":
+    await InMemorySessionService.append_event(
+        service,
+        session,
+        Event(
+            author="child",
+            invocation_id=invocation_id,
+            content=types.ModelContent(
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            name="tool", id="call", args={}
+                        )
+                    )
+                ]
+            ),
+        ),
+    )
+  message: types.Content | None = types.UserContent(
+      parts=[types.Part(text="hello")]
+  )
+  if invocation_id:
+    message = types.UserContent(
+        parts=[
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name="tool", id="call", response={"ok": True}
+                )
+            )
+        ]
+    )
+  if failure == "state_append":
+    message = None
+
+  with pytest.raises((ValueError, RuntimeError)) as caught:
+    async for _ in runner.run_async(
+        user_id=TEST_USER_ID,
+        session_id=session.id,
+        invocation_id=invocation_id,
+        new_message=message,
+        state_delta={"key": "value"},
+    ):
+      pass
+
+  if failure in ("message", "execution"):
+    assert caught.value.__cause__ is error
+  else:
+    assert caught.value is error
+  error_hook.assert_awaited_once_with(
+      invocation_context=mock.ANY, error=caught.value
+  )
+  after_hook.assert_not_awaited()
+  await runner.close()
 
 
 class MockLiveAgent(BaseAgent):
@@ -1577,14 +1727,13 @@ async def test_runner_root_task_mode_writes_output_key_to_session_state():
 
 @pytest.mark.asyncio
 async def test_runner_raises_on_root_llm_agent_with_single_turn_mode():
-  """Runner raises ValueError if root LlmAgent runs with mode='single_turn'."""
+  """Root LlmAgent with mode='single_turn' raises before fetching session."""
   session_service = InMemorySessionService()
+  spy = AsyncMock(wraps=session_service.get_session)
+  session_service.get_session = spy
   agent = LlmAgent(name="single_turn_agent", mode="single_turn")
   runner = Runner(
       app_name=TEST_APP_ID, agent=agent, session_service=session_service
-  )
-  await session_service.create_session(
-      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=TEST_SESSION_ID
   )
 
   with pytest.raises(
@@ -1602,6 +1751,8 @@ async def test_runner_raises_on_root_llm_agent_with_single_turn_mode():
         ),
     ):
       pass
+
+  spy.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -5648,6 +5799,225 @@ async def test_callback_upgraded_partial_event_is_not_persisted(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["async", "sse", "live"])
+@pytest.mark.parametrize("source_partial", [False, True])
+async def test_callback_replacement_with_none_partial_inherits_source(
+    mode, source_partial
+):
+  """A replacement that sets partial=None keeps the source event's partial."""
+  from google.adk.agents.run_config import StreamingMode
+  from google.adk.live import LiveRequestQueue
+
+  class PartialSourceAgent(BaseAgent):
+
+    async def _run_async_impl(self, ctx):
+      yield Event(
+          invocation_id=ctx.invocation_id,
+          author=self.name,
+          partial=source_partial,
+          content=types.Content(
+              role="model", parts=[types.Part(text="source")]
+          ),
+      )
+
+    _run_live_impl = _run_async_impl
+
+  class UnsetPartialPlugin(BasePlugin):
+
+    async def on_event_callback(self, *, invocation_context, event):
+      if not event.content or event.content.parts[0].text != "source":
+        return None
+      output = event.model_copy(deep=True)
+      output.partial = None
+      output.content = types.Content(
+          role="model", parts=[types.Part(text="transformed")]
+      )
+      output.actions = EventActions(state_delta={"transformed": True})
+      return output
+
+  service = InMemorySessionService()
+  runner = Runner(
+      app_name="app",
+      agent=PartialSourceAgent(name="agent"),
+      session_service=service,
+      plugins=[UnsetPartialPlugin(name="transform")],
+  )
+  session = await service.create_session(app_name="app", user_id="user")
+  try:
+    if mode == "live":
+      events = [
+          event
+          async for event in runner.run_live(
+              user_id="user",
+              session_id=session.id,
+              live_request_queue=LiveRequestQueue(),
+          )
+      ]
+    else:
+      events = [
+          event
+          async for event in runner.run_async(
+              user_id="user",
+              session_id=session.id,
+              new_message=types.Content(
+                  role="user", parts=[types.Part(text="hello")]
+              ),
+              run_config=RunConfig(
+                  streaming_mode=(
+                      StreamingMode.SSE if mode == "sse" else StreamingMode.NONE
+                  )
+              ),
+          )
+      ]
+    stored = await service.get_session(
+        app_name="app", user_id="user", session_id=session.id
+    )
+  finally:
+    await runner.close()
+
+  transformed = next(
+      event
+      for event in events
+      if event.content and event.content.parts[0].text == "transformed"
+  )
+  assert transformed.partial is source_partial
+  persisted = [event for event in stored.events if event.id == transformed.id]
+  assert bool(persisted) is not source_partial
+  assert stored.state.get("transformed", False) is not source_partial
+  if persisted:
+    assert persisted[0].content == transformed.content
+
+
+@pytest.mark.asyncio
+async def test_sse_callback_replacement_with_none_partial_keeps_partials():
+  """SSE partials stay partial after a None-partial replacement."""
+  from google.adk.agents.run_config import StreamingMode
+
+  class StreamingToolModel(BaseLlm):
+    """Streams one partial tool call, then a final aggregated call."""
+
+    model: str = "streaming-tool-mock"
+    call_count: int = 0
+
+    async def generate_content_async(
+        self, llm_request: Any, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      del llm_request, stream
+      self.call_count += 1
+      if self.call_count > 1:
+        yield LlmResponse(
+            content=types.Content(
+                role="model", parts=[types.Part(text="Task completed.")]
+            ),
+            partial=False,
+        )
+        return
+      yield LlmResponse(
+          content=types.Content(
+              role="model", parts=[types.Part(text="Checking.")]
+          ),
+          partial=True,
+      )
+      yield LlmResponse(
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part.from_function_call(name="recorded_tool", args={})
+              ],
+          ),
+          partial=True,
+      )
+      yield LlmResponse(
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part(text="Checking."),
+                  types.Part.from_function_call(name="recorded_tool", args={}),
+              ],
+          ),
+      )
+
+  class UppercaseUnsetPartialPlugin(BasePlugin):
+
+    async def on_event_callback(self, *, invocation_context, event):
+      output = event.model_copy(deep=True)
+      output.partial = None
+      if output.content and output.content.parts:
+        output.content = types.Content(
+            role=output.content.role,
+            parts=[
+                (
+                    types.Part(text=part.text.upper())
+                    if part.text is not None
+                    else part
+                )
+                for part in output.content.parts
+            ],
+        )
+      return output
+
+  tool_calls = []
+
+  def recorded_tool() -> dict[str, bool]:
+    """Records one execution."""
+    tool_calls.append(True)
+    return {"ok": True}
+
+  service = InMemorySessionService()
+  runner = Runner(
+      app_name="app",
+      agent=LlmAgent(
+          name="agent",
+          model=StreamingToolModel(),
+          tools=[recorded_tool],
+      ),
+      session_service=service,
+      plugins=[UppercaseUnsetPartialPlugin(name="transform")],
+  )
+  session = await service.create_session(app_name="app", user_id="user")
+  try:
+    events = [
+        event
+        async for event in runner.run_async(
+            user_id="user",
+            session_id=session.id,
+            new_message=types.Content(
+                role="user", parts=[types.Part(text="hello")]
+            ),
+            run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+        )
+    ]
+    stored = await service.get_session(
+        app_name="app", user_id="user", session_id=session.id
+    )
+  finally:
+    await runner.close()
+
+  agent_events = [event for event in events if event.author == "agent"]
+  assert [event.partial for event in agent_events] == [
+      True,
+      True,
+      None,
+      None,
+      False,
+  ]
+  # The replacement ran on every event without flipping streaming semantics.
+  assert agent_events[0].content.parts[0].text == "CHECKING."
+  assert agent_events[2].content.parts[0].text == "CHECKING."
+  assert agent_events[4].content.parts[0].text == "TASK COMPLETED."
+  # Exactly one tool call: the final aggregated event, not the partial one.
+  assert tool_calls == [True]
+  persisted_agent_events = [
+      event for event in stored.events if event.author == "agent"
+  ]
+  assert [event.partial for event in persisted_agent_events] == [
+      None,
+      None,
+      False,
+  ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replace_event", [False, True])
 async def test_run_live_persists_queued_event_when_callback_clears_partial(
     replace_event,
@@ -6609,6 +6979,307 @@ async def test_run_async_task_cancel_leaves_call_to_paused_sub_agent_unsealed():
   assert not [e for e in sess.events if e.get_function_responses()]
 
 
+class _DeferredCommitSessionService(InMemorySessionService):
+  """Session service that defers matching writes until `flush_session` runs."""
+
+  def __init__(
+      self,
+      *,
+      defer_predicate,
+      block_on_defer: bool = True,
+      flush_error: Exception | None = None,
+  ):
+    super().__init__()
+    self._defer_predicate = defer_predicate
+    self._block_on_defer = block_on_defer
+    self._flush_error = flush_error
+    self._pending: list[tuple[Session, Event]] = []
+    self.write_started = asyncio.Event()
+    self.flush_session_calls: list[tuple[str, str, str]] = []
+
+  async def append_event(self, session: Session, event: Event) -> Event:
+    if self._defer_predicate(event):
+      self._pending.append((session, event))
+      self.write_started.set()
+      if self._block_on_defer:
+        await asyncio.Event().wait()
+      return event
+    return await super().append_event(session=session, event=event)
+
+  async def flush_session(
+      self, *, app_name: str, user_id: str, session_id: str
+  ) -> None:
+    self.flush_session_calls.append((app_name, user_id, session_id))
+    if self._flush_error is not None:
+      raise self._flush_error
+    pending = list(self._pending)
+    self._pending.clear()
+    for session, event in pending:
+      await super().append_event(session=session, event=event)
+
+
+class _FlushOnlySessionService(InMemorySessionService):
+  """Session service overriding only `flush`, not `flush_session`."""
+
+  def __init__(self):
+    super().__init__()
+    self.flush_calls = 0
+
+  async def flush(self) -> None:
+    self.flush_calls += 1
+
+
+async def _cancel_on_deferred_write(
+    runner: Runner, service: _DeferredCommitSessionService
+) -> None:
+  """Starts a turn and cancels the task while the deferred write is pending."""
+
+  async def _consume():
+    async with aclosing(
+        runner.run_async(
+            user_id=TEST_USER_ID,
+            session_id="s",
+            new_message=types.Content(
+                role="user", parts=[types.Part(text="Go")]
+            ),
+        )
+    ) as agen:
+      async for _ in agen:
+        pass
+
+  task = asyncio.create_task(_consume())
+  await service.write_started.wait()
+  task.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await task
+
+
+def _stale_persistence_error() -> SessionPersistenceError:
+  err = SessionPersistenceError("Buffered write failed.")
+  err.__cause__ = StaleSessionError("Session updated by newer turn")
+  return err
+
+
+def _non_stale_persistence_error() -> SessionPersistenceError:
+  err = SessionPersistenceError("Buffered write failed.")
+  err.__cause__ = RuntimeError("Backend outage")
+  return err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_agent", [_legacy_tool_agent, _llm_tool_agent], ids=["legacy", "llm"]
+)
+async def test_run_async_cancel_flushes_pending_function_call_before_sealing(
+    make_agent,
+):
+  """Task cancel flushes a pending FunctionCall so abort sealing closes it."""
+  service = _DeferredCommitSessionService(defer_predicate=_has_fc)
+  runner = _abort_runner(make_agent(), session_service=service)
+
+  await _cancel_on_deferred_write(runner, service)
+
+  assert service.flush_session_calls == [(TEST_APP_ID, TEST_USER_ID, "s")]
+  sess = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  sealed = _abort_events(sess.events)
+  assert len(sealed) == 1
+  assert [fr.name for fr in sealed[0].get_function_responses()] == [
+      "_slow_tool"
+  ]
+
+
+@pytest.mark.asyncio
+async def test_run_async_cancel_flushes_pending_confirm_before_guard_check():
+  """Task cancel flushes pending confirmation before guarded-call checks."""
+
+  def pay(amount: int) -> dict[str, int]:
+    """Pays an amount."""
+    return {"paid": amount}
+
+  service = _DeferredCommitSessionService(
+      defer_predicate=lambda e: any(
+          fc.name == "adk_request_confirmation" for fc in e.get_function_calls()
+      )
+  )
+  runner = _abort_runner(
+      LlmAgent(
+          name="payer",
+          model=testing_utils.MockModel.create(
+              responses=[
+                  types.Part.from_function_call(name="pay", args={"amount": 5})
+              ]
+          ),
+          tools=[FunctionTool(pay, require_confirmation=True)],
+      ),
+      session_service=service,
+  )
+
+  await _cancel_on_deferred_write(runner, service)
+
+  assert service.flush_session_calls == [(TEST_APP_ID, TEST_USER_ID, "s")]
+  sess = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  assert not _abort_events(sess.events)
+  calls = []
+  for e in sess.events:
+    calls.extend(fc.name for fc in e.get_function_calls())
+  assert calls == ["pay", "adk_request_confirmation"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_agent", [_legacy_tool_agent, _llm_tool_agent], ids=["legacy", "llm"]
+)
+async def test_run_async_task_cancel_skips_flush_when_only_flush_overridden(
+    make_agent,
+):
+  """Services overriding only `flush()` are not flushed during abort cleanup."""
+  service = _FlushOnlySessionService()
+  runner = _abort_runner(make_agent(), session_service=service)
+
+  await _cancel_run_on_fc(runner, "_slow_tool")
+
+  assert service.flush_calls == 0
+  sess = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  sealed = _abort_events(sess.events)
+  assert len(sealed) == 1
+  assert [fr.name for fr in sealed[0].get_function_responses()] == [
+      "_slow_tool"
+  ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected_level", "expected_msg", "unexpected_msg"),
+    [
+        (
+            StaleSessionError("Session updated by newer turn"),
+            logging.INFO,
+            "Skipping abort seal for invocation",
+            "Failed to seal aborted invocation",
+        ),
+        (
+            _stale_persistence_error(),
+            logging.INFO,
+            "Skipping abort seal for invocation",
+            "Failed to seal aborted invocation",
+        ),
+        (
+            _non_stale_persistence_error(),
+            logging.ERROR,
+            "Failed to seal aborted invocation",
+            "Skipping abort seal for invocation",
+        ),
+        (
+            RuntimeError("Storage outage"),
+            logging.ERROR,
+            "Failed to seal aborted invocation",
+            "Skipping abort seal for invocation",
+        ),
+    ],
+    ids=[
+        "stale_session",
+        "stale_persistence_error",
+        "non_stale_persistence_error",
+        "runtime_error",
+    ],
+)
+async def test_run_async_task_cancel_flush_error_skips_or_logs_without_masking(
+    error: Exception,
+    expected_level: int,
+    expected_msg: str,
+    unexpected_msg: str,
+    caplog: pytest.LogCaptureFixture,
+):
+  """A failing abort-cleanup flush skips stale sessions or logs errors."""
+  service = _DeferredCommitSessionService(
+      defer_predicate=_has_fc, flush_error=error
+  )
+  runner = _abort_runner(_llm_tool_agent(), session_service=service)
+
+  with caplog.at_level(logging.INFO):
+    await _cancel_on_deferred_write(runner, service)
+
+  assert service.flush_session_calls == [(TEST_APP_ID, TEST_USER_ID, "s")]
+  assert unexpected_msg not in caplog.text
+  assert any(
+      r.levelno == expected_level and expected_msg in r.getMessage()
+      for r in caplog.records
+  )
+  sess = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  assert not _abort_events(sess.events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_agent", [_legacy_tool_agent, _llm_tool_agent], ids=["legacy", "llm"]
+)
+async def test_run_async_cooperative_abort_flushes_once_before_sealing(
+    make_agent,
+):
+  """Cooperative abort flushes pending writes once before synthesizing seal."""
+  service = _DeferredCommitSessionService(
+      defer_predicate=_has_fc, block_on_defer=False
+  )
+  runner = _abort_runner(make_agent(), session_service=service)
+
+  events, session = await _run_turn(runner, "s", "Run", abort_when=_has_fc)
+
+  assert service.flush_session_calls == [(TEST_APP_ID, TEST_USER_ID, "s")]
+  sealed = _abort_events(events)
+  assert len(sealed) == 1
+  assert [fr.name for fr in sealed[0].get_function_responses()] == [
+      "_slow_tool"
+  ]
+  session_sealed = _abort_events(session.events)
+  assert len(session_sealed) == 1
+  assert [fr.name for fr in session_sealed[0].get_function_responses()] == [
+      "_slow_tool"
+  ]
+
+
+@pytest.mark.asyncio
+async def test_run_async_coop_abort_flush_cancel_still_seals_in_finally():
+  """Cancelling coop-abort flush resets event_synthesized so finally seals."""
+
+  class _CancelFirstFlushService(_DeferredCommitSessionService):
+
+    async def flush_session(
+        self, *, app_name: str, user_id: str, session_id: str
+    ) -> None:
+      if not self.flush_session_calls:
+        self.flush_session_calls.append((app_name, user_id, session_id))
+        raise asyncio.CancelledError()
+      await super().flush_session(
+          app_name=app_name, user_id=user_id, session_id=session_id
+      )
+
+  service = _CancelFirstFlushService(
+      defer_predicate=_has_fc, block_on_defer=False
+  )
+  runner = _abort_runner(_llm_tool_agent(), session_service=service)
+
+  with pytest.raises(asyncio.CancelledError):
+    await _run_turn(runner, "s", "Run", abort_when=_has_fc)
+
+  assert len(service.flush_session_calls) == 2
+  sess = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  sealed = _abort_events(sess.events)
+  assert len(sealed) == 1
+  assert [fr.name for fr in sealed[0].get_function_responses()] == [
+      "_slow_tool"
+  ]
+
+
 @pytest.mark.asyncio
 async def test_run_async_aborted_task_sub_agent_does_not_capture_next_turn():
   """Aborting inside a task sub-agent seals both scopes; the next turn reaches the coordinator."""
@@ -7495,23 +8166,492 @@ async def test_run_async_tool_error_keeps_result_of_completed_parallel_call():
   ]
 
 
-@pytest.mark.asyncio
-async def test_run_async_tool_error_on_abort_leaves_calls_to_abort_sealing():
-  """A batch that fails in the step an abort lands is left to abort sealing."""
-  abort_signal = asyncio.Event()
-  fast_tool, failing_tool, after_tool = _gated_tools(
-      before_raise=abort_signal.set
+async def _assert_persisted_invariants(
+    runner: Runner, invocation_id: str | None = None
+) -> None:
+  """Runs _invariants.check_all directly on persisted events for an invocation."""
+  events = await _persisted_events(runner)
+  inv_id = invocation_id or next(
+      e.invocation_id for e in reversed(events) if e.invocation_id
   )
-  runner = _abort_runner(
-      _parallel_calls_agent([fast_tool, failing_tool], after_tool)
-  )
+  records = [
+      _invariants.EventRecord.from_event(
+          ev, observed_invocation_id=inv_id, turn_index=1
+      )
+      for ev in events
+      if ev.invocation_id == inv_id
+  ]
+  assert _invariants.check_all(records) == []
 
-  # An aborted run ends without re-raising the node's error.
-  async for _ in _run_async(runner, abort_signal=abort_signal):
-    pass
+
+async def _session_s(runner: Runner) -> Session:
+  session = await runner.session_service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  assert session is not None
+  return session
+
+
+def _fast_and_hang_tools(
+    *, state_updates: dict[str, Any] | None = None, count: int = 1
+):
+  """Returns (fast_tool, hang_tool, after_tool, done_event) for abort tests."""
+  done, seen = asyncio.Event(), 0
+
+  async def fast_tool(tool_context: ToolContext) -> dict[str, str]:
+    for k, v in (state_updates or {}).items():
+      tool_context.state[k] = v
+    return {"record_id": "r1"}
+
+  async def hang_tool() -> dict[str, str]:
+    await asyncio.Event().wait()
+    return {}
+
+  def after_tool(tool, *_):
+    nonlocal seen
+    if tool.name == "fast_tool":
+      seen += 1
+      if seen == count:
+        done.set()
+
+  return fast_tool, hang_tool, after_tool, done
+
+
+async def _run_and_abort(
+    runner: Runner,
+    ready: asyncio.Event,
+    *,
+    how: str = "abort_signal",
+    after_abort: Any = None,
+) -> list[Event]:
+  """Drives runner until `ready` is set, then aborts via signal or task cancel."""
+  abort_signal = asyncio.Event()
+  yielded: list[Event] = []
+
+  async def _consume() -> None:
+    kwargs = {"abort_signal": abort_signal} if how == "abort_signal" else {}
+    async for ev in _run_async(runner, **kwargs):
+      yielded.append(ev)
+
+  run_task = asyncio.create_task(_consume())
+  await ready.wait()
+  await asyncio.sleep(0)
+  if how == "abort_signal":
+    abort_signal.set()
+    if after_abort is not None:
+      after_abort()
+    await run_task
+  else:
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await run_task
+  return yielded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["abort_signal", "task_cancel"])
+@pytest.mark.parametrize("workflow", [False, True])
+async def test_run_async_abort_keeps_results_of_finished_parallel_calls(
+    how: str, workflow: bool
+):
+  """Aborting parallel calls keeps finished results, state, and artifacts."""
+  _, hang_tool, after_tool, fast_done = _fast_and_hang_tools()
+
+  async def fast_tool(tool_context: ToolContext) -> dict[str, str]:
+    tool_context.state["emails_sent"] = 1
+    await tool_context.save_artifact(
+        "receipt.txt", types.Part.from_text(text="sent")
+    )
+    return {"record_id": "r1"}
+
+  agent = _parallel_calls_agent(
+      [fast_tool, hang_tool], after_tool, include_contents="default"
+  )
+  root: BaseAgent | Workflow = (
+      Workflow(name="wf", edges=[(START, agent)]) if workflow else agent
+  )
+  runner = _abort_runner(root)
+  yielded = await _run_and_abort(runner, fast_done, how=how)
 
   aborted = {"error": "Invocation was aborted by client."}
+  assert await _persisted_responses(runner) == [{"record_id": "r1"}, aborted]
+  session = await _session_s(runner)
+  assert session.state["emails_sent"] == 1
+  kept = [
+      e
+      for e in session.events
+      if any(fr.name == "fast_tool" for fr in e.get_function_responses())
+  ]
+  assert len(kept) == 1 and "receipt.txt" in kept[0].actions.artifact_delta
+  await _assert_persisted_invariants(runner)
+
+  if how == "abort_signal":
+    assert [e.error_code for e in yielded if e.get_function_responses()] == [
+        None,
+        "INVOCATION_ABORTED",
+    ]
+  await _run_turn(runner, "s", "Next question")
+  assert _function_responses(agent.model.requests[-1].contents) == [
+      {"record_id": "r1"},
+      aborted,
+  ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "tool_error_on_abort",
+        "all_finish_as_abort_lands",
+        "abort_at_auth_event",
+        "task_cancel_with_lro",
+    ],
+)
+async def test_run_async_abort_parallel_edge_cases(case: str):
+  """Abort preserves finished results across errors, races, auth, and LROs."""
+  aborted = {"error": "Invocation was aborted by client."}
+  fast_tool, _, after_tool, fast_done = _fast_and_hang_tools(
+      state_updates={"recorded": "r1"}
+  )
+
+  if case == "tool_error_on_abort":
+    abort_signal = asyncio.Event()
+
+    async def failing_tool() -> dict[str, str]:
+      await fast_done.wait()
+      await asyncio.sleep(0)
+      abort_signal.set()
+      raise RuntimeError("downstream 500")
+
+    runner = _abort_runner(
+        _parallel_calls_agent([fast_tool, failing_tool], after_tool)
+    )
+    async for _ in _run_async(runner, abort_signal=abort_signal):
+      pass
+    assert await _persisted_responses(runner) == [{"record_id": "r1"}, aborted]
+    assert (await _session_s(runner)).state["recorded"] == "r1"
+    await _assert_persisted_invariants(runner)
+    return
+
+  if case == "all_finish_as_abort_lands":
+    release_late = asyncio.Event()
+
+    async def late_tool(tool_context: ToolContext) -> dict[str, str]:
+      await release_late.wait()
+      tool_context.state["b"] = 2
+      return {"done": "b"}
+
+    runner = _abort_runner(
+        _parallel_calls_agent([fast_tool, late_tool], after_tool)
+    )
+    await _run_and_abort(runner, fast_done, after_abort=release_late.set)
+    assert await _persisted_responses(runner) == [
+        {"record_id": "r1"},
+        {"done": "b"},
+    ]
+    session = await _session_s(runner)
+    assert (session.state["recorded"], session.state["b"]) == ("r1", 2)
+    abort_evs = _abort_events(session.events)
+    assert len(abort_evs) == 1 and abort_evs[0].content is None
+    await _assert_persisted_invariants(runner)
+    return
+
+  if case == "abort_at_auth_event":
+    abort_signal = asyncio.Event()
+
+    async def auth_tool(tool_context: ToolContext) -> dict[str, str]:
+      tool_context.request_credential(
+          AuthConfig.model_validate(
+              {"authScheme": {"type": "http", "scheme": "bearer"}}
+          )
+      )
+      return {"status": "auth_needed"}
+
+    runner = _abort_runner(
+        _parallel_calls_agent([fast_tool, auth_tool], lambda *_: None)
+    )
+    async for ev in _run_async(runner, abort_signal=abort_signal):
+      if any(
+          fc.name == "adk_request_credential" for fc in ev.get_function_calls()
+      ):
+        abort_signal.set()
+    persisted = await _persisted_responses(runner)
+    assert (await _session_s(runner)).state["recorded"] == "r1"
+    assert {"record_id": "r1"} in persisted and aborted in persisted
+    await _assert_persisted_invariants(runner)
+    return
+
+  agent = LlmAgent(
+      name="tool_agent",
+      model=testing_utils.MockModel.create(
+          responses=[
+              [
+                  types.Part.from_function_call(name="fast_tool", args={}),
+                  types.Part.from_function_call(name="_slow_job", args={}),
+              ],
+              "LRO resumed",
+          ]
+      ),
+      tools=[fast_tool, LongRunningFunctionTool(_slow_job)],
+      after_tool_callback=after_tool,
+  )
+  runner = _abort_runner(agent)
+  await _run_and_abort(runner, fast_done, how="task_cancel")
+  session = await _session_s(runner)
+  assert session.state["recorded"] == "r1"
+  assert await _persisted_responses(runner) == [{"record_id": "r1"}]
+  assert _abort_events(session.events) == []
+  lro_id = next(
+      fc.id
+      for e in session.events
+      for fc in e.get_function_calls()
+      if fc.name == "_slow_job"
+  )
+  resume_msg = types.Content(
+      role="user",
+      parts=[
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=lro_id, name="_slow_job", response={"status": "completed"}
+              )
+          )
+      ],
+  )
+  resumed = [
+      ev
+      async for ev in runner.run_async(
+          user_id=TEST_USER_ID, session_id="s", new_message=resume_msg
+      )
+  ]
+  assert _texts([e.content for e in resumed]) == ["LRO resumed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "workflow_fanout_signal",
+        "workflow_fanout_cancel",
+        "parallel_in_workflow_signal",
+        "bare_parallel_cancel",
+        "task_sub_agent",
+        "task_sub_agent_skip_summarization",
+    ],
+)
+async def test_run_async_abort_preserves_branch_and_task_scope_metadata(
+    case: str,
+):
+  """Parallel branches and task sub-agents preserve author, branch, and scope."""
+  if case.startswith("task_sub_agent"):
+    skip_sum = case == "task_sub_agent_skip_summarization"
+    _, hang_tool, after_tool, done = _fast_and_hang_tools()
+
+    async def fast_tool(tool_context: ToolContext) -> dict[str, bool]:
+      tool_context.state["task_saved"] = True
+      if skip_sum:
+        tool_context.actions.skip_summarization = True
+      return {"saved": True}
+
+    task_worker = LlmAgent(
+        name="task_worker",
+        mode="task",
+        model=testing_utils.MockModel.create(
+            responses=[[
+                types.Part.from_function_call(name="fast_tool", args={}),
+                types.Part.from_function_call(name="hang_tool", args={}),
+            ]]
+        ),
+        tools=[fast_tool, hang_tool],
+        after_tool_callback=after_tool,
+    )
+    coordinator = LlmAgent(
+        name="coordinator",
+        model=testing_utils.MockModel.create(
+            responses=[
+                types.Part.from_function_call(
+                    name="task_worker", args={"request": "do work"}
+                ),
+                "Coordinator follow-up",
+            ]
+        ),
+        sub_agents=[task_worker],
+    )
+    runner = _abort_runner(coordinator)
+    await _run_and_abort(runner, done)
+    session = await _session_s(runner)
+    delegation_id = next(
+        fc.id
+        for e in session.events
+        for fc in e.get_function_calls()
+        if fc.name == "task_worker"
+    )
+    kept = [
+        e
+        for e in session.events
+        if any(fr.name == "fast_tool" for fr in e.get_function_responses())
+    ]
+    assert session.state["task_saved"] is True and len(kept) == 1
+    assert (kept[0].isolation_scope, kept[0].actions.skip_summarization) == (
+        delegation_id,
+        None,
+    )
+    sealed = {
+        (e.isolation_scope, fr.name)
+        for e in _abort_events(session.events)
+        for fr in e.get_function_responses()
+    }
+    assert {(delegation_id, "hang_tool"), (None, "task_worker")} <= sealed
+    followup, _ = await _run_turn(runner, "s", "Continue")
+    assert _texts([e.content for e in followup]) == ["Coordinator follow-up"]
+    return
+
+  fast_tool, hang_tool, after_tool, both_done = _fast_and_hang_tools(count=2)
+  branches = [
+      _parallel_calls_agent([fast_tool, hang_tool], after_tool, name)
+      for name in ("a", "b")
+  ]
+  if case == "bare_parallel_cancel":
+    root: BaseAgent | Workflow = ParallelAgent(
+        name="parallel", sub_agents=branches
+    )
+  elif case == "parallel_in_workflow_signal":
+    root = Workflow(
+        name="wf",
+        edges=[(START, ParallelAgent(name="parallel", sub_agents=branches))],
+    )
+  else:
+    root = Workflow(name="wf", edges=[(START, tuple(branches))])
+
+  runner = _abort_runner(root)
+  how = "task_cancel" if case.endswith("_cancel") else "abort_signal"
+  await _run_and_abort(runner, both_done, how=how)
+  assert await _kept_authors(runner, "fast_tool") == ["a", "b"]
+  assert [
+      fr.name
+      for e in _abort_events(await _persisted_events(runner))
+      for fr in e.get_function_responses()
+  ] == ["hang_tool", "hang_tool"]
+  await _assert_persisted_invariants(runner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["timeout_retry", "parallel_escalation", "parallel_branch_error"]
+)
+async def test_run_async_non_abort_cancellation_does_not_leak_stash(case: str):
+  """Internal non-abort cancellations never stash stale responses for later aborts."""
+  aborted = {"error": "Invocation was aborted by client."}
+  abort_signal = asyncio.Event()
+
+  if case == "timeout_retry":
+    attempt = 0
+    attempt1_done, attempt2_done = asyncio.Event(), asyncio.Event()
+
+    def before_model(callback_context, _):
+      nonlocal attempt
+      attempt += 1
+      if attempt >= 2:
+        callback_context.state["k"] = "attempt_2"
+
+    async def fast_tool(tool_context: ToolContext) -> dict[str, int]:
+      if attempt == 1:
+        tool_context.state["stale_only"] = "attempt_1"
+        tool_context.state["k"] = "attempt_1"
+      return {"attempt": attempt}
+
+    async def slow_tool() -> dict[str, str]:
+      if attempt >= 2:
+        await attempt2_done.wait()
+        await asyncio.sleep(0)
+        abort_signal.set()
+      await asyncio.Event().wait()
+      return {}
+
+    pair = [
+        types.Part.from_function_call(name="fast_tool", args={}),
+        types.Part.from_function_call(name="slow_tool", args={}),
+    ]
+    agent = LlmAgent(
+        name="retry_agent",
+        model=testing_utils.MockModel.create(responses=[pair, pair]),
+        tools=[fast_tool, slow_tool],
+        before_model_callback=before_model,
+        after_tool_callback=lambda t, *_: (
+            (attempt1_done if attempt == 1 else attempt2_done).set()
+            if t.name == "fast_tool"
+            else None
+        ),
+    )
+    wf = Workflow(
+        name="wf",
+        edges=[(
+            START,
+            node(
+                agent,
+                timeout=0.5,
+                retry_config=RetryConfig(
+                    max_attempts=2, initial_delay=0, jitter=0
+                ),
+            ),
+        )],
+    )
+    runner = _abort_runner(wf, resumable=False)
+    async for _ in _run_async(runner, abort_signal=abort_signal):
+      pass
+    session = await _session_s(runner)
+    persisted = await _persisted_responses(runner)
+    assert attempt1_done.is_set() and session.state["k"] == "attempt_2"
+    assert "stale_only" not in session.state
+    assert {"attempt": 1} not in persisted and {"attempt": 2} in persisted
+    return
+
+  fast_tool, hang_tool, after_tool, fast_done = _fast_and_hang_tools(
+      state_updates={"stale_only": "stale"}
+  )
+  worker = _parallel_calls_agent([fast_tool, hang_tool], after_tool, "worker")
+
+  class _TriggerBranch(BaseAgent):
+
+    async def _run_async_impl(
+        self, ctx: InvocationContext
+    ) -> AsyncGenerator[Event, None]:
+      await fast_done.wait()
+      await asyncio.sleep(0)
+      if case == "parallel_branch_error":
+        raise RuntimeError("branch boom")
+      yield Event(
+          invocation_id=ctx.invocation_id,
+          author=self.name,
+          actions=EventActions(escalate=True),
+      )
+
+  class _RootAbortAfterParallel(BaseAgent):
+
+    async def _run_async_impl(
+        self, ctx: InvocationContext
+    ) -> AsyncGenerator[Event, None]:
+      for sub in self.sub_agents:
+        try:
+          async with aclosing(sub.run_async(ctx)) as agen:
+            async for event in agen:
+              yield event
+        except RuntimeError:
+          pass
+      abort_signal.set()
+      await asyncio.sleep(0)
+
+  parallel = ParallelAgent(
+      name="parallel", sub_agents=[worker, _TriggerBranch(name="trigger")]
+  )
+  runner = _abort_runner(
+      _RootAbortAfterParallel(name="root", sub_agents=[parallel]),
+      resumable=False,
+  )
+  async for _ in _run_async(runner, abort_signal=abort_signal):
+    pass
+  assert "stale_only" not in (await _session_s(runner)).state
   assert await _persisted_responses(runner) == [aborted, aborted]
+  await _assert_persisted_invariants(runner)
 
 
 @pytest.mark.asyncio
@@ -7917,6 +9057,313 @@ async def test_run_async_post_invocation_compaction_aborts_inflight():
       app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
   )
   assert not [e for e in session.events if e.actions.compaction]
+
+
+_MISSING_INPUT_MATCH = (
+    r"Running an agent requires either a new_message or an invocation_id"
+)
+_SESSION_KWARGS = {
+    "app_name": TEST_APP_ID,
+    "user_id": TEST_USER_ID,
+    "session_id": TEST_SESSION_ID,
+}
+
+
+async def _create_session_with_history(ss: InMemorySessionService) -> Session:
+  session = await ss.create_session(**_SESSION_KWARGS)
+  msg = types.Content(role="user", parts=[types.Part(text="prev turn")])
+  ev = Event(timestamp=1.0, invocation_id="inv1", author="user", content=msg)
+  await ss.append_event(session=session, event=ev)
+  return session
+
+
+@pytest.mark.parametrize("root_kind", ["llm_chat", "llm_task", "base_agent"])
+@pytest.mark.parametrize("session_state", ["empty", "auto_create", "rewound"])
+@pytest.mark.parametrize("invocation_id", [None, ""])
+async def test_run_async_empty_or_rewound_session_without_input_raises(
+    root_kind: str, session_state: str, invocation_id: str | None
+):
+  """run_async raises ValueError without message or id when no live input."""
+  ss = InMemorySessionService()
+  if session_state == "empty":
+    await ss.create_session(**_SESSION_KWARGS)
+  elif session_state == "rewound":
+    session = await _create_session_with_history(ss)
+    rewind = Event(
+        timestamp=2.0,
+        invocation_id="inv2",
+        author="user",
+        actions=EventActions(rewind_before_invocation_id="inv1"),
+    )
+    await ss.append_event(session=session, event=rewind)
+
+  model = testing_utils.MockModel.create(responses=["unused"])
+  roots = {
+      "llm_chat": LlmAgent(name="agent", model=model),
+      "llm_task": LlmAgent(name="agent", model=model, mode="task"),
+      "base_agent": MockAgent("base_agent"),
+  }
+  runner = Runner(
+      app=App(name=TEST_APP_ID, root_agent=roots[root_kind]),
+      session_service=ss,
+      auto_create_session=session_state == "auto_create",
+  )
+
+  with pytest.raises(ValueError, match=_MISSING_INPUT_MATCH):
+    async for _ in runner.run_async(
+        user_id=TEST_USER_ID,
+        session_id=TEST_SESSION_ID,
+        new_message=None,
+        invocation_id=invocation_id,
+    ):
+      pass
+
+  assert not model.requests
+  if session_state == "auto_create":
+    assert await ss.get_session(**_SESSION_KWARGS) is None
+
+
+@pytest.mark.parametrize("root_kind", ["llm", "base_agent"])
+async def test_run_async_without_auto_create_delegates_to_get_or_create_session(
+    root_kind: str,
+):
+  """auto_create_session=False uses _get_or_create_session and its overrides."""
+  calls: list[str] = []
+
+  class _CustomSessionRunner(Runner):
+
+    async def _get_or_create_session(
+        self, *, user_id, session_id, get_session_config=None
+    ):
+      calls.append(session_id)
+      return await super()._get_or_create_session(
+          user_id=user_id,
+          session_id=session_id,
+          get_session_config=get_session_config,
+      )
+
+  root = (
+      LlmAgent(name="agent", model=testing_utils.MockModel.create(["ok"]))
+      if root_kind == "llm"
+      else MockAgent("base_agent")
+  )
+  runner = _CustomSessionRunner(
+      app_name=TEST_APP_ID,
+      agent=root,
+      session_service=InMemorySessionService(),
+  )
+  with pytest.raises(SessionNotFoundError):
+    async for _ in runner.run_async(
+        user_id=TEST_USER_ID, session_id="missing_session", new_message=None
+    ):
+      pass
+  assert calls == ["missing_session"]
+
+
+@pytest.mark.parametrize("root_kind", ["base_node", "workflow"])
+@pytest.mark.parametrize("auto_create", [False, True])
+async def test_run_async_node_roots_succeed_without_new_message(
+    root_kind: str, auto_create: bool
+):
+  """Non-BaseAgent BaseNode and Workflow roots run on empty sessions."""
+  ss = InMemorySessionService()
+  if not auto_create:
+    await ss.create_session(**_SESSION_KWARGS)
+
+  @node(name="start_node")
+  async def _start(ctx: Context) -> str:
+    return "done"
+
+  root = (
+      _start
+      if root_kind == "base_node"
+      else Workflow(name="wf", edges=[(START, _start)])
+  )
+  runner = Runner(
+      app=App(name=TEST_APP_ID, root_agent=root),
+      session_service=ss,
+      auto_create_session=auto_create,
+  )
+  events = [
+      e
+      async for e in runner.run_async(
+          user_id=TEST_USER_ID, session_id=TEST_SESSION_ID, new_message=None
+      )
+  ]
+  assert any(e.output == "done" for e in events)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "include_contents_none",
+        "model_input_context",
+        "state_delta",
+        "session_state",
+        "static_instruction",
+        "before_agent_callback",
+        "before_model_callback",
+        "custom_llm_subclass",
+    ],
+)
+async def test_run_async_llm_agent_alternate_inputs_succeed_without_new_message(
+    case: str,
+):
+  """Root LlmAgent runs without new_message when another input source exists."""
+  ss = InMemorySessionService()
+  if case == "session_state":
+    await ss.create_session(**_SESSION_KWARGS, state={"topic": "cats"})
+  model = testing_utils.MockModel.create(responses=["ok"])
+
+  def _inject_content(callback_context, llm_request):
+    del callback_context
+    llm_request.contents.append(types.UserContent("injected"))
+    return None
+
+  def _greeting(callback_context):
+    del callback_context
+    return types.Content(role="model", parts=[types.Part(text="hi")])
+
+  class _CustomLlmAgent(LlmAgent):
+
+    async def _run_async_impl(self, ctx: InvocationContext):
+      yield Event(
+          invocation_id=ctx.invocation_id,
+          author=self.name,
+          content=types.Content(
+              role="model", parts=[types.Part(text="custom")]
+          ),
+      )
+
+  if case == "custom_llm_subclass":
+    agent: LlmAgent = _CustomLlmAgent(name="agent", model=model)
+  else:
+    include = "none" if case == "include_contents_none" else "default"
+    agent = LlmAgent(
+        name="agent",
+        model=model,
+        include_contents=include,
+        static_instruction="sys" if case == "static_instruction" else None,
+        instruction="dyn" if case == "static_instruction" else "",
+        before_agent_callback=(
+            _greeting if case == "before_agent_callback" else None
+        ),
+        before_model_callback=(
+            _inject_content if case == "before_model_callback" else None
+        ),
+    )
+
+  run_config = (
+      RunConfig(model_input_context=[types.UserContent("ctx")])
+      if case == "model_input_context"
+      else None
+  )
+  runner = Runner(
+      app_name=TEST_APP_ID,
+      agent=agent,
+      session_service=ss,
+      auto_create_session=case != "session_state",
+  )
+  events = [
+      e
+      async for e in runner.run_async(
+          user_id=TEST_USER_ID,
+          session_id=TEST_SESSION_ID,
+          new_message=None,
+          state_delta={"k": "v"} if case == "state_delta" else None,
+          run_config=run_config,
+      )
+  ]
+  assert events
+  if case not in ("before_agent_callback", "custom_llm_subclass"):
+    assert len(model.requests) == 1
+
+
+@pytest.mark.parametrize("partial_rewind", [False, True])
+async def test_run_async_with_history_and_no_new_message_succeeds(
+    partial_rewind: bool,
+):
+  """Root LlmAgent runs over active session history without new_message."""
+  ss = InMemorySessionService()
+  session = await _create_session_with_history(ss)
+  if partial_rewind:
+    await ss.append_event(
+        session=session,
+        event=Event(
+            timestamp=2.0,
+            invocation_id="inv2",
+            author="user",
+            content=types.UserContent("rewound turn"),
+        ),
+    )
+    await ss.append_event(
+        session=session,
+        event=Event(
+            timestamp=3.0,
+            invocation_id="inv3",
+            author="user",
+            actions=EventActions(rewind_before_invocation_id="inv2"),
+        ),
+    )
+
+  model = testing_utils.MockModel.create(responses=["ok"])
+  runner = Runner(
+      app=App(name=TEST_APP_ID, root_agent=LlmAgent(name="agent", model=model)),
+      session_service=ss,
+  )
+  spy = AsyncMock(wraps=ss.get_session)
+  ss.get_session = spy
+  session_cfg = GetSessionConfig(num_recent_events=10)
+  events = [
+      e
+      async for e in runner.run_async(
+          user_id=TEST_USER_ID,
+          session_id=TEST_SESSION_ID,
+          new_message=None,
+          run_config=RunConfig(get_session_config=session_cfg),
+      )
+  ]
+
+  assert events and len(model.requests) == 1
+  spy.assert_awaited_once_with(**_SESSION_KWARGS, config=session_cfg)
+  user_texts = [
+      p.text
+      for c in model.requests[0].contents
+      if c.role == "user"
+      for p in c.parts or []
+  ]
+  assert "prev turn" in user_texts
+  assert ("rewound turn" in user_texts) is False
+
+
+@pytest.mark.parametrize("is_resumable", [False, True])
+async def test_run_async_base_agent_with_history_requires_input_or_resume_id(
+    is_resumable: bool,
+):
+  """Non-node BaseAgent with history raises without id and resumes with id."""
+  ss = InMemorySessionService()
+  await _create_session_with_history(ss)
+  app = App(
+      name=TEST_APP_ID,
+      root_agent=MockAgent("base_agent"),
+      resumability_config=ResumabilityConfig(is_resumable=is_resumable),
+  )
+  runner = Runner(app=app, session_service=ss)
+  run_kwargs = dict(
+      user_id=TEST_USER_ID, session_id=TEST_SESSION_ID, new_message=None
+  )
+
+  with pytest.raises(ValueError, match=_MISSING_INPUT_MATCH):
+    async for _ in runner.run_async(**run_kwargs):
+      pass
+
+  if is_resumable:
+    spy = AsyncMock(wraps=ss.get_session)
+    ss.get_session = spy
+    events = [
+        e async for e in runner.run_async(**run_kwargs, invocation_id="inv1")
+    ]
+    assert events and spy.call_count == 1
 
 
 if __name__ == "__main__":

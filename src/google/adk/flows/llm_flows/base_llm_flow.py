@@ -52,6 +52,7 @@ from .core._resume import ResumeAction
 from .core._utils import as_llm_agent as _as_llm_agent
 from .core._utils import copy_http_options
 from .core._utils import require_run_config as _require_run_config
+from .core._utils import supplies_model as _supplies_model
 from .prompt import _dynamic_instructions
 from .prompt import _schema as _output_schema_processor
 from .tools import _agent_tools
@@ -416,10 +417,10 @@ class BaseLlmFlow(ABC):
       Events emitted by the request processors.
     """
     agent = _as_llm_agent(invocation_context)
-    if not hasattr(agent, 'tools') or not hasattr(agent, 'canonical_model'):
+    if not hasattr(agent, 'tools') or not _supplies_model(agent):
       raise TypeError(
-          'Expected agent to have tools and canonical_model attributes,'
-          f' but got {type(agent)}'
+          'Expected agent to have tools and a model, by either the sync or'
+          f' the async accessor, but got {type(agent)}'
       )
 
     # Request defaults; _BasicLlmRequestProcessor merges them onto agent config.

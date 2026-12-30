@@ -189,6 +189,21 @@ class TestCreateRequestInputEvent:
     assert "approved" in schema["properties"]
     assert schema["properties"]["approved"]["type"] == "boolean"
 
+  def test_with_genai_schema_response_schema(self):
+    ri = RequestInput(
+        interrupt_id="id-3",
+        response_schema=types.Schema(
+            type=types.Type.OBJECT,
+            properties={"approved": types.Schema(type=types.Type.BOOLEAN)},
+        ),
+    )
+    event = create_request_input_event(ri)
+    fc = event.content.parts[0].function_call
+    assert fc.args["response_schema"] == {
+        "type": "object",
+        "properties": {"approved": {"type": "boolean"}},
+    }
+
 
 # --- create_request_input_response ---
 

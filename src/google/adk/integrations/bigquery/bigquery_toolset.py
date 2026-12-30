@@ -14,12 +14,8 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
-import functools
-import inspect
 from typing import Any
-from typing import get_type_hints
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from typing_extensions import override
@@ -31,25 +27,10 @@ from . import search_tool
 from ...tools.base_tool import BaseTool
 from ...tools.base_toolset import BaseToolset
 from ...tools.base_toolset import ToolPredicate
+from ...utils._sync_runner import wrap_async as _wrap_async
 from ._bigquery_tool import BigQueryTool
 from .bigquery_credentials import BigQueryCredentialsConfig
 from .config import BigQueryToolConfig
-
-
-@functools.lru_cache(maxsize=None)
-def _wrap_async(func: Callable[..., Any]) -> Callable[..., Any]:
-  """Wraps a sync tool function in an async adapter running it in a thread."""
-  if inspect.iscoroutinefunction(func):
-    return func
-
-  @functools.wraps(func)
-  async def async_adapter(*args: Any, **kwargs: Any) -> Any:
-    return await asyncio.to_thread(func, *args, **kwargs)
-
-  # Resolve string annotations in func's globals before FunctionType copies
-  # drop __wrapped__.
-  async_adapter.__annotations__ = get_type_hints(func)
-  return async_adapter
 
 
 class BigQueryToolset(BaseToolset):

@@ -48,10 +48,10 @@ from .tracing import tracer
 if TYPE_CHECKING:
   from opentelemetry.util.types import AttributeValue
 
+  from . import _instrumentation  # pylint: disable=g-import-not-at-top
   from ..agents.base_agent import BaseAgent
   from ..events.event import Event
   from ..workflow._workflow import Workflow
-  from ._instrumentation import _WorkflowScope  # pylint: disable=g-import-not-at-top
 
 # Span/metric attribute flagging that an `invoke_workflow` span is nested
 # within another workflow. Only emitted for nested workflows; the root
@@ -69,7 +69,7 @@ class TelemetryContext:
   _associated_event_ids: list[str] = field(default_factory=list)
   """Event IDs added to the event queue within a given node."""
 
-  _entrypoint_scope: _WorkflowScope | None = None
+  _entrypoint_scope: _instrumentation.WorkflowScope | None = None
   """The scope of the span the runner opened for the workflow started under
   this context, which runs in it rather than opening a span of its own. Set
   only on the runner's root context, when it was entered at that workflow (see
@@ -292,7 +292,7 @@ def _use_invoke_workflow_span(
       f"invoke_workflow {workflow_name}" if workflow_name else "invoke_workflow"
   )
 
-  scope = _instrumentation._WorkflowScope(
+  scope = _instrumentation.WorkflowScope(
       root_agent_name=(
           enclosing.root_agent_name if enclosing else workflow_name
       ),

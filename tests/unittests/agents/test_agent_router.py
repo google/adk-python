@@ -22,7 +22,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.apps.app import ResumabilityConfig
-from google.adk.events._abort_events import _build_abort_events
+from google.adk.events._abort_events import build_abort_events
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
@@ -534,7 +534,7 @@ def test_find_agent_to_run_skips_synthetic_abort_function_response_when_resumabl
           ],
       ),
   )
-  abort_events = _build_abort_events(
+  abort_events = build_abort_events(
       [call_event],
       invocation_id="inv1",
       root_agent_name="root_agent",
@@ -564,7 +564,7 @@ def test_find_agent_to_run_skips_root_authored_abort_event():
           role="model", parts=[types.Part(text="Sub response")]
       ),
   )
-  abort_events = _build_abort_events(
+  abort_events = build_abort_events(
       [reply_event],
       invocation_id="inv1",
       root_agent_name="root_agent",
@@ -698,7 +698,7 @@ def test_find_agent_to_run_skips_aborted_call_when_user_response_appended():
           ],
       ),
   )
-  abort_events = _build_abort_events(
+  abort_events = build_abort_events(
       [call_event],
       invocation_id="inv1",
       root_agent_name="root_agent",

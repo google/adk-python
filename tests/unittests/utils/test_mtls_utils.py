@@ -18,6 +18,7 @@ import os
 import ssl
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from google.adk.utils import _mtls_utils
 from google.auth import exceptions as ga_exceptions
@@ -174,6 +175,53 @@ class TestMtlsUtils:
     )
     assert endpoint == _MTLS_TEMPLATE.format(location=_LOCATION)
     mock_use_client_cert.assert_called_once()
+
+  def test_get_api_endpoint_refuses_a_location_that_hijacks_the_host(self):
+    """A fragment marker in the location ends the authority early."""
+    hijack = "x.attacker.example#"
+    hijacked_url = "https://" + _DEFAULT_TEMPLATE.format(location=hijack)
+    assert urlsplit(hijacked_url).hostname == "service.x.attacker.example"
+
+    with pytest.raises(ValueError, match="Invalid location"):
+      _mtls_utils.get_api_endpoint(hijack, _DEFAULT_TEMPLATE, _MTLS_TEMPLATE)
+
+  @pytest.mark.parametrize(
+      "bad_location",
+      [
+          "x.attacker.example?",
+          "x@attacker.example",
+          "x/../y",
+          "x\\attacker.example",
+          "us-central1:8080",
+          "us-central1\n",
+          "us central1",
+          "us.central1",
+          "-us",
+          "us-",
+          "-",
+          "a" * 64,
+      ],
+  )
+  def test_get_api_endpoint_rejects_location_outside_a_dns_label(
+      self, bad_location
+  ):
+    with pytest.raises(ValueError, match="Invalid location"):
+      _mtls_utils.get_api_endpoint(
+          bad_location, _DEFAULT_TEMPLATE, _MTLS_TEMPLATE
+      )
+
+  @pytest.mark.parametrize(
+      "location", ["", "g", "us", "us-central1", "US-CENTRAL1", "a" * 63]
+  )
+  @patch.object(_mtls_utils, "use_client_cert_effective", autospec=True)
+  @patch.dict("os.environ", {"GOOGLE_API_USE_MTLS_ENDPOINT": "never"})
+  def test_get_api_endpoint_accepts_plain_locations(
+      self, mock_use_client_cert, location
+  ):
+    endpoint = _mtls_utils.get_api_endpoint(
+        location, _DEFAULT_TEMPLATE, _MTLS_TEMPLATE
+    )
+    assert endpoint == _DEFAULT_TEMPLATE.format(location=location)
 
   @pytest.mark.parametrize(
       "url, expected",

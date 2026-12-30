@@ -28,6 +28,7 @@ from typing_extensions import Self
 
 from ...events.event import Event
 from ..converters._file_uri_policy import FileUriPolicy
+from ..converters._user_parts import to_user_parts
 from ..converters.event_converter import AdkEventToA2AEventsConverter
 from ..converters.event_converter import convert_event_to_a2a_events as legacy_convert_event_to_a2a_events
 from ..converters.from_adk_event import AdkEventToA2AEventsConverter as AdkEventToA2AEventsConverterImpl
@@ -38,6 +39,7 @@ from ..converters.part_converter import convert_genai_part_to_a2a_part
 from ..converters.part_converter import GenAIPartToA2APartConverter
 from ..converters.part_converter import make_a2a_part_converter
 from ..converters.request_converter import A2ARequestToAgentRunRequestConverter
+from ..converters.request_converter import AgentRunRequest
 from ..converters.request_converter import convert_a2a_request_to_agent_run_request
 from .executor_context import ExecutorContext
 
@@ -132,3 +134,13 @@ class A2aAgentExecutorConfig(BaseModel):
     if self.file_uri_policy is not None:
       return make_a2a_part_converter(self.file_uri_policy)
     return self.a2a_part_converter
+
+  def _convert_request(self, context: RequestContext) -> AgentRunRequest:
+    """Runs ``request_converter`` and keeps only parts a caller may send."""
+    run_request = self.request_converter(
+        context, self._effective_a2a_part_converter()
+    )
+    message = run_request.new_message
+    if message is not None and message.parts:
+      message.parts = to_user_parts(message.parts)
+    return run_request

@@ -732,3 +732,285 @@ def test_relayed_content_is_not_copied_a_second_time():
   copy.assert_called_once_with(
       user_event.content, strip_client_function_call_ids=True
   )
+
+
+async def _run_current_turn(
+    events: list[Event],
+    *,
+    agent_name: str = "agent_b",
+    isolation_scope: str | None = None,
+    user_content: str | None = None,
+) -> list[types.Content]:
+  agent = Agent(
+      model="gemini-2.5-flash", name=agent_name, include_contents="none"
+  )
+  llm_request = LlmRequest(model="gemini-2.5-flash")
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent, user_content=user_content
+  )
+  if isolation_scope is not None:
+    invocation_context.isolation_scope = isolation_scope
+  invocation_context.session.events = events
+  async for _ in request_processor.run_async(invocation_context, llm_request):
+    pass
+  return llm_request.contents
+
+
+@pytest.mark.parametrize(
+    "other_agent_parts",
+    [
+        [types.Part(text="", thought_signature=b"opaque-signature")],
+        [types.Part(text="   ")],
+    ],
+    ids=[
+        "empty_text_with_thought_signature",
+        "whitespace_only_text",
+    ],
+)
+async def test_include_contents_none_skips_non_relayable_other_agent_reply(
+    other_agent_parts: list[types.Part],
+):
+  """include_contents='none' skips non-relayable peer events and keeps user input."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Summarise the Q3 numbers."),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_a",
+          content=types.Content(role="model", parts=other_agent_parts),
+      ),
+  ]
+
+  assert await _run_current_turn(events) == [
+      types.UserContent("Summarise the Q3 numbers.")
+  ]
+
+
+async def test_include_contents_none_skips_signature_only_reply_to_earlier_agent():
+  """Skips a trailing signature-only peer reply and anchors on the earlier agent."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Summarise the Q3 numbers."),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_a",
+          content=types.ModelContent("Revenue rose 12%."),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_c",
+          content=types.ModelContent(
+              [types.Part(text="", thought_signature=b"opaque-sig")]
+          ),
+      ),
+  ]
+
+  assert await _run_current_turn(events) == [
+      types.Content(
+          role="user",
+          parts=[
+              testing_utils.other_agent_preamble_part(),
+              testing_utils.other_agent_part(
+                  "[agent_a] said:", "Revenue rose 12%."
+              ),
+          ],
+      )
+  ]
+
+
+async def test_include_contents_none_mid_turn_tool_skips_signature_only_peer():
+  """Mid-turn tool calls still anchor on user when a peer emitted only a signature."""
+  fc = types.FunctionCall(id="call_1", name="fetch_q3", args={})
+  fr = types.FunctionResponse(
+      id="call_1", name="fetch_q3", response={"rev": 100}
+  )
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Summarise the Q3 numbers."),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_a",
+          content=types.ModelContent(
+              [types.Part(text="", thought_signature=b"opaque-sig")]
+          ),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          content=types.ModelContent([types.Part(function_call=fc)]),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent([types.Part(function_response=fr)]),
+      ),
+  ]
+
+  result = await _run_current_turn(events)
+
+  assert [c.role for c in result] == ["user", "model", "user"]
+  assert result[0] == types.UserContent("Summarise the Q3 numbers.")
+  assert result[1].parts[0].function_call == fc
+  assert result[2].parts[0].function_response == fr
+
+
+async def test_include_contents_none_preserves_own_thought_signature():
+  """The producing agent still receives its own thought_signature back verbatim."""
+  sig_part = types.Part(text="", thought_signature=b"opaque-sig")
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Summarise the Q3 numbers."),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_a",
+          content=types.ModelContent([sig_part]),
+      ),
+  ]
+
+  assert await _run_current_turn(events, agent_name="agent_a") == [
+      types.UserContent("Summarise the Q3 numbers."),
+      types.ModelContent([sig_part]),
+  ]
+
+
+async def test_include_contents_none_anchors_on_other_agent_transcription():
+  """A peer event carrying output_transcription still anchors the current turn."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Earlier turn"),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_a",
+          output_transcription=types.Transcription(text="Spoken handoff."),
+      ),
+  ]
+
+  assert await _run_current_turn(events) == [
+      types.Content(
+          role="user",
+          parts=[
+              testing_utils.other_agent_preamble_part(),
+              testing_utils.other_agent_part(
+                  "[agent_a] said:", "Spoken handoff."
+              ),
+          ],
+      )
+  ]
+
+
+async def test_include_contents_none_scoped_agent_uses_fallback_turn_start():
+  """When no earlier relayable start exists, a signature-only peer event still triggers _get_contents so scoped user_content is preserved."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="agent_a",
+          isolation_scope="task_1",
+          content=types.ModelContent(
+              [types.Part(text="", thought_signature=b"opaque-sig")]
+          ),
+      ),
+  ]
+
+  result = await _run_current_turn(
+      events, isolation_scope="task_1", user_content="Summarise the Q3 numbers."
+  )
+
+  assert result == [
+      types.Content(
+          role="user", parts=[types.Part(text="Summarise the Q3 numbers.")]
+      )
+  ]
+
+
+async def test_include_contents_none_scoped_agent_prefers_earlier_relayable_start():
+  """A scoped agent skips a trailing signature-only peer event when an earlier relayable event exists, while keeping user_content."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="agent_a",
+          isolation_scope="task_1",
+          content=types.ModelContent("Revenue rose 12%."),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_c",
+          isolation_scope="task_1",
+          content=types.ModelContent(
+              [types.Part(text="", thought_signature=b"opaque-sig")]
+          ),
+      ),
+  ]
+
+  result = await _run_current_turn(
+      events, isolation_scope="task_1", user_content="Summarise the Q3 numbers."
+  )
+
+  assert result == [
+      types.Content(
+          role="user", parts=[types.Part(text="Summarise the Q3 numbers.")]
+      ),
+      types.Content(
+          role="user",
+          parts=[
+              testing_utils.other_agent_preamble_part(),
+              testing_utils.other_agent_part(
+                  "[agent_a] said:", "Revenue rose 12%."
+              ),
+          ],
+      ),
+  ]
+
+
+def test_has_relayable_other_agent_content_handles_transcriptions_and_compaction():
+  """Non-content peer events are relayable for compaction and non-whitespace transcriptions."""
+  from google.adk.events.event_actions import EventActions
+  from google.adk.events.event_actions import EventCompaction
+
+  assert (
+      _contents._has_relayable_other_agent_content(  # pylint: disable=protected-access
+          Event(
+              author="agent_a",
+              output_transcription=types.Transcription(text="spoken reply"),
+          )
+      )
+      is True
+  )
+  assert (
+      _contents._has_relayable_other_agent_content(  # pylint: disable=protected-access
+          Event(
+              author="agent_a",
+              output_transcription=types.Transcription(text="   "),
+          )
+      )
+      is False
+  )
+  assert (
+      _contents._has_relayable_other_agent_content(  # pylint: disable=protected-access
+          Event(
+              author="agent_a",
+              actions=EventActions(
+                  compaction=EventCompaction(
+                      start_timestamp=0.0,
+                      end_timestamp=1.0,
+                      compacted_content=types.ModelContent("summary"),
+                  )
+              ),
+          )
+      )
+      is True
+  )

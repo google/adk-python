@@ -15,13 +15,15 @@
 """Model Armor guardrail plugin.
 
 Screens user input, model output, and tool output with Google Cloud Model Armor
-in both unary (``run_async``) and live (``run_live``) modes, through the
-ordinary ``before_model_callback``, ``after_model_callback``, and
+in unary, SSE streaming (``run_async``), and live (``run_live``) modes, through
+the ordinary ``before_model_callback``, ``after_model_callback``, and
 ``after_tool_callback`` seams.
 
 - input reaches ``before_model_callback`` as request content.
-- output reaches ``after_model_callback`` as content parts in unary mode, and
-  as an output transcription in live mode.
+- output reaches ``after_model_callback`` as content parts in unary and SSE
+  modes, and as an output transcription in live mode. Partial SSE chunks lose
+  their visible text and grounding metadata, so only the aggregated response is
+  screened and shown.
 - tool output reaches ``after_tool_callback`` as the tool result.
 """
 
@@ -144,6 +146,14 @@ class ModelArmorPlugin(BasePlugin):
       return None
 
     text = _extract_response_text(llm_response)
+    if llm_response.partial and not (
+        llm_response.output_transcription
+        and llm_response.output_transcription.text
+    ):
+      if text or llm_response.grounding_metadata:
+        return _without_text_and_grounding(llm_response)
+      return None
+
     if not text:
       return None
 
@@ -403,6 +413,20 @@ def _content_text(content: types.Content | None) -> str | None:
   if not texts:
     return None
   return '\n'.join(texts)
+
+
+def _without_text_and_grounding(llm_response: LlmResponse) -> LlmResponse:
+  """Returns a copy of ``llm_response`` without visible text or grounding."""
+  content = llm_response.content or types.Content()
+  kept = [
+      part
+      for part in content.parts or []
+      if not (part.text and not part.thought)
+  ]
+  new_content = content.model_copy(update={'parts': kept}) if kept else None
+  return llm_response.model_copy(
+      update={'content': new_content, 'grounding_metadata': None}
+  )
 
 
 def _replace_text_parts(content: types.Content, text: str) -> None:

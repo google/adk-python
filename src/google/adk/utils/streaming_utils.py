@@ -156,6 +156,16 @@ def _set_value_by_json_path(
     current[last_part] = value
 
 
+def _empty_container_from_path(
+    json_path: str,
+) -> tuple[str, list[Any] | dict[str, Any]] | None:
+  if json_path.endswith('[]'):
+    return json_path[:-2], []
+  if json_path.endswith('{}'):
+    return json_path[:-2], {}
+  return None
+
+
 class _ActiveFunctionCall:
   """State tracker for an in-flight streaming function call."""
 
@@ -183,6 +193,7 @@ class StreamingResponseAggregator:
     )
     self._grounding_metadata: types.GroundingMetadata | None = None
     self._citation_metadata: types.CitationMetadata | None = None
+    self._url_context_metadata: types.UrlContextMetadata | None = None
     self._response: types.GenerateContentResponse | None = None
 
     # For progressive SSE streaming mode: accumulate parts in order
@@ -253,8 +264,7 @@ class StreamingResponseAggregator:
   ) -> tuple[Any, bool]:
     """Extract a non-string value from a partial argument.
 
-    Partial arguments without a populated value field (such as empty containers)
-    return has_value=False and are dropped from aggregation.
+    Partial arguments without a populated value field return has_value=False.
 
     Args:
       partial_arg: The partial argument object
@@ -359,6 +369,17 @@ class StreamingResponseAggregator:
         # A scalar replaces anything buffered for this path.
         state.arg_chunks.pop(json_path, None)
         self._set_value_by_json_path(json_path, value)
+      elif (container := _empty_container_from_path(json_path)) is not None:
+        container_path, empty_container = container
+        parsed_path = _parse_json_path(container_path)
+        if parsed_path:
+          existing_value, found = _get_value_by_json_path(
+              state.args, parsed_path
+          )
+          if not found or (
+              existing_value is None and isinstance(parsed_path[-1], int)
+          ):
+            _set_value_by_json_path(state.args, parsed_path, empty_container)
 
     # Check if function call is complete.
     # Vertex omits will_continue on a closing continuation chunk (or sends
@@ -452,6 +473,8 @@ class StreamingResponseAggregator:
       self._grounding_metadata = llm_response.grounding_metadata
     if llm_response.citation_metadata:
       self._citation_metadata = llm_response.citation_metadata
+    if llm_response.url_context_metadata:
+      self._url_context_metadata = llm_response.url_context_metadata
 
     # ========== Progressive SSE Streaming (new feature) ==========
     # Save finish_reason for final aggregation
@@ -527,6 +550,7 @@ class StreamingResponseAggregator:
           usage_metadata=llm_response.usage_metadata,
           grounding_metadata=llm_response.grounding_metadata,
           citation_metadata=llm_response.citation_metadata,
+          url_context_metadata=self._url_context_metadata,
           finish_reason=llm_response.finish_reason,
           model_version=llm_response.model_version,
       )
@@ -598,6 +622,7 @@ class StreamingResponseAggregator:
           content=content,
           grounding_metadata=self._grounding_metadata,
           citation_metadata=self._citation_metadata,
+          url_context_metadata=self._url_context_metadata,
           error_code=error_code,
           error_message=error_message,
           usage_metadata=self._usage_metadata,
@@ -619,6 +644,7 @@ class StreamingResponseAggregator:
         content=content,
         grounding_metadata=self._grounding_metadata,
         citation_metadata=self._citation_metadata,
+        url_context_metadata=self._url_context_metadata,
         error_code=error_code,
         error_message=error_message,
         usage_metadata=self._usage_metadata,
@@ -903,11 +929,9 @@ class _JsonPathTracker:
   def _create_partial_arg(self, path: str, val: Any) -> types.PartialArg:
     """Creates a PartialArg for a leaf value.
 
-    PartialArg only supports scalar values (string, number, bool, null) and
-    cannot represent empty containers ({}, []). Empty containers fall through
-    to a PartialArg with only json_path set, which downstream aggregators drop
-    because no value field is populated and a valueless leaf cannot distinguish
-    an empty dict from an empty list.
+    PartialArg only carries scalar fields (string, number, bool, null). This
+    tracker emits bare json_path entries without [] or {} container suffixes
+    for empty containers, which downstream aggregators drop.
 
     Args:
       path: JSONPath for this argument.

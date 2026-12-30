@@ -14,9 +14,9 @@
 
 from google.adk.tools._gemini_schema_util import _dereference_schema
 from google.adk.tools._gemini_schema_util import _resolve_json_pointer
-from google.adk.tools._gemini_schema_util import _sanitize_schema_formats_for_gemini
 from google.adk.tools._gemini_schema_util import _to_gemini_schema
 from google.adk.tools._gemini_schema_util import _to_snake_case
+from google.adk.tools._gemini_schema_util import sanitize_schema_formats_for_gemini
 from google.genai.types import Schema
 from google.genai.types import Type
 import pytest
@@ -250,7 +250,7 @@ class TestToGeminiSchema:
             {"type": "null"},
         ],
     }
-    sanitized = _sanitize_schema_formats_for_gemini(schema)
+    sanitized = sanitize_schema_formats_for_gemini(schema)
     assert "one_of" not in sanitized
     assert sanitized["any_of"] == [{"type": "string"}, {"type": "null"}]
 
@@ -259,7 +259,7 @@ class TestToGeminiSchema:
         "anyOf": [{"type": "boolean"}],
         "oneOf": [{"type": "string"}],
     }
-    sanitized = _sanitize_schema_formats_for_gemini(schema)
+    sanitized = sanitize_schema_formats_for_gemini(schema)
     assert sanitized["any_of"] == [{"type": "boolean"}, {"type": "string"}]
 
   def test_sanitize_schema_formats_for_gemini_one_of_before_any_of(self):
@@ -267,7 +267,7 @@ class TestToGeminiSchema:
         "oneOf": [{"type": "string"}],
         "anyOf": [{"type": "boolean"}],
     }
-    sanitized = _sanitize_schema_formats_for_gemini(schema)
+    sanitized = sanitize_schema_formats_for_gemini(schema)
     assert sanitized["any_of"] == [{"type": "string"}, {"type": "boolean"}]
 
   def test_to_gemini_schema_enum(self):
@@ -675,7 +675,7 @@ class TestToGeminiSchema:
             "discard_me_too"
         ),  # Another unsupported top-level key
     }
-    sanitized = _sanitize_schema_formats_for_gemini(schema)
+    sanitized = sanitize_schema_formats_for_gemini(schema)
 
     # Check description is preserved
     assert sanitized["description"] == "Test schema"
@@ -729,7 +729,7 @@ class TestToGeminiSchema:
             "nullable_field": {"type": ["string", "null"], "format": "uuid"}
         },
     }
-    sanitized_list_type = _sanitize_schema_formats_for_gemini(
+    sanitized_list_type = sanitize_schema_formats_for_gemini(
         schema_with_list_type
     )
     # format should be removed because 'uuid' is not supported for string
@@ -749,7 +749,7 @@ class TestToGeminiSchema:
         },
     }
 
-    sanitized = _sanitize_schema_formats_for_gemini(schema)
+    sanitized = sanitize_schema_formats_for_gemini(schema)
 
     assert sanitized["properties"]["required"] == ["sql"]
     assert sanitized["properties"]["sql"]["type"] == "string"
@@ -777,7 +777,7 @@ class TestToGeminiSchema:
         "title": "list_alerts_by_caseArguments",
         "type": "object",
     }
-    openapi_schema = _sanitize_schema_formats_for_gemini(openapi_schema)
+    openapi_schema = sanitize_schema_formats_for_gemini(openapi_schema)
     assert openapi_schema == {
         "properties": {
             "case_id": {

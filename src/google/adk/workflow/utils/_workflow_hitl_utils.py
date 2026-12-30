@@ -23,8 +23,6 @@ from typing import TYPE_CHECKING
 
 from google.genai import types
 
-from ...auth._auth_resume import find_requested_auth_configs
-from ...auth._auth_resume import store_auth_response
 from ...auth.auth_credential import AuthCredential
 from ...auth.auth_credential import AuthCredentialTypes as _AuthCredentialTypes
 from ...auth.auth_credential import OAuth2Auth
@@ -34,6 +32,7 @@ from ...events.request_input import RequestInput
 from ...tools.tool_confirmation import ToolConfirmation
 from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+from ...utils._function_call_names import WORKFLOW_AUTH_INTERRUPT_PREFIX
 from ...utils._schema_utils import schema_to_json_schema
 from .._errors import WorkflowDataError
 
@@ -43,8 +42,6 @@ if TYPE_CHECKING:
   from ...auth.auth_tool import AuthToolArguments
   from ...sessions.state import State
 
-_AUTH_INTERRUPT_PREFIX = 'wf_auth:'
-
 
 def confirmation_interrupt_id(node_path: str) -> str:
   """Returns the interrupt id of a node run's confirmation request."""
@@ -53,15 +50,14 @@ def confirmation_interrupt_id(node_path: str) -> str:
 
 def auth_interrupt_id(node_path: str) -> str:
   """Returns the interrupt id of a node run's auth request."""
-  return f'{_AUTH_INTERRUPT_PREFIX}{node_path}'
+  return f'{WORKFLOW_AUTH_INTERRUPT_PREFIX}{node_path}'
 
 
 def parse_tool_confirmation(response: Any) -> ToolConfirmation:
   """Parses the user's answer to a tool or node confirmation request.
 
-  Resume validation against the `ToolConfirmation` schema yields a dict in
-  which the fields the user left out are None, so those are dropped to fall
-  back to the model defaults.
+  Fields that are None, such as explicit nulls or legacy payloads, are
+  dropped to fall back to the model defaults.
   """
   if isinstance(response, ToolConfirmation):
     return response
@@ -198,8 +194,8 @@ def create_auth_request_event(
   Returns:
     An Event containing an ``adk_request_credential`` function call.
   """
-  from ...auth._auth_resume import _oauth_credential_key
-  from ...auth._auth_resume import _oauth_state_key
+  from ...auth._auth_resume import oauth_credential_key
+  from ...auth._auth_resume import oauth_state_key
   from ...auth.auth_handler import AuthHandler
   from ...auth.auth_tool import AuthToolArguments
 
@@ -208,9 +204,9 @@ def create_auth_request_event(
   generated_credential = auth_request.exchanged_auth_credential
   if generated_credential and generated_credential.oauth2:
     if generated_credential.oauth2.state:
-      state[_oauth_state_key(interrupt_id)] = generated_credential.oauth2.state
+      state[oauth_state_key(interrupt_id)] = generated_credential.oauth2.state
     if generated_credential.oauth2.code_verifier:
-      state[_oauth_credential_key(interrupt_id)] = AuthCredential(
+      state[oauth_credential_key(interrupt_id)] = AuthCredential(
           auth_type=generated_credential.auth_type,
           oauth2=OAuth2Auth(
               code_verifier=generated_credential.oauth2.code_verifier,
@@ -264,8 +260,13 @@ def find_workflow_auth_request_config(
     The matching ``AuthToolArguments``, or ``None`` if no matching request was
     found.
   """
-  if interrupt_id.startswith(_AUTH_INTERRUPT_PREFIX):
-    expected_node_path = interrupt_id.removeprefix(_AUTH_INTERRUPT_PREFIX)
+  # Deferred so loading the workflow scheduler skips the OAuth stack.
+  from ...auth._auth_resume import find_requested_auth_configs
+
+  if interrupt_id.startswith(WORKFLOW_AUTH_INTERRUPT_PREFIX):
+    expected_node_path = interrupt_id.removeprefix(
+        WORKFLOW_AUTH_INTERRUPT_PREFIX
+    )
     candidate_events = [
         event
         for event in events
@@ -288,6 +289,7 @@ async def process_auth_resume(
     interrupt_id: str,
     *,
     events: Sequence[Event],
+    skip_if_exchangeable: bool = False,
 ) -> None:
   """Stores credentials from an auth resume response into session state.
 
@@ -314,11 +316,16 @@ async def process_auth_resume(
     interrupt_id: The interrupt ID of the auth request being resumed.
     events: Session events used to look up the server-authored OAuth state for
       ``interrupt_id``.
+    skip_if_exchangeable: When True, skip re-storing exchangeable one-time
+      OAuth2 codes while still repopulating non-exchangeable credentials.
 
   Raises:
     WorkflowDataError: If the response is malformed or does not carry back the
       OAuth state that was generated for this auth request.
   """
+  # Deferred so loading the workflow scheduler skips the OAuth stack.
+  from ...auth._auth_resume import store_auth_response
+
   live_events = get_active_events(list(events))
   requested_args = find_workflow_auth_request_config(live_events, interrupt_id)
   expected_oauth_state: str | None = None
@@ -338,6 +345,7 @@ async def process_auth_resume(
       state=state,
       interrupt_id=interrupt_id,
       expected_oauth_state=expected_oauth_state,
+      skip_if_exchangeable=skip_if_exchangeable,
   )
   if stored is None:
     raise WorkflowDataError(

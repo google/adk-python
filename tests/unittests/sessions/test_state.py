@@ -204,6 +204,73 @@ def test_a_recorded_container_that_loses_its_json_form_is_withdrawn():
   assert not delta
 
 
+def test_a_container_restored_to_json_data_is_tracked_again():
+  """A held container that becomes JSON data again records its final value."""
+  state, _, delta = _state_with(config={})
+
+  config = state['config']
+  config['temporary'] = datetime.datetime(2026, 1, 1)
+  assert not state.has_delta()
+
+  config.clear()
+  config['enabled'] = True
+
+  assert state.has_delta()
+  assert delta == {'config': {'enabled': True}}
+
+
+def test_a_container_restored_to_its_original_value_records_nothing():
+  state, _, delta = _state_with(config={})
+
+  config = state['config']
+  config['temporary'] = datetime.datetime(2026, 1, 1)
+  assert not state.has_delta()
+
+  del config['temporary']
+
+  assert not state.has_delta()
+  assert not delta
+
+
+@pytest.mark.parametrize(
+    ('committed', 'expected_delta'),
+    [(False, {'configs': {'a': 1, 'b': 2}}), (True, {})],
+    ids=['pending', 'committed'],
+)
+def test_a_withdrawn_container_restored_to_json_data_is_recorded_again(
+    committed, expected_delta
+):
+  """Only a write still pending when it was withdrawn is recorded again."""
+  state, _, delta = _state_with(configs={'a': 1})
+
+  state['configs']['b'] = 2
+  assert state.has_delta()
+  if committed:
+    delta.clear()
+  state['configs']['proto'] = duration_pb2.Duration(seconds=3)
+  assert not state.has_delta()
+  assert not delta
+
+  del state['configs']['proto']
+
+  assert state.has_delta() == bool(expected_delta)
+  assert delta == expected_delta
+
+
+def test_a_list_restored_to_json_data_is_tracked_again():
+  state, _, delta = _state_with(tags=['a'])
+
+  tags = state['tags']
+  tags.append(datetime.datetime(2026, 1, 1))
+  assert not state.has_delta()
+
+  tags.pop()
+  tags.append('b')
+
+  assert state.has_delta()
+  assert delta == {'tags': ['a', 'b']}
+
+
 def test_an_assigned_container_is_not_withdrawn():
   """Only a container the state recorded on its own is taken back."""
   state, _, delta = _state_with()
@@ -215,6 +282,19 @@ def test_an_assigned_container_is_not_withdrawn():
 
   assert state.has_delta()
   assert list(delta) == ['configs']
+
+
+def test_a_post_flush_delete_from_an_assigned_non_json_dict_is_recorded():
+  state, _, delta = _state_with()
+  state['configs'] = {'a': 1}
+  state['configs']['t'] = (1, 2)
+  assert state.has_delta()
+  delta.clear()
+
+  del state['configs']['t']
+
+  assert state.has_delta()
+  assert delta == {'configs': {'a': 1}}
 
 
 @pytest.mark.parametrize(
@@ -329,3 +409,114 @@ def test_assigning_a_key_is_still_validated_against_the_schema():
     state['user_id'] = 12345
   with pytest.raises(StateSchemaError):
     state['unknown_field'] = 'bad'
+
+
+def test_superseded_write_by_another_state_is_visible_and_dropped_from_delta():
+  """A newer write to the shared session dict supersedes an older delta."""
+  session_state: dict[str, Any] = {}
+  parent_delta: dict[str, Any] = {}
+  parent = State(value=session_state, delta=parent_delta)
+  child = State(value=session_state, delta={})
+
+  parent['appointment_time'] = '10:00'
+  parent['other'] = 'keep'
+  child['appointment_time'] = '14:00'
+  parent._drop_superseded_deltas({'appointment_time', 'other'})
+
+  assert parent.to_dict() == {'appointment_time': '14:00', 'other': 'keep'}
+  assert parent['appointment_time'] == '14:00'
+  assert parent.get('appointment_time') == '14:00'
+  assert parent.has_delta()
+  assert parent_delta == {'other': 'keep'}
+
+
+def test_parent_reassigning_after_child_update_takes_precedence():
+  """Writing a key again after a child update records the newer value."""
+  session_state: dict[str, Any] = {}
+  parent_delta: dict[str, Any] = {}
+  parent = State(value=session_state, delta=parent_delta)
+  child = State(value=session_state, delta={})
+
+  parent['appointment_time'] = '10:00'
+  child['appointment_time'] = '14:00'
+  parent['appointment_time'] = '16:00'
+  parent._drop_superseded_deltas({'appointment_time'})
+
+  assert parent['appointment_time'] == '16:00'
+  assert parent_delta == {'appointment_time': '16:00'}
+  assert session_state == {'appointment_time': '16:00'}
+
+
+@pytest.mark.parametrize('in_place', [False, True], ids=['replace', 'in_place'])
+@pytest.mark.parametrize(
+    'before_child',
+    [
+        'recorded_nested',
+        'read_only',
+        'unrecorded_nested',
+        'assigned_then_cleared',
+    ],
+)
+def test_superseded_nested_write_is_dropped_from_delta(
+    before_child: str, in_place: bool
+):
+  """Replacing or mutating a container updates stale deltas and snapshots."""
+  parent, session_state, parent_delta = _state_with(items=['a'], other=['x'])
+  child = State(value=session_state, delta={})
+
+  if before_child == 'recorded_nested':
+    held = parent['items']
+    held.append('b')
+    assert parent.has_delta()
+  elif before_child == 'read_only':
+    held = parent['items']
+  elif before_child == 'unrecorded_nested':
+    held = parent['items']
+    held.append('b')
+  else:
+    parent['items'] = ['a']
+    parent_delta.clear()
+    held = parent['items']
+
+  parent['other'].append('keep')
+  if in_place:
+    child['items'].append('c')
+    assert child.has_delta()
+    parent._drop_superseded_deltas({'items'})
+    if before_child == 'recorded_nested':
+      parent_delta.clear()
+    expected_items = ['a', 'b'] if before_child == 'recorded_nested' else ['a']
+    # Roll back via the held ref before has_delta() so _record_nested_writes()
+    # cannot refresh the snapshot first.
+    held[:] = expected_items
+  else:
+    child['items'] = ['c']
+    parent._drop_superseded_deltas({'items'})
+    assert not parent_delta
+    assert parent['items'] == ['c']
+    # Mutate before calling has_delta() so a stale snapshot cannot be cleared
+    # accidentally by _record_nested_writes() first.
+    parent['items'].append('d')
+    expected_items = ['c', 'd']
+
+  assert parent.has_delta()
+  assert parent_delta == {'items': expected_items, 'other': ['x', 'keep']}
+
+
+def test_initial_pending_delta_not_written_by_state_is_preserved():
+  """A pre-populated delta and its snapshot still override value."""
+  pending_items = ['a']
+  session_state: dict[str, Any] = {'k': 'old', 'items': pending_items}
+  state = State(
+      value=session_state,
+      delta={'k': 'pending', 'items': pending_items},
+  )
+  _ = state['items']
+  state['items'].append('b')
+  session_state['items'] = ['replaced']
+  state._drop_superseded_deltas({'k', 'items'})
+
+  assert state['k'] == 'pending'
+  assert state['items'] == ['a', 'b']
+  assert state.has_delta()
+  assert session_state['items'] == ['a', 'b']

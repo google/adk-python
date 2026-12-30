@@ -1761,11 +1761,9 @@ async def test_run_live_propagates_caller_cancel_during_send_task_teardown(
   async def _receive_then_reconnect(*args, **kwargs):
     del args, kwargs
     if len(model.requests) == 1:
-      # pylint: disable=protected-access
-      sentinel = _live_llm_flow._ReconnectSentinel(
-          mode=_live_llm_flow._ReconnectMode.RESUME
+      sentinel = _live_llm_flow.ReconnectSentinel(
+          mode=_live_llm_flow.ReconnectMode.RESUME
       )
-      # pylint: enable=protected-access
       yield sentinel
 
   flow = _TestBaseLlmFlow()

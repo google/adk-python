@@ -23,6 +23,8 @@ from pydantic import alias_generators
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import model_validator
+from pydantic import StrictBool
 
 from .constants import DEFAULT_LIVE_TIMEOUT_SECONDS
 from .eval_case import Invocation
@@ -111,6 +113,22 @@ inference. This is required for Live API models (e.g., gemini-*-live-*).""",
       description="""Timeout in seconds for waiting for model turn completion in
 live mode.""",
   )
+
+  enable_sse_streaming: StrictBool = Field(
+      default=False,
+      description="""Whether to enable Server-Sent Events (SSE) streaming on
+non-live inference to measure turn time-to-first-response-token (TTFT). Defaults to
+False. Cannot be combined with `use_live=True`.""",
+  )
+
+  @model_validator(mode="after")
+  def _validate_sse_and_live_exclusive(self) -> InferenceConfig:
+    if self.use_live and self.enable_sse_streaming:
+      raise ValueError(
+          "InferenceConfig cannot combine use_live=True with"
+          " enable_sse_streaming=True."
+      )
+    return self
 
 
 class InferenceRequest(BaseModel):

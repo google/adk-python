@@ -68,11 +68,15 @@ except ImportError as e:
   ) from e
 
 from . import _openai_common
+from ...features import FeatureName
+from ...features import is_feature_enabled
 from ...models.base_llm import BaseLlm
 from ...models.llm_request import LlmRequest
 from ...models.llm_response import LlmResponse
 from ...utils import streaming_utils
+from ...utils._schema_utils import append_response_schema_to_description
 from ...utils._schema_utils import enforce_strict_openai_schema
+from ...utils._schema_utils import fenced_tool_names
 from ...utils._schema_utils import lowercase_schema_types
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -473,6 +477,8 @@ def _content_to_response_input_items(
 
 def _function_declaration_to_response_tool(
     function_declaration: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> FunctionToolParam:
   """Converts an ADK FunctionDeclaration to a Responses function tool."""
   if not function_declaration.name:
@@ -496,10 +502,18 @@ def _function_declaration_to_response_tool(
   if required and 'required' not in parameters:
     parameters['required'] = required
 
+  description = function_declaration.description or ''
+  if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+    description = append_response_schema_to_description(
+        description,
+        function_declaration,
+        max_length=_openai_common.MAX_TOOL_DESCRIPTION_LENGTH,
+        fenced=fenced,
+    )
   return FunctionToolParam(
       type='function',
       name=function_declaration.name,
-      description=function_declaration.description or '',
+      description=description,
       parameters=parameters,
       strict=False,
   )
@@ -1213,7 +1227,9 @@ class OpenAIResponsesLlm(BaseLlm):
     if llm_request.previous_interaction_id:
       kwargs['previous_response_id'] = llm_request.previous_interaction_id
 
-    self._apply_config(config, kwargs)
+    self._apply_config(
+        config, kwargs, fenced_names=fenced_tool_names(llm_request)
+    )
     # Reasoning models (o-series, gpt-5.x, gpt-6.x) reject a non-default
     # ``temperature`` / ``top_p`` on the Responses API too. Drop them for the
     # effective model rather than letting the backend 400.
@@ -1253,7 +1269,11 @@ class OpenAIResponsesLlm(BaseLlm):
     return input_items
 
   def _apply_config(
-      self, config: types.GenerateContentConfig, kwargs: dict[str, Any]
+      self,
+      config: types.GenerateContentConfig,
+      kwargs: dict[str, Any],
+      *,
+      fenced_names: frozenset[str] = frozenset(),
   ) -> None:
     if config.temperature is not None:
       kwargs['temperature'] = config.temperature
@@ -1299,7 +1319,10 @@ class OpenAIResponsesLlm(BaseLlm):
         continue
       for function_declaration in tool.function_declarations:
         tools.append(
-            _function_declaration_to_response_tool(function_declaration)
+            _function_declaration_to_response_tool(
+                function_declaration,
+                fenced=function_declaration.name in fenced_names,
+            )
         )
     if tools:
       kwargs['tools'] = tools

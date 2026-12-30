@@ -20,7 +20,7 @@ from typing import Literal
 from google.genai import types
 
 from ..agents.callback_context import CallbackContext
-from ..flows.llm_flows.tools._caller import _as_function_response_part
+from ..flows.llm_flows.tools import _caller
 from ..models.llm_request import _last_non_transient_content
 from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
@@ -47,7 +47,7 @@ _SESSION_UPDATED_KEY = (
 
 def _is_carried_by_the_framework(value: object) -> bool:
   """Returns whether the function response will carry this part itself."""
-  return _as_function_response_part(value) is not None
+  return _caller.as_function_response_part(value) is not None
 
 
 class MultimodalToolResultsPlugin(BasePlugin):

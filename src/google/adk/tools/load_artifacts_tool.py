@@ -23,6 +23,7 @@ import json
 import logging
 import re
 import struct
+from types import MappingProxyType
 from typing import Any
 from typing import Awaitable
 from typing import Callable
@@ -35,6 +36,8 @@ from typing_extensions import TypeAlias
 
 from ..features import FeatureName
 from ..features import is_feature_enabled
+from ..models._transient_user_content import append_tool_content as _append_tool_content
+from ._function_response_utils import find_function_responses as _find_function_responses
 from .base_tool import BaseTool
 
 # Marks an artifact as scoped to the user rather than to a single session.
@@ -73,6 +76,16 @@ _SPREADSHEET_MIME_TYPES = frozenset({
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'application/vnd.ms-excel',
 })
+_XML_PREDEFINED_ENTITIES = MappingProxyType({
+    'amp': '&',
+    'lt': '<',
+    'gt': '>',
+    'quot': '"',
+    'apos': "'",
+})
+_XML_REFERENCE_PATTERN = re.compile(
+    r'&(#x[0-9a-fA-F]+|#[0-9]+|' + '|'.join(_XML_PREDEFINED_ENTITIES) + r');'
+)
 
 if TYPE_CHECKING:
   from ..models.llm_request import LlmRequest
@@ -111,6 +124,28 @@ def _maybe_base64_to_bytes(data: str) -> bytes | None:
       return None
 
 
+def _decode_xml_reference(match: re.Match[str]) -> str:
+  """Decodes one predefined XML entity or numeric character reference."""
+  # Not html.unescape: it applies HTML5 rules, e.g. '&#x80;' becomes U+20AC.
+  reference = match.group(1)
+  if not reference.startswith('#'):
+    return _XML_PREDEFINED_ENTITIES[reference]
+  is_hex = reference.startswith('#x')
+  digits = (reference[2:] if is_hex else reference[1:]).lstrip('0') or '0'
+  # Bounded so a huge decimal string never reaches int(), whatever its limit.
+  if len(digits) > 7:  # Longer than U+10FFFF in either base.
+    return match.group(0)
+  codepoint = int(digits, 16 if is_hex else 10)
+  # Preserve invalid XML character references instead of aborting extraction.
+  if codepoint in (9, 10, 13) or (
+      0x20 <= codepoint <= 0xD7FF
+      or 0xE000 <= codepoint <= 0xFFFD
+      or 0x10000 <= codepoint <= 0x10FFFF
+  ):
+    return chr(codepoint)
+  return match.group(0)
+
+
 def _try_extract_docx_text(data: bytes) -> str | None:
   """Extracts raw text from a DOCX binary."""
   # We use regex instead of standard XML parser to avoid XML bomb vulnerabilities,
@@ -136,10 +171,15 @@ def _try_extract_docx_text(data: bytes) -> str | None:
       t_tag = f'{prefix}:t'
 
       paragraphs = []
-      for p in re.split(rf'<{p_tag}(?:[^>]*)>', xml_content):
-        texts = re.findall(rf'<{t_tag}(?:[^>]*)>([^<]*)</{t_tag}>', p)
+      # Match only the paragraph tag itself, not other tags that share its
+      # prefix (e.g. <w:proofErr>, <w:pPr>, <w:permStart>). Exclude '<' so
+      # unclosed tags cannot cause O(n^2) scanning on untrusted input.
+      for p in re.split(rf'<{p_tag}(?:\s[^<>]*|/)?>', xml_content):
+        texts = re.findall(rf'<{t_tag}(?:\s[^<>]*)?>([^<]*)</{t_tag}>', p)
         if texts:
-          paragraphs.append(''.join(texts))
+          paragraphs.append(
+              _XML_REFERENCE_PATTERN.sub(_decode_xml_reference, ''.join(texts))
+          )
 
       return '\n'.join(paragraphs)
   except (zipfile.BadZipFile, KeyError, struct.error) as e:
@@ -529,106 +569,102 @@ web UI)."""),
 
     # Attach the content of the artifacts if the model requests them.
     # This only adds the content to the model request, instead of the session.
-    if llm_request.contents and llm_request.contents[-1].parts:
-      available_names = set(artifact_names)
-      withheld_names = raw_names - available_names
-      for part in llm_request.contents[-1].parts:
-        function_response = part.function_response
-        if function_response and function_response.name == 'load_artifacts':
-          response = function_response.response or {}
-          raw_artifact_names = response.get('artifact_names', [])
-          if (
-              isinstance(raw_artifact_names, (str, bytes))
-              or not isinstance(raw_artifact_names, Sequence)
-              or not all(isinstance(name, str) for name in raw_artifact_names)
-          ):
-            logger.warning(
-                'Ignoring invalid artifact_names in load_artifacts response.'
+    available_names = set(artifact_names)
+    withheld_names = raw_names - available_names
+    for function_response in _find_function_responses(
+        llm_request, name=self.name
+    ):
+      response = function_response.response or {}
+      raw_artifact_names = response.get('artifact_names', [])
+      if (
+          isinstance(raw_artifact_names, (str, bytes))
+          or not isinstance(raw_artifact_names, Sequence)
+          or not all(isinstance(name, str) for name in raw_artifact_names)
+      ):
+        logger.warning(
+            'Ignoring invalid artifact_names in load_artifacts response.'
+        )
+        continue
+      for requested_name in raw_artifact_names:
+        artifact_name = _resolve_requested_artifact_name(
+            requested_name, available_names
+        )
+        if artifact_name is None:
+          logger.warning(
+              'Artifact "%s" is not available in this session, skipping',
+              requested_name,
+          )
+          continue
+
+        if (
+            self._process_artifact_names is not None
+            and artifact_name not in available_names
+            and artifact_name.startswith(_USER_NAMESPACE_PREFIX)
+        ):
+          artifact_name = artifact_name.removeprefix(_USER_NAMESPACE_PREFIX)
+
+        artifact = await tool_context.load_artifact(artifact_name)
+
+        # A backend may list a user-scoped artifact under its bare name, in
+        # which case the session scope searched above does not hold it. The
+        # retry stays within this user because the name was listed for them,
+        # unless the user-scoped name was explicitly withheld by a callback.
+        user_prefixed_name = f'{_USER_NAMESPACE_PREFIX}{artifact_name}'
+        if (
+            artifact is None
+            and not artifact_name.startswith(_USER_NAMESPACE_PREFIX)
+            and user_prefixed_name not in withheld_names
+        ):
+          artifact_name = user_prefixed_name
+          artifact = await tool_context.load_artifact(artifact_name)
+
+        if artifact is None:
+          logger.warning('Artifact "%s" not found, skipping', artifact_name)
+          continue
+
+        # The resolved name, so a callback that filters on scope sees the
+        # name the artifact was really loaded under. The prompt text below
+        # keeps the model's own wording, as the other ADK languages do.
+        if self._process_artifact is not None:
+          try:
+            artifact_part = self._process_artifact(artifact, artifact_name)
+            if inspect.isawaitable(artifact_part):
+              artifact_part = await artifact_part
+          except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception(
+                'Failed to process artifact "%s", skipping.', artifact_name
             )
             continue
-          for requested_name in raw_artifact_names:
-            artifact_name = _resolve_requested_artifact_name(
-                requested_name, available_names
-            )
-            if artifact_name is None:
-              logger.warning(
-                  'Artifact "%s" is not available in this session, skipping',
-                  requested_name,
-              )
-              continue
+        else:
+          # The model's own wording, because this name is interpolated into
+          # placeholder text the model reads. The suffix heuristics inside
+          # are unaffected by the prefix.
+          artifact_part = as_safe_part_for_llm(
+              artifact, requested_name, self._enable_spreadsheet_parsing
+          )
 
-            if (
-                self._process_artifact_names is not None
-                and artifact_name not in available_names
-                and artifact_name.startswith(_USER_NAMESPACE_PREFIX)
-            ):
-              artifact_name = artifact_name.removeprefix(_USER_NAMESPACE_PREFIX)
+        if artifact_part is None:
+          continue
+        if artifact_part is not artifact:
+          mime_type = (
+              artifact.inline_data.mime_type if artifact.inline_data else None
+          )
+          logger.debug(
+              'Transformed artifact "%s" (mime_type=%s) to Part',
+              artifact_name,
+              mime_type,
+          )
 
-            artifact = await tool_context.load_artifact(artifact_name)
-
-            # A backend may list a user-scoped artifact under its bare name, in
-            # which case the session scope searched above does not hold it. The
-            # retry stays within this user because the name was listed for them,
-            # unless the user-scoped name was explicitly withheld by a callback.
-            user_prefixed_name = f'{_USER_NAMESPACE_PREFIX}{artifact_name}'
-            if (
-                artifact is None
-                and not artifact_name.startswith(_USER_NAMESPACE_PREFIX)
-                and user_prefixed_name not in withheld_names
-            ):
-              artifact_name = user_prefixed_name
-              artifact = await tool_context.load_artifact(artifact_name)
-
-            if artifact is None:
-              logger.warning('Artifact "%s" not found, skipping', artifact_name)
-              continue
-
-            # The resolved name, so a callback that filters on scope sees the
-            # name the artifact was really loaded under. The prompt text below
-            # keeps the model's own wording, as the other ADK languages do.
-            if self._process_artifact is not None:
-              try:
-                artifact_part = self._process_artifact(artifact, artifact_name)
-                if inspect.isawaitable(artifact_part):
-                  artifact_part = await artifact_part
-              except Exception:  # pylint: disable=broad-exception-caught
-                logger.exception(
-                    'Failed to process artifact "%s", skipping.', artifact_name
-                )
-                continue
-            else:
-              # The model's own wording, because this name is interpolated into
-              # placeholder text the model reads. The suffix heuristics inside
-              # are unaffected by the prefix.
-              artifact_part = as_safe_part_for_llm(
-                  artifact, requested_name, self._enable_spreadsheet_parsing
-              )
-
-            if artifact_part is None:
-              continue
-            if artifact_part is not artifact:
-              mime_type = (
-                  artifact.inline_data.mime_type
-                  if artifact.inline_data
-                  else None
-              )
-              logger.debug(
-                  'Transformed artifact "%s" (mime_type=%s) to Part',
-                  artifact_name,
-                  mime_type,
-              )
-
-            llm_request.contents.append(
-                types.Content(
-                    role='user',
-                    parts=[
-                        types.Part.from_text(
-                            text=f'Artifact {requested_name} is:'
-                        ),
-                        artifact_part,
-                    ],
-                )
-            )
+        _append_tool_content(
+            llm_request,
+            types.Content(
+                role='user',
+                parts=[
+                    types.Part.from_text(text=f'Artifact {requested_name} is:'),
+                    artifact_part,
+                ],
+            ),
+        )
 
 
 load_artifacts_tool = LoadArtifactsTool()

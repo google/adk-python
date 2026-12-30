@@ -15,9 +15,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
+from collections.abc import Sequence
+import dataclasses
+import logging
 
 from google.adk.evaluation.eval_case import ConversationScenario
 from google.adk.evaluation.eval_case import Invocation
+from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.eval_metrics import EvalStatus
 from google.adk.evaluation.eval_metrics import JudgeModelOptions
@@ -28,12 +33,20 @@ from google.adk.evaluation.llm_as_judge_utils import Label
 from google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1 import _format_conversation_history
 from google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1 import _parse_llm_response
 from google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1 import PerTurnUserSimulatorQualityV1
-from google.adk.evaluation.simulation.user_simulator_personas import UserBehavior
 from google.adk.evaluation.simulation.user_simulator_personas import UserPersona
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from google.genai import types as genai_types
+import pydantic
 import pytest
+from pytest_mock import MockerFixture
+
+_MODULE_LOGGER_NAME = (
+    "google_adk.google.adk.evaluation.simulation"
+    ".per_turn_user_simulator_quality_v1"
+)
 
 
 @pytest.mark.parametrize(
@@ -225,7 +238,9 @@ def create_test_template() -> str:
 
 
 def _create_test_evaluator(
-    threshold: float = 1.0, stop_signal: str = "test stop signal"
+    threshold: float = 1.0,
+    stop_signal: str = "test stop signal",
+    num_samples: int = 3,
 ) -> PerTurnUserSimulatorQualityV1:
   evaluator = PerTurnUserSimulatorQualityV1(
       EvalMetric(
@@ -237,7 +252,7 @@ def _create_test_evaluator(
               judge_model_options=JudgeModelOptions(
                   judge_model="gemini-2.5-flash",
                   judge_model_config=genai_types.GenerateContentConfig(),
-                  num_samples=3,
+                  num_samples=num_samples,
               ),
           ),
       ),
@@ -516,30 +531,277 @@ def test_evaluate_first_turn_failure():
   assert result.eval_status == EvalStatus.FAILED
 
 
+_AUDIO_PART = types.Part(
+    inline_data=types.Blob(mime_type="audio/pcm;rate=16000", data=b"\x00\x01")
+)
+_THOUGHT_PART = types.Part(text="internal thought", thought=True)
+_AUDIO_CONTENT = types.Content(role="user", parts=[_AUDIO_PART])
+_THOUGHT_CONTENT = types.Content(role="user", parts=[_THOUGHT_PART])
+_NON_TEXT_CONTENTS = [_AUDIO_CONTENT, _THOUGHT_CONTENT]
+_NON_TEXT_IDS = ["audio_only", "thought_only"]
+
+
 @pytest.mark.parametrize(
     "user_content",
     [
         types.Content(role="user", parts=[]),
         types.Content(),
+        _AUDIO_CONTENT,
+        _THOUGHT_CONTENT,
+        None,
+    ],
+    ids=[
+        "empty_parts",
+        "none_parts",
+        "audio_only",
+        "thought_only",
+        "none_content",
     ],
 )
 def test_evaluate_first_turn_not_evaluated_when_user_content_has_no_text(
-    user_content,
-):
-  """First turn with empty/None parts is not evaluated instead of crashing."""
-  evaluator = _create_test_evaluator(
-      threshold=1.0, stop_signal="test stop signal"
+    user_content: types.Content | None,
+) -> None:
+  """First turn without non-thought text parts is NOT_EVALUATED."""
+  evaluator = _create_test_evaluator()
+  scenario = _create_test_conversation_scenario()
+  invocation = (
+      Invocation.model_construct(invocation_id="1", user_content=None)
+      if user_content is None
+      else Invocation(invocation_id="1", user_content=user_content)
   )
-  conversation_scenario = _create_test_conversation_scenario(
-      conversation_plan="plan",
-      starting_prompt="test starting prompt",
-  )
-  invocation = Invocation(invocation_id="1", user_content=user_content)
 
-  result = evaluator._evaluate_first_turn(invocation, conversation_scenario)  # pylint: disable=protected-access
+  result = evaluator._evaluate_first_turn(invocation, scenario)  # pylint: disable=protected-access
 
   assert result.score is None
   assert result.eval_status == EvalStatus.NOT_EVALUATED
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected_score", "expected_status"),
+    [
+        (
+            [types.Part(text="test starting prompt"), _AUDIO_PART],
+            1.0,
+            EvalStatus.PASSED,
+        ),
+        (
+            [_THOUGHT_PART, types.Part(text="test starting prompt")],
+            1.0,
+            EvalStatus.PASSED,
+        ),
+        ([types.Part(text="")], 0.0, EvalStatus.FAILED),
+        ([types.Part(text="   ")], 0.0, EvalStatus.FAILED),
+    ],
+    ids=["text_and_audio", "thought_and_text", "empty_text", "whitespace_text"],
+)
+def test_evaluate_first_turn_text_parts(
+    parts: list[types.Part],
+    expected_score: float,
+    expected_status: EvalStatus,
+) -> None:
+  """Mixed non-thought text passes while explicit empty/whitespace text fails."""
+  evaluator = _create_test_evaluator()
+  scenario = _create_test_conversation_scenario()
+  invocation = Invocation(
+      invocation_id="1", user_content=types.Content(role="user", parts=parts)
+  )
+
+  result = evaluator._evaluate_first_turn(invocation, scenario)  # pylint: disable=protected-access
+
+  assert result.score == expected_score
+  assert result.eval_status == expected_status
+
+
+@pytest.mark.parametrize(
+    "non_text_content",
+    [*_NON_TEXT_CONTENTS, types.Content(role="user", parts=[])],
+    ids=[*_NON_TEXT_IDS, "empty_parts"],
+)
+def test_format_conversation_history_skips_non_text_turns(
+    non_text_content: types.Content,
+) -> None:
+  """History formatting omits non-text user turns and model replies."""
+  invocations = [
+      Invocation(
+          invocation_id="turn_0",
+          user_content=non_text_content,
+          final_response=types.Content(
+              role="model", parts=[types.Part(text="hello")]
+          ),
+      ),
+      Invocation(
+          invocation_id="turn_1",
+          user_content=types.Content(
+              role="user", parts=[types.Part(text="next")]
+          ),
+          final_response=non_text_content.model_copy(update={"role": "model"}),
+      ),
+  ]
+
+  assert _format_conversation_history(invocations) == (
+      "model: hello\n\nuser: next"
+  )
+
+
+def test_format_conversation_history_defaults_none_final_response_role() -> (
+    None
+):
+  """History formatting defaults missing final_response.role to 'model'."""
+  invocations = [
+      Invocation(
+          invocation_id="turn_0",
+          user_content=types.Content(
+              role="user", parts=[types.Part(text="hello")]
+          ),
+          final_response=types.Content(
+              role=None, parts=[types.Part(text="hi there")]
+          ),
+      ),
+  ]
+
+  assert _format_conversation_history(invocations) == (
+      "user: hello\n\nmodel: hi there"
+  )
+
+
+@pytest.mark.parametrize("user_content", _NON_TEXT_CONTENTS, ids=_NON_TEXT_IDS)
+async def test_evaluate_invocations_all_non_text_returns_not_evaluated(
+    mocker: MockerFixture,
+    user_content: types.Content,
+) -> None:
+  """All-non-text conversations return NOT_EVALUATED without judge calls."""
+  mock_llm = _mock_judge_llm(mocker)
+  evaluator = _create_test_evaluator(num_samples=1)
+  invocations = [
+      Invocation(invocation_id="turn_0", user_content=user_content),
+      Invocation(invocation_id="turn_1", user_content=user_content),
+  ]
+  scenario = _create_test_conversation_scenario(starting_prompt="start")
+
+  result = await evaluator.evaluate_invocations(
+      actual_invocations=invocations, conversation_scenario=scenario
+  )
+
+  assert result.overall_score is None
+  assert result.overall_eval_status == EvalStatus.NOT_EVALUATED
+  assert [r.eval_status for r in result.per_invocation_results] == [
+      EvalStatus.NOT_EVALUATED,
+      EvalStatus.NOT_EVALUATED,
+  ]
+  mock_llm.generate_content_async.assert_not_called()
+
+
+@pytest.mark.parametrize("user_content", _NON_TEXT_CONTENTS, ids=_NON_TEXT_IDS)
+async def test_evaluate_intermediate_turn_skips_non_text_user_content(
+    mocker: MockerFixture,
+    user_content: types.Content,
+) -> None:
+  """Non-text intermediate turns return NOT_EVALUATED without judge calls."""
+  mock_llm = _mock_judge_llm(mocker)
+  evaluator = _create_test_evaluator(num_samples=1)
+  turn_0 = _create_test_invocation("turn_0", user_content="start")
+  turn_1 = Invocation(invocation_id="turn_1", user_content=user_content)
+  scenario = _create_test_conversation_scenario(starting_prompt="start")
+
+  turn_result = await evaluator._evaluate_intermediate_turn(  # pylint: disable=protected-access
+      invocation_at_step=turn_1,
+      invocation_history=[turn_0],
+      conversation_scenario=scenario,
+  )
+
+  assert turn_result.score is None
+  assert turn_result.eval_status == EvalStatus.NOT_EVALUATED
+  mock_llm.generate_content_async.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "final_user_content",
+    [None, *_NON_TEXT_CONTENTS],
+    ids=["empty_history", "audio_only_final", "thought_only_final"],
+)
+async def test_evaluate_stop_signal_turn_skips_non_text_final_turn(
+    mocker: MockerFixture,
+    final_user_content: types.Content | None,
+) -> None:
+  """Stop-signal check returns NOT_EVALUATED when final user turn lacks text."""
+  mock_llm = _mock_judge_llm(mocker)
+  evaluator = _create_test_evaluator(num_samples=1)
+  history: list[Invocation] = []
+  if final_user_content is not None:
+    history = [
+        _create_test_invocation("turn_0", user_content="start"),
+        Invocation(invocation_id="turn_1", user_content=final_user_content),
+    ]
+
+  turn_result = await evaluator._evaluate_stop_signal_turn(  # pylint: disable=protected-access
+      invocation_history=history,
+      conversation_scenario=_create_test_conversation_scenario(
+          starting_prompt="start"
+      ),
+  )
+
+  assert turn_result.score is None
+  assert turn_result.eval_status == EvalStatus.NOT_EVALUATED
+  mock_llm.generate_content_async.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "final_user_content", _NON_TEXT_CONTENTS, ids=_NON_TEXT_IDS
+)
+@pytest.mark.parametrize(
+    "mid_turns", [["follow up"], []], ids=["three_turns", "two_turns"]
+)
+async def test_evaluate_invocations_mixed_ending_in_non_text_skips_stop_signal(
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    final_user_content: types.Content,
+    mid_turns: list[str],
+) -> None:
+  """Mixed conversation ending in non-text skips stop-signal without failure."""
+  judged_responses: list[str] = []
+
+  async def mock_generate(llm_request: LlmRequest):
+    prompt = llm_request.contents[0].parts[0].text
+    _, response_section = prompt.split("# Generated User Response\n", 1)
+    judged_responses.append(response_section.splitlines()[0].strip())
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text='{"is_valid": "valid"}')],
+            role="model",
+        )
+    )
+
+  _mock_judge_llm(mocker).generate_content_async = mock_generate
+  evaluator = _create_test_evaluator(num_samples=1)
+  invocations = [
+      _create_test_invocation("turn_0", user_content="start"),
+      *(
+          _create_test_invocation(f"turn_{i}", user_content=text)
+          for i, text in enumerate(mid_turns, start=1)
+      ),
+      Invocation(
+          invocation_id=f"turn_{len(mid_turns) + 1}",
+          user_content=final_user_content,
+      ),
+  ]
+
+  with caplog.at_level(logging.WARNING, logger=_MODULE_LOGGER_NAME):
+    result = await evaluator.evaluate_invocations(
+        actual_invocations=invocations,
+        conversation_scenario=_create_test_conversation_scenario(
+            starting_prompt="start"
+        ),
+    )
+
+  assert result.overall_score == 1.0
+  assert result.overall_eval_status == EvalStatus.PASSED
+  assert [r.eval_status for r in result.per_invocation_results] == [
+      EvalStatus.PASSED,
+      *([EvalStatus.PASSED] * len(mid_turns)),
+      EvalStatus.NOT_EVALUATED,
+  ]
+  assert judged_responses == mid_turns
+  _assert_warnings(caplog, (f"Skipped 1 of {len(invocations)}",))
 
 
 def test_aggregate_conversation_results_all_pass_produces_pass():
@@ -656,6 +918,93 @@ def test_aggregate_conversation_percentage_below_threshold_produces_failure():
   aggregation = evaluator._aggregate_conversation_results(results)
   assert aggregation.overall_score == 0.75
   assert aggregation.overall_eval_status == EvalStatus.FAILED
+
+
+_PASSED = EvalStatus.PASSED
+_FAILED = EvalStatus.FAILED
+_NOT_EVALUATED = EvalStatus.NOT_EVALUATED
+
+
+def _assert_warnings(
+    caplog: pytest.LogCaptureFixture, expected: Sequence[str]
+) -> None:
+  msgs = [
+      r.getMessage() for r in caplog.records if r.name == _MODULE_LOGGER_NAME
+  ]
+  assert len(msgs) == len(expected), msgs
+  for msg, sub in zip(msgs, expected, strict=True):
+    assert sub in msg and "test_per_turn_user_simulator_quality_v1" in msg
+
+
+@pytest.mark.parametrize(
+    ("turns", "score", "status", "threshold", "warning"),
+    [
+        (
+            [
+                (1.0, _PASSED),
+                (None, _NOT_EVALUATED),
+                (1.0, _NOT_EVALUATED),
+                (None, _PASSED),
+                (1.0, _PASSED),
+            ],
+            1.0,
+            _PASSED,
+            1.0,
+            "Skipped 3 of 5",
+        ),
+        (
+            [(None, _NOT_EVALUATED), (1.0, _NOT_EVALUATED)],
+            None,
+            _NOT_EVALUATED,
+            1.0,
+            "Skipped 2 of 2",
+        ),
+        (
+            [(1.0, _PASSED)] * 3 + [(0.0, _FAILED), (None, _NOT_EVALUATED)],
+            0.75,
+            _PASSED,
+            0.7,
+            "Skipped 1 of 5",
+        ),
+        (
+            [(1.0, _PASSED), (0.0, _FAILED), (None, _NOT_EVALUATED)],
+            0.5,
+            _FAILED,
+            0.7,
+            "Skipped 1 of 3",
+        ),
+        ([(1.0, _PASSED), (1.0, _PASSED)], 1.0, _PASSED, 1.0, None),
+    ],
+    ids=["skips", "all_unevaluated", "pass_thresh", "fail_thresh", "no_warn"],
+)
+def test_aggregate_conversation_results_unevaluated_turns(
+    turns: Sequence[tuple[float | None, EvalStatus]],
+    score: float | None,
+    status: EvalStatus,
+    threshold: float,
+    warning: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """Unevaluated turns are excluded from scoring, preserved, and warned."""
+  evaluator = _create_test_evaluator(threshold=threshold)
+  results = [
+      PerInvocationResult(
+          actual_invocation=_create_test_invocation(f"turn_{i}"),
+          score=s,
+          eval_status=st,
+      )
+      for i, (s, st) in enumerate(turns)
+  ]
+
+  with caplog.at_level(logging.WARNING, logger=_MODULE_LOGGER_NAME):
+    agg = evaluator._aggregate_conversation_results(results)  # pylint: disable=protected-access
+
+  assert agg.overall_score == score
+  assert agg.overall_eval_status == status
+  assert [
+      r.actual_invocation.invocation_id for r in agg.per_invocation_results
+  ] == [f"turn_{i}" for i in range(len(turns))]
+  _assert_warnings(caplog, (warning,) if warning is not None else ())
 
 
 @pytest.mark.asyncio
@@ -1066,3 +1415,263 @@ async def test_evaluate_invocations_cancels_in_flight_sibling_calls_on_error(
 
   assert in_flight == 0
   assert cancelled_calls >= 2
+
+
+class _SimQualityJudgeLlm(BaseLlm):
+  """Unregistered BaseLlm that records requests and returns a valid verdict."""
+
+  recorded_requests: list[LlmRequest] = pydantic.Field(
+      default_factory=list, exclude=True
+  )
+
+  async def generate_content_async(
+      self, llm_request: LlmRequest, stream: bool = False
+  ) -> AsyncGenerator[LlmResponse, None]:
+    del stream
+    self.recorded_requests.append(llm_request)
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text='```json\n{"is_valid": true}\n```')]
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_base_criterion", [False, True])
+async def test_per_turn_user_simulator_quality_uses_custom_base_llm_instance(
+    mocker,
+    use_base_criterion,
+):
+  """PerTurnUserSimulatorQualityV1 grades with a BaseLlm instance directly."""
+  mocker.patch(
+      "google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1.LLMRegistry",
+      side_effect=AssertionError("LLMRegistry should not be called"),
+  )
+  custom_llm = _SimQualityJudgeLlm(model="unregistered-gateway/sim-judge-v1")
+  options = JudgeModelOptions(judge_model=custom_llm, num_samples=1)
+  if use_base_criterion:
+    criterion = BaseCriterion(
+        threshold=0.75,
+        stop_signal="</finished>",
+        judge_model_options=options,
+    )
+  else:
+    criterion = LlmBackedUserSimulatorCriterion(
+        threshold=0.75,
+        stop_signal="</finished>",
+        judge_model_options=options,
+    )
+  evaluator = PerTurnUserSimulatorQualityV1(
+      EvalMetric(
+          metric_name="per_turn_user_simulator_quality_v1",
+          criterion=criterion,
+      )
+  )
+  invocations = [
+      _create_test_invocation(
+          "turn_0", user_content="start", model_content="m0"
+      ),
+      _create_test_invocation("turn_1", user_content="u1", model_content="m1"),
+  ]
+  scenario = _create_test_conversation_scenario(starting_prompt="start")
+
+  result = await evaluator.evaluate_invocations(
+      actual_invocations=invocations,
+      conversation_scenario=scenario,
+  )
+
+  assert result.overall_eval_status == EvalStatus.PASSED
+  assert len(custom_llm.recorded_requests) == 2
+  assert all(
+      req.model == "unregistered-gateway/sim-judge-v1"
+      for req in custom_llm.recorded_requests
+  )
+
+
+async def test_evaluate_invocations_retries_judge_timeout(mocker):
+  """A per-turn user simulation judge call retries transient client timeouts."""
+  mock_llm = _mock_judge_llm(mocker)
+  evaluator = PerTurnUserSimulatorQualityV1(
+      EvalMetric(
+          metric_name="test_per_turn_user_simulator_quality_v1",
+          threshold=1.0,
+          criterion=LlmBackedUserSimulatorCriterion(
+              threshold=1.0,
+              stop_signal="test stop signal",
+              judge_model_options=JudgeModelOptions(
+                  judge_model="gemini-2.5-flash",
+                  judge_model_config=genai_types.GenerateContentConfig(
+                      http_options=genai_types.HttpOptions(
+                          retry_options=genai_types.HttpRetryOptions(
+                              attempts=2,
+                              initial_delay=0.0,
+                              max_delay=0.0,
+                              jitter=0.0,
+                          )
+                      )
+                  ),
+                  num_samples=1,
+              ),
+          ),
+      ),
+  )
+  call_count = 0
+
+  async def mock_generate_content_async(llm_request):
+    del llm_request
+    nonlocal call_count
+    call_count += 1
+    if call_count == 1:
+      raise TimeoutError("Request timed out.")
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text='{"is_valid": "valid"}')],
+            role="model",
+        )
+    )
+
+  mock_llm.generate_content_async = mock_generate_content_async
+  invocations = [
+      _create_test_invocation(
+          "turn_0", user_content="start", model_content="m0"
+      )
+  ]
+  scenario = _create_test_conversation_scenario(starting_prompt="start")
+
+  result = await evaluator.evaluate_invocations(
+      actual_invocations=invocations,
+      conversation_scenario=scenario,
+  )
+
+  assert result.overall_eval_status == EvalStatus.PASSED
+  assert result.overall_score == 1.0
+  assert call_count == 2
+
+
+_VALID = '{"is_valid": "valid"}'
+_INVALID = '{"is_valid": "invalid"}'
+
+
+@dataclasses.dataclass(frozen=True)
+class _UnevaluatedCase:
+  name: str
+  turn_replies: Sequence[Sequence[str]]
+  stop_replies: Sequence[str]
+  statuses: Sequence[EvalStatus]
+  score: float | None = 1.0
+  overall: EvalStatus = _PASSED
+  first_user: str | None = "start"
+  warnings: Sequence[str] = ()
+
+
+_E2E_CASES = [
+    _UnevaluatedCase(
+        "unjudged_mid_turn_excluded",
+        [["bad", ""], [_VALID, _VALID]],
+        [_VALID, _VALID],
+        [_PASSED, _NOT_EVALUATED, _PASSED],
+        warnings=("Skipped 1 of 3",),
+    ),
+    _UnevaluatedCase(
+        "all_turns_unevaluated",
+        [["bad"]],
+        [_VALID],
+        [_NOT_EVALUATED, _NOT_EVALUATED],
+        score=None,
+        overall=_NOT_EVALUATED,
+        first_user=None,
+        warnings=("Skipped 2 of 2",),
+    ),
+    _UnevaluatedCase(
+        "judge_outage_clears_turn_0",
+        [["bad"]],
+        ["bad"],
+        [_NOT_EVALUATED, _NOT_EVALUATED],
+        score=None,
+        overall=_NOT_EVALUATED,
+        warnings=("Stop-signal", "Skipped 2 of 2"),
+    ),
+    _UnevaluatedCase(
+        "judge_outage_keeps_turn_0_failure",
+        [["bad"]],
+        ["bad"],
+        [_FAILED, _NOT_EVALUATED],
+        score=0.0,
+        overall=_FAILED,
+        first_user="wrong",
+        warnings=("Stop-signal", "Skipped 1 of 2"),
+    ),
+    _UnevaluatedCase(
+        "unjudged_stop_signal_warns_only",
+        [[_VALID]],
+        ["bad"],
+        [_PASSED, _PASSED],
+        warnings=("Stop-signal",),
+    ),
+    _UnevaluatedCase(
+        "failed_stop_signal_overrides_unjudged_final_turn",
+        [["bad"]],
+        [_INVALID],
+        [_PASSED, _FAILED],
+        score=0.5,
+        overall=_FAILED,
+    ),
+]
+
+
+@pytest.mark.parametrize("case", _E2E_CASES, ids=lambda c: c.name)
+async def test_evaluate_invocations_handles_unevaluated_turns(
+    mocker: MockerFixture,
+    caplog: pytest.LogCaptureFixture,
+    case: _UnevaluatedCase,
+) -> None:
+  """End-to-end evaluation excludes unjudged turns and handles stop-signal."""
+  replies = {
+      "test stop signal": iter(case.stop_replies),
+      **{f"u{i}": iter(r) for i, r in enumerate(case.turn_replies, start=1)},
+  }
+
+  async def mock_generate(llm_request: LlmRequest):
+    prompt = llm_request.contents[0].parts[0].text
+    turn = prompt.split("# Generated User Response\n", 1)[1].splitlines()[0]
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text=next(replies[turn.strip()]))],
+            role="model",
+        )
+    )
+
+  _mock_judge_llm(mocker).generate_content_async = mock_generate
+  evaluator = _create_test_evaluator(num_samples=len(case.stop_replies))
+  turn_0 = _create_test_invocation("turn_0", user_content=case.first_user or "")
+  if case.first_user is None:
+    turn_0 = Invocation(
+        invocation_id="turn_0", user_content=genai_types.Content(parts=[])
+    )
+  invocations = [
+      turn_0,
+      *(
+          _create_test_invocation(f"turn_{i}", user_content=f"u{i}")
+          for i in range(1, len(case.turn_replies) + 1)
+      ),
+  ]
+
+  with caplog.at_level(logging.WARNING, logger=_MODULE_LOGGER_NAME):
+    result = await evaluator.evaluate_invocations(
+        actual_invocations=invocations,
+        conversation_scenario=_create_test_conversation_scenario(
+            starting_prompt="start"
+        ),
+    )
+
+  assert result.overall_score == case.score
+  assert result.overall_eval_status == case.overall
+  assert [r.eval_status for r in result.per_invocation_results] == list(
+      case.statuses
+  )
+  assert all(
+      r.score is None
+      for r in result.per_invocation_results
+      if r.eval_status == _NOT_EVALUATED
+  )
+  _assert_warnings(caplog, case.warnings)

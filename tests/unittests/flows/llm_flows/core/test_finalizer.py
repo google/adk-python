@@ -16,6 +16,7 @@
 
 import asyncio
 from typing import AsyncGenerator
+from typing import get_type_hints
 from unittest import mock
 from unittest.mock import AsyncMock
 
@@ -34,11 +35,13 @@ from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.google_search_tool import GoogleSearchTool
 from google.adk.utils.context_utils import Aclosing
 from google.genai import types
+from opentelemetry import trace
 import pytest
 
 from .... import testing_utils
 
 google_search = GoogleSearchTool(bypass_multi_tools_limit=True)
+grounding_metadata = types.GroundingMetadata(web_search_queries=["test query"])
 
 
 def dummy_tool():
@@ -321,8 +324,8 @@ async def test_handle_before_model_callback_plugin_override():
     "tools, state_metadata, expect_metadata",
     [
         ([], None, False),
-        ([google_search, dummy_tool], {"foo": "bar"}, True),
-        ([dummy_tool], {"foo": "bar"}, False),
+        ([google_search, dummy_tool], grounding_metadata, True),
+        ([dummy_tool], grounding_metadata, False),
         ([google_search, dummy_tool], None, False),
     ],
     ids=[
@@ -370,8 +373,8 @@ async def test_handle_after_model_callback_grounding_with_no_callbacks(
     "tools, state_metadata, expect_metadata",
     [
         ([], None, False),
-        ([google_search, dummy_tool], {"foo": "bar"}, True),
-        ([dummy_tool], {"foo": "bar"}, False),
+        ([google_search, dummy_tool], grounding_metadata, True),
+        ([dummy_tool], grounding_metadata, False),
         ([google_search, dummy_tool], None, False),
     ],
     ids=[
@@ -429,8 +432,8 @@ async def test_handle_after_model_callback_grounding_with_callback_override(
     "tools, state_metadata, expect_metadata",
     [
         ([], None, False),
-        ([google_search, dummy_tool], {"foo": "bar"}, True),
-        ([dummy_tool], {"foo": "bar"}, False),
+        ([google_search, dummy_tool], grounding_metadata, True),
+        ([dummy_tool], grounding_metadata, False),
         ([google_search, dummy_tool], None, False),
     ],
     ids=[
@@ -521,9 +524,9 @@ async def test_handle_after_model_callback_caches_canonical_tools():
 
     assert invocation_context.canonical_tools_cache is None
 
-    invocation_context.session.state["temp:_adk_grounding_metadata"] = {
-        "foo": "bar"
-    }
+    invocation_context.session.state["temp:_adk_grounding_metadata"] = (
+        grounding_metadata
+    )
 
     llm_response = LlmResponse(
         content=types.Content(parts=[types.Part.from_text(text="response")])
@@ -553,9 +556,54 @@ async def test_handle_after_model_callback_caches_canonical_tools():
     assert len(invocation_context.canonical_tools_cache) == 1
     assert invocation_context.canonical_tools_cache[0].name == "research_agent"
 
-    assert result1.grounding_metadata == {"foo": "bar"}
-    assert result2.grounding_metadata == {"foo": "bar"}
-    assert result3.grounding_metadata == {"foo": "bar"}
+    assert result1.grounding_metadata == grounding_metadata
+    assert result2.grounding_metadata == grounding_metadata
+    assert result3.grounding_metadata == grounding_metadata
+
+
+@pytest.mark.parametrize(
+    "state_metadata, expected_metadata",
+    [
+        ({"webSearchQueries": ["test query"]}, grounding_metadata),
+        ({"foo": "bar"}, None),
+    ],
+    ids=["valid_dict", "invalid_dict"],
+)
+@pytest.mark.asyncio
+async def test_handle_after_model_callback_validates_dict_grounding_metadata(
+    state_metadata: dict[str, object],
+    expected_metadata: types.GroundingMetadata | None,
+    caplog: pytest.LogCaptureFixture,
+):
+  """Dict grounding metadata in state is validated, or logged and dropped."""
+  agent = Agent(name="test_agent", tools=[google_search, dummy_tool])
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.session.state["temp:_adk_grounding_metadata"] = (
+      state_metadata
+  )
+
+  llm_response = LlmResponse(
+      content=types.Content(parts=[types.Part.from_text(text="response")])
+  )
+  event = Event(
+      id=Event.new_id(),
+      invocation_id=invocation_context.invocation_id,
+      author=agent.name,
+  )
+
+  result = await _model_response_finalizer.handle_after_model_callback(
+      invocation_context, llm_response, event
+  )
+
+  if expected_metadata is None:
+    assert result is None
+    assert llm_response.grounding_metadata is None
+    assert "Ignoring invalid temp:_adk_grounding_metadata" in caplog.text
+  else:
+    assert isinstance(result.grounding_metadata, types.GroundingMetadata)
+    assert result.grounding_metadata == expected_metadata
 
 
 # --- Tests for run_and_handle_error ---
@@ -1092,3 +1140,15 @@ def test_has_meaningful_content_file_data():
       )
   )
   assert _model_response_finalizer.has_meaningful_content(resp)
+
+
+def test_model_error_and_cancellation_helpers_resolve_type_hints():
+  scope_hints = get_type_hints(
+      _model_response_finalizer._model_error_callback_scope
+  )
+  notify_hints = get_type_hints(
+      _model_response_finalizer._notify_model_cancelled
+  )
+
+  assert scope_hints["call_llm_span"] == (trace.Span | None)
+  assert notify_hints["call_llm_span"] == (trace.Span | None)

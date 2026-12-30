@@ -44,6 +44,7 @@ from google.adk.errors import SessionPersistenceError
 from google.adk.events.event import Event
 from google.adk.features import FeatureName
 from google.adk.features import override_feature_enabled
+from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.integrations.mongodb import MongoDbSessionService
 from google.adk.integrations.redis._config import RedisSessionServiceConfig
 from google.adk.integrations.redis._redis_session_service import RedisSessionService
@@ -96,6 +97,28 @@ async def _make_in_memory_light_copy(
     override_feature_enabled(
         FeatureName.IN_MEMORY_SESSION_SERVICE_LIGHT_COPY, False
     )
+
+
+@contextlib.asynccontextmanager
+async def _make_in_memory_event_id_index(
+    tmp_path: pathlib.Path,
+) -> AsyncIterator[BaseSessionService]:
+  del tmp_path
+  with temporary_feature_override(
+      FeatureName.IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX, True
+  ):
+    yield InMemorySessionService()
+
+
+@contextlib.asynccontextmanager
+async def _make_in_memory_light_copy_event_id_index(
+    tmp_path: pathlib.Path,
+) -> AsyncIterator[BaseSessionService]:
+  with temporary_feature_override(
+      FeatureName.IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX, True
+  ):
+    async with _make_in_memory_light_copy(tmp_path) as service:
+      yield service
 
 
 @contextlib.asynccontextmanager
@@ -225,6 +248,11 @@ CONTRACT_TEST_MODULES = (
 BACKENDS = [
     _Backend('in_memory', _make_in_memory),
     _Backend('in_memory_light_copy', _make_in_memory_light_copy),
+    _Backend('in_memory_event_id_index', _make_in_memory_event_id_index),
+    _Backend(
+        'in_memory_light_copy_event_id_index',
+        _make_in_memory_light_copy_event_id_index,
+    ),
     _Backend('database', _make_database),
     _Backend('sqlite', _make_sqlite),
     _Backend(

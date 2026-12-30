@@ -111,15 +111,16 @@ that climbs out of `/workspace` raises `ValueError` before any command runs.
 The following options select where the sandbox lives and which sandbox the
 environment uses:
 
-| Option | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `project_id` | `str \| None` | `None` | Google Cloud project for the agent engine and sandbox. |
-| `location` | `str` | `"us-central1"` | Agent Engine location. |
-| `agent_engine_name` | `str \| None` | `None` | Agent engine to create the template and sandbox under. |
-| `sandbox_name` | `str \| None` | `None` | Existing shell sandbox to use instead of creating one. |
-| `sandbox_template_name` | `str \| None` | `None` | Shell sandbox template to create the sandbox from. |
-| `sandbox_ttl_seconds` | `int \| None` | `None` | Time to live of a sandbox the environment creates. |
-| `vertexai_client` | `agentplatform.Client \| None` | `None` | Agent Platform client to use instead of creating one. |
+| Option                  | Type                           | Default         | Description                                              |
+| :---------------------- | :----------------------------- | :-------------- | :------------------------------------------------------- |
+| `project_id`            | `str \| None`                  | `None`          | Google Cloud project for the agent engine and sandbox.   |
+| `location`              | `str`                          | `"us-central1"` | Agent Engine location.                                   |
+| `agent_engine_name`     | `str \| None`                  | `None`          | Agent engine to create the template and sandbox under.   |
+| `sandbox_name`          | `str \| None`                  | `None`          | Existing shell sandbox to use instead of creating one.   |
+| `sandbox_template_name` | `str \| None`                  | `None`          | Shell sandbox template to create the sandbox from.       |
+| `sandbox_ttl_seconds`   | `int \| None`                  | `None`          | Time to live of a sandbox the environment creates.       |
+| `idle_pause_seconds`    | `float \| None`                | `None`          | Idle delay before pausing the sandbox in the background. |
+| `vertexai_client`       | `agentplatform.Client \| None` | `None`          | Agent Platform client to use instead of creating one.    |
 
 When `project_id` is `None`, the client uses the project of your Application
 Default Credentials. The `location` must be one where Agent Engine sandboxes
@@ -149,6 +150,13 @@ template's agent engine takes precedence over `agent_engine_name`.
 exist, counting paused time. When it is `None`, the service default applies. A
 shorter time to live limits how long an abandoned sandbox lingers, at the cost
 of losing the files of a sandbox that stays paused past it.
+
+`idle_pause_seconds` pauses the sandbox automatically after it goes unused for
+that many seconds, and the next command cancels the pending pause or resumes
+the sandbox. Because the timer lives in local process memory, use
+`idle_pause_seconds` only in single-process or sticky-session deployments where
+no other replica shares the same sandbox. When it is `None` (the default), idle
+pauses are not scheduled automatically.
 
 `vertexai_client` lets you share one configured Agent Platform client, for
 example one with custom HTTP options, across environments. When it is `None`,
@@ -188,6 +196,14 @@ compute use until the next task, and the next `initialize()` resumes the
 sandbox in several seconds. Commands also resume a paused sandbox on their own,
 so an application can pause a sandbox it is not using without coordinating with
 whatever might use it next.
+
+`pause()` pauses the sandbox without closing the environment, after any
+commands the environment is running have finished, and the next command
+resumes it. Setting `idle_pause_seconds` pauses the sandbox automatically after
+that idle period, and the next command cancels it. Pausing and resuming each
+take several seconds, so `idle_pause_seconds` suits single-process callers that
+cannot tell whether more work is coming, such as an agent that has just answered
+the user.
 
 ## Limitations
 
