@@ -1776,3 +1776,167 @@ class TestRubricVoteMetadata:
             "b": {"requested": 3, "valid": 2, "yes": 0, "no": 2, "invalid": 1},
         }
     }
+
+  def test_aggregator_deduplicates_repeated_rubric_scores_within_a_sample(self):
+    samples = [
+        _create_per_invocation_result([
+            RubricScore(rubric_id="a", score=1.0),
+            RubricScore(rubric_id="a", score=1.0),
+            RubricScore(rubric_id="a", score=1.0),
+            RubricScore(rubric_id="b", score=0.0),
+        ]),
+        _create_per_invocation_result([
+            RubricScore(rubric_id="a", score=0.0),
+            RubricScore(rubric_id="b", score=0.0),
+        ]),
+        _create_per_invocation_result([
+            RubricScore(rubric_id="a", score=0.0),
+            RubricScore(rubric_id="b", score=0.0),
+        ]),
+        _create_per_invocation_result([]),
+        _create_per_invocation_result([]),
+    ]
+
+    result = MajorityVotePerInvocationResultsAggregator().aggregate(
+        samples, threshold=0.5
+    )
+
+    assert result.score == 0.0
+    assert result.eval_status == EvalStatus.FAILED
+    assert result.metadata == {
+        "rubric_votes": {
+            "a": {"requested": 5, "valid": 3, "yes": 1, "no": 2, "invalid": 2},
+            "b": {"requested": 5, "valid": 3, "yes": 0, "no": 3, "invalid": 2},
+        }
+    }
+
+  def test_aggregator_ignores_sample_with_conflicting_rubric_scores(self):
+    samples = [
+        _create_per_invocation_result([
+            RubricScore(rubric_id="a", score=1.0),
+            RubricScore(rubric_id="a", score=0.0),
+            RubricScore(rubric_id="b", score=1.0),
+        ]),
+        _create_per_invocation_result([
+            RubricScore(rubric_id="a", score=0.0),
+            RubricScore(rubric_id="b", score=0.0),
+        ]),
+        _create_per_invocation_result([
+            RubricScore(rubric_id="a", score=0.0),
+            RubricScore(rubric_id="b", score=0.0),
+        ]),
+    ]
+
+    result = MajorityVotePerInvocationResultsAggregator().aggregate(
+        samples, threshold=0.5
+    )
+
+    assert result.score == 0.0
+    assert result.eval_status == EvalStatus.FAILED
+    assert result.metadata == {
+        "rubric_votes": {
+            "a": {"requested": 3, "valid": 2, "yes": 0, "no": 2, "invalid": 1},
+            "b": {"requested": 3, "valid": 2, "yes": 0, "no": 2, "invalid": 1},
+        }
+    }
+
+  async def _evaluate_single_rubric_replies(self, replies: list[str]):
+    eval_metric = EvalMetric(
+        metric_name=PrebuiltMetrics.RUBRIC_BASED_FINAL_RESPONSE_QUALITY_V1.value,
+        criterion=RubricsBasedCriterion(
+            threshold=1.0,
+            rubrics=[
+                Rubric(
+                    rubric_id="a",
+                    rubric_content=RubricContent(text_property="Correct sum."),
+                )
+            ],
+            judge_model_options=JudgeModelOptions(
+                judge_model_config=None, num_samples=len(replies)
+            ),
+        ),
+    )
+    remaining = list(replies)
+
+    async def fake_generate(*args, **kwargs):
+      del args, kwargs
+      yield LlmResponse(
+          content=genai_types.Content(
+              parts=[genai_types.Part(text=remaining.pop())]
+          )
+      )
+
+    with mock.patch.object(
+        FakeRubricBasedEvaluator, "_setup_auto_rater"
+    ) as setup_mock:
+      setup_mock.return_value.generate_content_async = fake_generate
+      evaluator = FakeRubricBasedEvaluator(eval_metric)
+      invocation = Invocation(
+          user_content=genai_types.Content(
+              role="user", parts=[genai_types.Part(text="2 + 2?")]
+          ),
+          final_response=genai_types.Content(
+              role="model", parts=[genai_types.Part(text="4")]
+          ),
+      )
+      result = await evaluator.evaluate_invocations([invocation])
+
+    assert not remaining
+    return result
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "repeated_reply",
+      [
+          "ID: a\nProperty: Correct sum.\nRationale: OK\nVerdict: yes\n" * 3,
+          (
+              "ID: a\nProperty: Correct sum.\nRationale: OK\nVerdict: yes\n"
+              "ID: unknown\nProperty: **CORRECT   SUM.**\n"
+              "Rationale: Alias\nVerdict: yes\n"
+              "ID: \nProperty: Correct sum.\nRationale: Again\nVerdict: yes\n"
+          ),
+      ],
+  )
+  async def test_evaluate_invocations_counts_repeated_rubric_in_single_reply_once(
+      self, repeated_reply
+  ):
+    result = await self._evaluate_single_rubric_replies(
+        [repeated_reply] + ["malformed"] * 4
+    )
+
+    assert result.overall_eval_status == EvalStatus.PASSED
+    assert result.overall_score == 1.0
+    assert result.per_invocation_results[0].metadata == {
+        "rubric_votes": {
+            "a": {"requested": 5, "valid": 1, "yes": 1, "no": 0, "invalid": 4}
+        }
+    }
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "conflicting_reply",
+      [
+          (
+              "ID: a\nProperty: Correct sum.\nRationale: OK\nVerdict: yes\n"
+              "ID: a\nProperty: Correct sum.\nRationale: Nope\nVerdict: no\n"
+          ),
+          (
+              "ID: a\nProperty: Correct sum.\nRationale: Bad\nVerdict: maybe\n"
+              "ID: a\nProperty: Correct sum.\nRationale: OK\nVerdict: yes\n"
+          ),
+      ],
+  )
+  async def test_evaluate_invocations_treats_conflicting_reply_as_invalid(
+      self, conflicting_reply
+  ):
+    result = await self._evaluate_single_rubric_replies(
+        [conflicting_reply] + ["malformed"] * 4
+    )
+
+    assert result.overall_eval_status == EvalStatus.NOT_EVALUATED
+    assert result.overall_score is None
+    assert result.per_invocation_results[0].metadata == {
+        "rubric_votes": {
+            "a": {"requested": 5, "valid": 0, "yes": 0, "no": 0, "invalid": 5}
+        }
+    }

@@ -139,6 +139,30 @@ class PerInvocationResultsAggregator(abc.ABC):
     raise NotImplementedError
 
 
+def _dedupe_sample_rubric_scores(
+    rubric_scores: list[RubricScore],
+) -> dict[str, RubricScore] | None:
+  """Returns at most one consistent RubricScore per rubric_id for a sample.
+
+  Returns None if the sample contains conflicting scores for any rubric.
+  """
+  scores_by_rubric_id: dict[str, RubricScore] = {}
+  for rubric_score in rubric_scores:
+    rubric_id = rubric_score.rubric_id
+    existing = scores_by_rubric_id.get(rubric_id)
+    if existing is not None:
+      if existing.score != rubric_score.score:
+        logger.warning(
+            "Sample returned conflicting scores for rubric %s; this sample"
+            " will be ignored.",
+            rubric_id,
+        )
+        return None
+      continue
+    scores_by_rubric_id[rubric_id] = rubric_score
+  return scores_by_rubric_id
+
+
 class MajorityVotePerInvocationResultsAggregator(
     PerInvocationResultsAggregator
 ):
@@ -193,8 +217,11 @@ class MajorityVotePerInvocationResultsAggregator(
       if not sample.rubric_scores:
         continue
 
-      for rubric_score in sample.rubric_scores:
-        rubric_id = rubric_score.rubric_id
+      sample_scores = _dedupe_sample_rubric_scores(sample.rubric_scores)
+      if sample_scores is None:
+        continue
+
+      for rubric_id, rubric_score in sample_scores.items():
         if rubric_id not in score_category_by_rubric_id:
           score_category_by_rubric_id[rubric_id] = ([], [], [])
 
