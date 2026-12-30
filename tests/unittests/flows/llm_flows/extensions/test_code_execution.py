@@ -1109,3 +1109,38 @@ async def test_silent_container_failure_counts_toward_retry_limit(mock_docker):
   result = events[-1].content.parts[0].code_execution_result
   assert result.outcome == types.Outcome.OUTCOME_FAILED
   assert 'status 7' in result.output
+
+
+@pytest.mark.parametrize(
+    ('result', 'expected_error_count'),
+    [
+        (CodeExecutionResult(stdout='42', stderr='warning', exit_code=0), 0),
+        (CodeExecutionResult(stderr='boom', exit_code=1), 2),
+        (CodeExecutionResult(exit_code=7), 2),
+        (CodeExecutionResult(stdout='42', stderr='boom'), 2),
+    ],
+    ids=['warning', 'error', 'silent_error', 'error_without_exit_code'],
+)
+async def test_only_a_failed_run_counts_toward_retry_limit(
+    result, expected_error_count
+):
+  """After one error, a failed run adds another and a clean run resets them."""
+  code_executor = _stub_code_executor()
+  code_executor.execute_code.return_value = result
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=Agent(name='test_agent', code_executor=code_executor),
+      user_content='test message',
+  )
+  context = CodeExecutorContext(invocation_context.session.state)
+  context.increment_error_count(invocation_context.invocation_id)
+  llm_response = LlmResponse(
+      content=types.Content(parts=[types.Part(text='```python\nrun()\n```')])
+  )
+
+  async for _ in response_processor.run_async(invocation_context, llm_response):
+    pass
+
+  assert (
+      context.get_error_count(invocation_context.invocation_id)
+      == expected_error_count
+  )

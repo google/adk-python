@@ -209,6 +209,10 @@ class CodeExecutionUtils:
   ) -> types.Part:
     """Builds the code execution result part from the code execution result.
 
+    The exit code decides whether the run failed, since a program can write
+    warnings to stderr and still succeed. Without an exit code, any stderr
+    output counts as a failure.
+
     Args:
       code_execution_result: The code execution result.
 
@@ -217,10 +221,17 @@ class CodeExecutionUtils:
     """
     from google.genai import types
 
-    if code_execution_result.stderr:
+    exit_code = code_execution_result.exit_code
+    failed = (
+        bool(code_execution_result.stderr)
+        if exit_code is None
+        else exit_code != 0
+    )
+    if failed:
       return types.Part.from_code_execution_result(
           outcome=types.Outcome.OUTCOME_FAILED,
-          output=code_execution_result.stderr,
+          output=code_execution_result.stderr
+          or f'Code execution exited with status {exit_code}.',
       )
     final_result = []
     if code_execution_result.stdout or not code_execution_result.output_files:
