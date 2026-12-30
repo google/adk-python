@@ -483,7 +483,22 @@ class TestLlmEventSummarizer(unittest.IsolatedAsyncioTestCase):
     truncated = self.compactor._truncate(text)
 
     self.assertNotIn('B0TE', truncated)
-    self.assertTrue(truncated.startswith('x' * (limit - 4) + '... [truncated'))
+    self.assertTrue(truncated.startswith('x' * (limit - 4) + ' ... [truncated'))
+    self.assertIn(f'[truncated {len(text) - (limit - 3)} chars]', truncated)
+
+  def test_truncate_does_not_split_a_value_in_compact_json(self):
+    limit = self.compactor._MAX_TOOL_CONTENT_CHARS
+    # Compact JSON has no spaces; the cut at `limit` would land inside the ID.
+    head = '{"items":['
+    while len(head) < limit - 40:
+      head += '{"id":"A1"},'
+    filler = 'z' * (limit - 4 - len(head) - len('"f":"","id":"'))
+    text = head + '"f":"' + filler + '","id":"B0TEST0018"}]}'
+
+    truncated = self.compactor._truncate(text)
+
+    self.assertNotIn('B0TE', truncated)
+    self.assertTrue(truncated.startswith(text[: limit - 4] + '... [truncated'))
     self.assertIn(f'[truncated {len(text) - (limit - 4)} chars]', truncated)
 
   def test_format_events_for_prompt_truncates_large_tool_response(self):

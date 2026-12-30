@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from google.genai.types import Content
 from google.genai.types import FinishReason
@@ -44,6 +45,12 @@ def _has_summary_text(content: Content) -> bool:
       part.text and part.text.strip() and not part.thought
       for part in content.parts or ()
   )
+
+
+# Characters that can be part of one value, such as an ID, number, date, URL
+# or file path. Used to avoid cutting a value in half.
+_VALUE_CHAR = re.compile(r'[\w./:-]')
+_TRAILING_VALUE = re.compile(r'[\w./:-]+\Z')
 
 
 class LlmEventSummarizer(BaseEventsSummarizer):
@@ -147,13 +154,15 @@ class LlmEventSummarizer(BaseEventsSummarizer):
     limit = self._MAX_TOOL_CONTENT_CHARS
     if len(text) <= limit:
       return text
-    # End at the last space before the limit, so an ID or other value on the
-    # boundary is dropped whole instead of arriving cut short, where it would
-    # look complete. Text without a space in its second half is cut at the
-    # limit as before.
-    cut = text.rfind(' ', limit // 2, limit + 1)
-    if cut == -1:
-      cut = limit
+    cut = limit
+    # If the limit falls inside a value (an ID, number, date, URL or path),
+    # end before that value, so it is dropped whole instead of arriving cut
+    # short, where it would look complete. This also covers compact JSON with
+    # no spaces. A run longer than half the limit is cut at the limit as before.
+    if _VALUE_CHAR.match(text[limit]):
+      run = _TRAILING_VALUE.search(text, 0, limit)
+      if run and run.start() >= limit // 2:
+        cut = run.start()
     return f'{text[:cut]}... [truncated {len(text) - cut} chars]'
 
   async def maybe_summarize_events(
