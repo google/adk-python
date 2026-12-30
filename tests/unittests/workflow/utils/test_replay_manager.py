@@ -1788,7 +1788,9 @@ def test_shared_abort_reaches_both_parents_once() -> None:
   assert rehyd(ctx, a.node_info.path) == [a, seal]
   assert rehyd(ctx, b.node_info.path) == [b, seal]
   assert rehyd(ctx, other.node_info.path) == [other]
-  assert rehyd(ctx, "wf@1/a@1") == [a, b, other, seal]
+  # A sibling's wait and the seal bear on this node's scan; a peer's output
+  # does not.
+  assert rehyd(ctx, "wf@1/a@1") == [a, b, seal]
 
 
 @pytest.mark.parametrize(
@@ -2128,3 +2130,40 @@ def test_other_invocation_does_not_overwrite_or_seal_open_wait(
   ctx, mgr = _workflow_ctx([ask, peer, *other, reply]), ReplayManager()
   assert mgr.get_events_for_rehydration(ctx, ask.node_info.path) == [ask, reply]
   assert mgr.get_events_for_rehydration(ctx, peer.node_info.path) == [peer]
+
+
+def test_get_events_for_rehydration_leaves_out_sibling_node_events():
+  """A node is rehydrated from its own events, not from its siblings'."""
+  prompt = Event(
+      author="user",
+      invocation_id="inv-1",
+      content=types.Content(role="user", parts=[types.Part(text="go")]),
+  )
+  own = Event(
+      author="node",
+      node_info=NodeInfo(path="wf@1/child@1"),
+      invocation_id="inv-1",
+  )
+  sibling = Event(
+      author="node",
+      node_info=NodeInfo(path="wf@1/child@2"),
+      invocation_id="inv-1",
+      content=types.Content(
+          role="model",
+          parts=[
+              types.Part(
+                  function_call=types.FunctionCall(id="fc-1", name="tool")
+              )
+          ],
+      ),
+  )
+  ctx = MagicMock()
+  ctx._invocation_context.invocation_id = "inv-1"
+  ctx._invocation_context.session.events = [prompt, own, sibling]
+  mgr = ReplayManager()
+
+  events = mgr.get_events_for_rehydration(ctx, "wf@1/child@1")
+
+  assert [event.id for event in events] == [prompt.id, own.id]
+  # The sibling's call still marks which branches are tool branches.
+  assert mgr.get_call_ids_for_rehydration("wf@1/child@1") == {"fc-1"}

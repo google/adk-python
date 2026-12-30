@@ -19,10 +19,12 @@ from __future__ import annotations
 import logging
 
 from ...agents.context import Context
+from ...events._interrupts import extract_event_interrupt_ids
 from ...events._node_path_builder import NodePathBuilder
 from ...events._node_path_builder import parent_node_path
 from ...events._rewind_events import get_active_events
 from ...events.event import Event
+from ...flows.llm_flows.tools._functions import collect_function_call_ids
 from ._rehydration_utils import _event_has_result
 from ._rehydration_utils import _reconstruct_node_states
 from ._rehydration_utils import ChildScanState
@@ -45,6 +47,12 @@ class ReplayManager:
     self._interrupts = InterruptTracker()
     self._sealed_parents: set[str] = set()
     self._root_user_prompts: list[Event] = []
+    # What rehydrating one node reads: the events at or below its path, the
+    # events of its parent that bear on interrupts, and the parent's call ids.
+    self._events_by_node: dict[str, list[Event]] = {}
+    self._shared_events_by_parent: dict[str, list[Event]] = {}
+    self._call_ids_by_parent: dict[str, set[str]] = {}
+    self._event_order: dict[int, int] = {}
     self._live_events: list[Event] = []
     self._indexed_invocation_id: str | None = None
     self._indexed_event_count: int = 0
@@ -138,6 +146,10 @@ class ReplayManager:
     self._interrupts = InterruptTracker()
     self._sealed_parents.clear()
     self._root_user_prompts = []
+    self._events_by_node = {}
+    self._shared_events_by_parent = {}
+    self._call_ids_by_parent = {}
+    self._event_order = {}
     self._live_events = [e for e in events if self._in_scope(e)]
     self._index_events(events)
     self._record_indexed_through(events)
@@ -153,6 +165,7 @@ class ReplayManager:
     self._record_indexed_through([])
     for event in events:
       in_scope = self._in_scope(event)
+      self._event_order[id(event)] = len(self._event_order)
       if is_user_reply(event):
         replies = self._interrupts.replies(event, history_only=not in_scope)
         if not in_scope or not event.content or not event.content.parts:
@@ -168,6 +181,10 @@ class ReplayManager:
       path = (event.node_info.path if event.node_info else None) or ""
       if path and in_scope:
         self._add_event_to_index(parent_node_path(path), event)
+        node_path = path
+        while node_path:
+          self._events_by_node.setdefault(node_path, []).append(event)
+          node_path = parent_node_path(node_path)
       if event.error_code is not None:
         for _, owner in self._interrupts.seal(event, path):
           if in_scope:
@@ -208,26 +225,26 @@ class ReplayManager:
     if not node_events:
       return session_events
 
-    # General root user prompts live in `_root_user_prompts`, keeping replies
-    # routed to top-level emitters out of descendant rehydration streams.
-    if not self._root_user_prompts:
-      return node_events
-    # Membership is by identity, matching the `id()` set used below: both lists
-    # are views onto `session.events`, so an event is already indexed under this
-    # node only if it is the same object. `e not in node_events` would instead
-    # invoke `Event.__eq__` per probe, deep-comparing whole events and making
-    # this loop quadratic in the session size.
-    node_event_ids = {id(e) for e in node_events}
-    user_prompts = [
-        e for e in self._root_user_prompts if id(e) not in node_event_ids
-    ]
-
-    if not user_prompts:
-      return node_events
+    events = {id(e): e for e in self._events_by_node.get(node_path, [])}
+    for event in self._shared_events_by_parent.get(parent_path, []):
+      events[id(event)] = event
+    for event in self._root_user_prompts:
+      events[id(event)] = event
 
     # Retain exact chronological ordering of session events.
-    event_ids = node_event_ids.union(id(e) for e in user_prompts)
-    return [e for e in session_events if id(e) in event_ids]
+    return sorted(events.values(), key=lambda e: self._event_order[id(e)])
+
+  def get_call_ids_for_rehydration(self, node_path: str) -> set[str] | None:
+    """Returns the function call ids recorded around `node_path`.
+
+    `get_events_for_rehydration` leaves out events of sibling nodes, whose
+    calls still tell which branches are tool branches. Returns None when it
+    left nothing out, so the ids can be read from the events it returned.
+    """
+    parent_path = parent_node_path(node_path)
+    if not parent_path or parent_path not in self._transitive_events_by_parent:
+      return None
+    return self._call_ids_by_parent.get(parent_path, set())
 
   def indexed_invocation_events(self, ctx: Context) -> list[Event] | None:
     """Returns ctx's invocation's live events, or None before any indexing."""
@@ -237,6 +254,13 @@ class ReplayManager:
 
   def _add_event_to_index(self, parent_path: str, event: Event) -> None:
     """Indexes an event under its direct parent and all ancestor paths up to root."""
+    # Events that other nodes' scans read too.
+    is_shared = bool(
+        event.author == "user"
+        or event.error_code is not None
+        or extract_event_interrupt_ids(event)
+    )
+    call_ids = collect_function_call_ids([event])
 
     # An event routed to several parents (a reused interrupt ID) reaches their
     # shared ancestor buckets once per parent; keep one copy per bucket.
@@ -251,6 +275,10 @@ class ReplayManager:
     curr = parent_path
     while curr:
       append_unique(self._transitive_events_by_parent.setdefault(curr, []))
+      if is_shared:
+        append_unique(self._shared_events_by_parent.setdefault(curr, []))
+      if call_ids:
+        self._call_ids_by_parent.setdefault(curr, set()).update(call_ids)
       curr = parent_node_path(curr)
 
     append_unique(self._transitive_events_by_parent.setdefault("", []))
