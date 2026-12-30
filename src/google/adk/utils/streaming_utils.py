@@ -201,6 +201,7 @@ class StreamingResponseAggregator:
     self._current_text_buffer: list[str] = []
     self._current_text_is_thought: bool | None = None
     self._current_text_thought_signature: bytes | None = None
+    self._empty_text_part: types.Part | None = None
     self._finish_reason: types.FinishReason | None = None
 
     # For streaming function call arguments
@@ -486,6 +487,8 @@ class StreamingResponseAggregator:
       # Only merge consecutive text parts of the same type (thought or regular)
       if llm_response.content and llm_response.content.parts:
         for part in llm_response.content.parts:
+          if self._absorb_empty_text_part(part):
+            continue
           if part.text:
             # Check if we need to flush the current buffer first
             # (when text type changes from thought to regular or vice versa)
@@ -616,6 +619,9 @@ class StreamingResponseAggregator:
 
       valid_parts = [p for p in self._parts_sequence if p is not None]
       deduped_parts = self._deduplicate_function_calls(valid_parts)
+      # An all-empty turn must keep a part to be reported as having no content.
+      if not deduped_parts and self._empty_text_part:
+        deduped_parts = [self._empty_text_part]
 
       content = (
           types.ModelContent(parts=deduped_parts) if deduped_parts else None
@@ -655,6 +661,18 @@ class StreamingResponseAggregator:
         partial=False,
         model_version=self._response.model_version,
     )
+
+  def _absorb_empty_text_part(self, part: types.Part) -> bool:
+    """Returns True if the part is an empty text chunk that can be dropped."""
+    if part.text is None or part.text:
+      return False
+    # A signature must go back to the model in the part it arrived in.
+    if part.model_dump(exclude={'text', 'thought'}, exclude_none=True):
+      return False
+
+    if self._empty_text_part is None:
+      self._empty_text_part = part
+    return True
 
 
 class _JsonPathTracker:

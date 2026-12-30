@@ -1244,6 +1244,110 @@ class TestStreamingThoughtSignature:
     assert signatures == [b"call-context"]
 
 
+def _part_chunk(part: types.Part) -> types.GenerateContentResponse:
+  return types.GenerateContentResponse(
+      candidates=[
+          types.Candidate(content=types.Content(role="model", parts=[part]))
+      ]
+  )
+
+
+async def _aggregate_parts(parts: list[types.Part]) -> list[types.Part]:
+  """Streams each part as its own chunk and returns the final parts."""
+  aggregator = streaming_utils.StreamingResponseAggregator()
+  for part in parts:
+    async for _ in aggregator.process_response(_part_chunk(part)):
+      pass
+  closed = aggregator.close()
+  assert closed is not None and closed.content is not None
+  return closed.content.parts
+
+
+class TestStreamingEmptyTextParts:
+  """Empty text chunks must not add parts to the aggregated response."""
+
+  @pytest.mark.asyncio
+  async def test_empty_text_after_function_call_is_dropped(self):
+    call = types.Part(
+        function_call=types.FunctionCall(name="f", args={"a": 1}, id="call-1")
+    )
+
+    parts = await _aggregate_parts([call, types.Part(text="")])
+
+    assert parts == [call]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("empty_is_thought", [None, True])
+  @pytest.mark.parametrize(
+      "texts", [["", "hello"], ["hel", "", "lo"], ["hello", ""]]
+  )
+  async def test_empty_text_does_not_split_text(self, texts, empty_is_thought):
+    parts = await _aggregate_parts([
+        types.Part(text=text, thought=None if text else empty_is_thought)
+        for text in texts
+    ])
+
+    assert [part.text for part in parts] == ["hello"]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "preceding",
+      [
+          pytest.param(types.Part(text="hello"), id="text"),
+          pytest.param(types.Part(text="hmm", thought=True), id="thought"),
+          pytest.param(
+              types.Part(text="hello", thought_signature=b"first"),
+              id="signed_text",
+          ),
+          pytest.param(
+              types.Part(
+                  function_call=types.FunctionCall(
+                      name="f", args={"a": 1}, id="call-1"
+                  )
+              ),
+              id="function_call",
+          ),
+      ],
+  )
+  async def test_signed_empty_text_keeps_its_part(self, preceding):
+    """The model expects a signature back in the part it arrived in."""
+    signed = types.Part(text="", thought_signature=b"sig")
+
+    parts = await _aggregate_parts([preceding, signed])
+
+    assert parts == [preceding, signed]
+
+  @pytest.mark.asyncio
+  async def test_signed_empty_text_keeps_its_position(self):
+    streamed = [
+        types.Part(text="a"),
+        types.Part(text="", thought_signature=b"first"),
+        types.Part(text="b"),
+        types.Part(text="", thought_signature=b"second"),
+    ]
+
+    parts = await _aggregate_parts(streamed)
+
+    assert parts == streamed
+
+  @pytest.mark.asyncio
+  async def test_empty_text_with_other_payload_is_kept(self):
+    image = types.Part(
+        text="", inline_data=types.Blob(data=b"img", mime_type="image/png")
+    )
+
+    parts = await _aggregate_parts([types.Part(text="hello"), image])
+
+    assert len(parts) == 2
+    assert parts[1] == image
+
+  @pytest.mark.asyncio
+  async def test_only_empty_text_keeps_one_part(self):
+    parts = await _aggregate_parts([types.Part(text=""), types.Part(text="")])
+
+    assert parts == [types.Part(text="")]
+
+
 def _streaming_fc_response(
     partial_args: list[types.PartialArg],
     *,
