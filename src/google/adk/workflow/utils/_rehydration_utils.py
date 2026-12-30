@@ -536,8 +536,12 @@ def _reconstruct_node_states(
     base_path: str,
     invocation_id: str,
     group_by_direct_child: bool = False,
+    tool_call_ids: set[str] | None = None,
 ) -> dict[str, ChildScanState]:
-  """Scans session events to reconstruct node states for resume."""
+  """Scans session events to reconstruct node states for resume.
+
+  Pass `tool_call_ids` when `events` leaves out some of the calls they refer to.
+  """
   scan_states: dict[str, ChildScanState] = {}
   interrupts = InterruptTracker()
   settled: dict[str, set[str]] = {}
@@ -558,7 +562,8 @@ def _reconstruct_node_states(
         return base_path
       return None
 
-  tool_call_ids = collect_function_call_ids(events)
+  if tool_call_ids is None:
+    tool_call_ids = collect_function_call_ids(events)
   for event in events:
     if invocation_id and event.invocation_id != invocation_id:
       continue

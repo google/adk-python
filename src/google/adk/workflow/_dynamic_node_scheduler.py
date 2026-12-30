@@ -656,6 +656,9 @@ class DynamicNodeScheduler:
         base_path=node_path,
         group_by_direct_child=False,
         invocation_id=ic.invocation_id,
+        tool_call_ids=self._replay_manager.get_call_ids_for_rehydration(
+            node_path
+        ),
     )
 
     target_state = results.get(node_path)
