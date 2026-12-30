@@ -17,11 +17,13 @@
 Verifies that EditFileTool correctly handles line break differences.
 """
 
+import asyncio
 from pathlib import Path
 from unittest import mock
 
 from google.adk.environment._local_environment import LocalEnvironment
 from google.adk.tools.environment._edit_file_tool import EditFileTool
+from google.adk.tools.environment._write_file_tool import WriteFileTool
 import pytest
 import pytest_asyncio
 
@@ -290,3 +292,60 @@ class TestEditFileTool:
       result = await tool.run_async(args=args, tool_context=None)
 
     assert result == {"status": "error", "error": "Content too large"}
+
+  @pytest.mark.asyncio
+  async def test_edits_of_one_file_in_one_model_response_are_all_kept(
+      self, env: LocalEnvironment
+  ):
+    """The calls of one model response run at the same time."""
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", "one\ntwo\nthree")
+    edits = {
+        "one": "test.txt",
+        "two": "./test.txt",
+        "three": str(env.working_dir / "test.txt"),
+    }
+
+    results = await asyncio.gather(*(
+        tool.run_async(
+            args={
+                "path": path,
+                "old_string": word,
+                "new_string": word.upper(),
+            },
+            tool_context=None,
+        )
+        for word, path in edits.items()
+    ))
+
+    assert [result["status"] for result in results] == ["ok"] * 3
+    assert await env.read_file("test.txt") == b"ONE\nTWO\nTHREE"
+
+  @pytest.mark.asyncio
+  async def test_edit_does_not_undo_a_write_in_the_same_model_response(
+      self, env: LocalEnvironment
+  ):
+    """A file written while an edit is between its read and its write is kept."""
+    await env.write_file("test.txt", "one")
+    read_file = env.read_file
+    has_read = asyncio.Event()
+
+    async def slow_read_file(path, *, ctx=None):
+      data = await read_file(path, ctx=ctx)
+      has_read.set()
+      await asyncio.sleep(0.05)
+      return data
+
+    async def write():
+      await has_read.wait()
+      await WriteFileTool(env).run_async(
+          args={"path": "test.txt", "content": "one\ntwo"}, tool_context=None
+      )
+
+    args = {"path": "test.txt", "old_string": "one", "new_string": "ONE"}
+    with mock.patch.object(env, "read_file", slow_read_file):
+      await asyncio.gather(
+          EditFileTool(env).run_async(args=args, tool_context=None), write()
+      )
+
+    assert await env.read_file("test.txt") == b"one\ntwo"

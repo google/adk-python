@@ -306,6 +306,10 @@ decide which `initialize` calls wait for each other.
 | `USER` | Calls for one user, across the user's sessions | Calls for different users |
 | `SESSION` | Calls for one session | Calls for different sessions |
 
+Within a scope, `EditFile` and `WriteFile` calls for the same path also run one
+at a time, so an edit that returns `ok` is not undone by another edit in the
+same model response. Commands run with `Execute` do not wait for them.
+
 The toolsets serialize these calls within one process. When the agent runs as
 several instances, calls that reach different instances are not serialized.
 
