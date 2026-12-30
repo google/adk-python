@@ -645,6 +645,9 @@ class DynamicNodeScheduler:
 
   def _rehydrate_from_events(self, ctx: Context, node_path: str) -> None:
     """Scan session events for a dynamic node's prior state."""
+    if not self._replay_manager.has_node_events(ctx, node_path):
+      return
+
     logger.debug('node %s rehydrate start.', node_path)
     ic = ctx._invocation_context  # pylint: disable=protected-access
 
