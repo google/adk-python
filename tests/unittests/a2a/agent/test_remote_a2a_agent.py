@@ -1815,6 +1815,101 @@ class TestRemoteA2aAgentMessageHandling:
       assert parts[0] == mock_a2a_part
       assert context_id is None
 
+  def test_construct_message_parts_from_session_skips_rewound_context(self):
+    """A rewound remote turn must not supply the next request's context_id."""
+    self.mock_genai_part_converter.side_effect = lambda part: (
+        _compat.make_text_part(part.text)
+    )
+
+    def text_event(author, invocation_id, text):
+      return Event(
+          author=author,
+          invocation_id=invocation_id,
+          content=genai_types.Content(
+              role="user",
+              parts=[genai_types.Part.from_text(text=text)],
+          ),
+      )
+
+    def remote_response(invocation_id, context_id):
+      return Event(
+          author=self.agent.name,
+          invocation_id=invocation_id,
+          content=genai_types.Content(
+              role="model",
+              parts=[genai_types.Part.from_text(text="discarded answer")],
+          ),
+          custom_metadata={
+              A2A_METADATA_PREFIX + "response": {"status": "completed"},
+              A2A_METADATA_PREFIX + "context_id": context_id,
+          },
+      )
+
+    self.mock_session.events = [
+        text_event("user", "inv-1", "first"),
+        remote_response("inv-1", "ctx-active"),
+        text_event("user", "inv-2", "discarded"),
+        remote_response("inv-2", "ctx-discarded"),
+        Event(
+            author="user",
+            invocation_id="rewind-1",
+            actions=EventActions(rewind_before_invocation_id="inv-2"),
+        ),
+        text_event("user", "inv-3", "third"),
+    ]
+
+    parts, context_id = self.agent._construct_message_parts_from_session(
+        self.mock_context
+    )
+
+    assert context_id == "ctx-active"
+    assert len(parts) == 1
+    assert _compat.part_text(parts[0]) == "third"
+
+  def test_get_resumable_task_id_ignores_rewound_task(self):
+    """A paused task from a rewound turn must not be resumed."""
+    from google.adk.sessions import InMemorySessionService
+
+    agent = RemoteA2aAgent(
+        name="currency",
+        agent_card=create_test_agent_card(name="currency"),
+    )
+
+    def response(task_id, invocation_id):
+      return Event(
+          author="currency",
+          invocation_id=invocation_id,
+          custom_metadata={
+              A2A_METADATA_PREFIX + "task_id": task_id,
+              A2A_METADATA_PREFIX + "context_id": "ctx",
+              A2A_METADATA_PREFIX
+              + "response": {"status": {"state": "input-required"}},
+          },
+      )
+
+    session = Session(
+        id="session",
+        app_name="continuation",
+        user_id="user",
+        events=[
+            response("active-task", "inv-1"),
+            response("discarded-task", "inv-2"),
+            Event(
+                author="user",
+                invocation_id="rewind-1",
+                actions=EventActions(rewind_before_invocation_id="inv-2"),
+            ),
+        ],
+    )
+    ctx = InvocationContext(
+        invocation_id="inv-3",
+        session=session,
+        session_service=InMemorySessionService(),
+        agent=agent,
+    )
+
+    assert agent._get_resumable_task_id(ctx, "ctx") == "active-task"
+
   def test_construct_message_parts_from_session_user_input_metadata(self):
     """Test that user input metadata is added for user messages."""
 
