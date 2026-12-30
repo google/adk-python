@@ -180,6 +180,41 @@ class TestOAuth2Discovery:
 
   @patch("httpx.AsyncClient.get")
   @pytest.mark.asyncio
+  async def test_discover_auth_server_metadata_with_trailing_slash_path(
+      self,
+      mock_get,
+      auth_server_metadata,
+      mock_failed_response,
+  ):
+    """Test a trailing slash on a path-based issuer URL is stripped."""
+    auth_server_metadata.issuer = "https://auth.example.com/oauth"
+    mock_get.side_effect = [
+        mock_failed_response,
+        mock_failed_response,
+        self.mock_success_response(auth_server_metadata),
+    ]
+    discovery_manager = OAuth2DiscoveryManager()
+    result = await discovery_manager.discover_auth_server_metadata(
+        "https://auth.example.com/oauth/"
+    )
+    assert result == auth_server_metadata
+    mock_get.assert_has_calls([
+        call(
+            "https://auth.example.com/.well-known/oauth-authorization-server/oauth",
+            timeout=5,
+        ),
+        call(
+            "https://auth.example.com/.well-known/openid-configuration/oauth",
+            timeout=5,
+        ),
+        call(
+            "https://auth.example.com/oauth/.well-known/openid-configuration",
+            timeout=5,
+        ),
+    ])
+
+  @patch("httpx.AsyncClient.get")
+  @pytest.mark.asyncio
   async def test_discover_auth_server_metadata_discard_mismatched_issuer(
       self,
       mock_get,
@@ -288,6 +323,32 @@ class TestOAuth2Discovery:
         timeout=5,
     )
 
+  @pytest.mark.parametrize("failed_fetches, suffix", [(0, "/"), (1, "")])
+  @patch("httpx.AsyncClient.get")
+  @pytest.mark.asyncio
+  async def test_discover_resource_metadata_trailing_slash_path_and_resource(
+      self,
+      mock_get,
+      resource_metadata,
+      mock_failed_response,
+      failed_fetches,
+      suffix,
+  ):
+    """Test a trailing slash on the resource URL and returned resource."""
+    resource_metadata.resource = "https://resource.example.com/tenant1/"
+    mock_get.side_effect = [mock_failed_response] * failed_fetches + [
+        self.mock_success_response(resource_metadata)
+    ]
+    discovery_manager = OAuth2DiscoveryManager()
+    result = await discovery_manager.discover_resource_metadata(
+        "https://resource.example.com/tenant1/"
+    )
+    assert result == resource_metadata
+    endpoint = "https://resource.example.com/.well-known/oauth-protected-resource/tenant1"
+    calls = [call(endpoint + "/", timeout=5), call(endpoint, timeout=5)]
+    mock_get.assert_has_calls(calls[: failed_fetches + 1])
+    mock_get.assert_called_with(endpoint + suffix, timeout=5)
+
   @patch("httpx.AsyncClient.get")
   @pytest.mark.asyncio
   async def test_discover_resource_metadata_discard_mismatched_resource(
@@ -308,6 +369,20 @@ class TestOAuth2Discovery:
         "https://resource.example.com/.well-known/oauth-protected-resource",
         timeout=5,
     )
+
+  @patch("httpx.AsyncClient.get")
+  @pytest.mark.asyncio
+  async def test_discover_resource_metadata_discard_other_path_trailing_slash(
+      self, mock_get, resource_metadata
+  ):
+    """Test a trailing-slash resource on another path is still discarded."""
+    resource_metadata.resource = "https://resource.example.com/tenant2/"
+    mock_get.return_value = self.mock_success_response(resource_metadata)
+    discovery_manager = OAuth2DiscoveryManager()
+    result = await discovery_manager.discover_resource_metadata(
+        "https://resource.example.com/tenant1/"
+    )
+    assert result is None
 
   @pytest.mark.parametrize(
       "client_cert_ctx, expected_url",

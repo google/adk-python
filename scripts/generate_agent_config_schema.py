@@ -143,6 +143,11 @@ class CustomGenerateJsonSchema(_FallbackGenerateJsonSchema):
         required.append("agent_class")
       base_def["required"] = required
 
+    if "ThinkingLevel" in defs:
+      enum_values = defs["ThinkingLevel"]["enum"]
+      if "XHIGH" not in enum_values:
+        enum_values.append("XHIGH")
+
     return json_schema
 
 

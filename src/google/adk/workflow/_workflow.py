@@ -463,8 +463,15 @@ class Workflow(BaseNode):
         logger.debug("node %s execute loop end.", ctx.node_path)
         return
 
-      await self._schedule_ready_nodes(loop_state, ctx)
-      await self._flush_node_checkpoint(loop_state, ctx)
+      # Drain tasks that finished while _handle_completion yielded during replay
+      # so their completions buffer downstream joins before a rerun they just
+      # unblocked on the sequence barrier can overwrite static_runs.
+      if not (
+          recovered_sequence_indices
+          and any(task.done() for task in loop_state.pending_tasks.values())
+      ):
+        await self._schedule_ready_nodes(loop_state, ctx)
+        await self._flush_node_checkpoint(loop_state, ctx)
 
       if not loop_state.pending_tasks:
         if loop_state.checkpointed_running_replayed - loop_state.replayed_nodes:
@@ -682,7 +689,7 @@ class Workflow(BaseNode):
         if run.state.status == NodeStatus.WAITING and run.state.interrupts:
           continue
 
-      if self._is_held_transfer(loop_state, ctx, node_name):
+      if self._is_held_for_replay(loop_state, ctx, node_name):
         held.append(node_name)
         continue
 
@@ -691,8 +698,8 @@ class Workflow(BaseNode):
 
       await self._start_buffered_node(loop_state, ctx, node_name)
 
-    # With nothing else in flight, nothing can release a held transfer, so
-    # start one and let the replay barrier report the divergence.
+    # With nothing else in flight, nothing can release a held node, so start
+    # one and let the replay barrier report the divergence.
     if held and not loop_state.pending_tasks:
       await self._start_buffered_node(loop_state, ctx, held[0])
 
@@ -741,24 +748,18 @@ class Workflow(BaseNode):
     )
     return not is_resolved_transfer, is_resolved_transfer
 
-  def _is_held_transfer(
+  def _is_held_for_replay(
       self, loop_state: _LoopState, ctx: Context, node_name: str
   ) -> bool:
-    """Check if a node must wait for its replay turn before starting.
+    """Check if a node must wait before starting during replay.
 
-    A recorded transfer with resolved interrupts runs its transfer target once
-    the replay sequence barrier releases it. Under max_concurrency it is
-    started only after that release and counted like any other node once it
-    runs. The one exception: with nothing else pending, nothing can release
-    it, so _schedule_ready_nodes starts one anyway and the barrier reports the
-    divergence.
+    Holds a rerun while its prior run is a pending ``join_arrivals`` entry of
+    a wait-for-all node recorded as consuming that run, until the node fires;
+    and a resolved transfer under ``max_concurrency`` until the replay
+    sequence barrier reaches it.
     """
     barrier = loop_state.replay_manager.sequence_barrier
-    if (
-        self.max_concurrency is None
-        or self.max_concurrency <= 0
-        or barrier is None
-    ):
+    if barrier is None:
       return False
     counters = loop_state.run_counters.get(ctx.node_path or "", {})
     run_id = str(counters.get(node_name, 0) + 1)
@@ -766,15 +767,41 @@ class Workflow(BaseNode):
     run = loop_state.runs.get(
         join_node_path(ctx.node_path or "", node_name, run_id)
     )
+    recovered = run.recovered_state if run else None
+    if node_name in loop_state.static_runs and loop_state.join_arrivals:
+      # A join recorded before the rerun, or with the rerun unrecorded,
+      # consumed the prior run; one recorded after it may have taken either.
+      order = {key: i for i, key in enumerate(barrier.sequence)}
+      rerun_index = order.get(f"{node_name}@{run_id}", len(order))
+      if f"{node_name}@{run_id}" in barrier.pending and (
+          recovered is None or recovered.interrupt_ids - recovered.resolved_ids
+      ):
+        rerun_index = len(order)
+      if any(
+          node_name in arrivals
+          and order.get(
+              f"{join_name}@"
+              + str(
+                  counters.get(join_name, 0)
+                  + len(loop_state.trigger_buffer.get(join_name, []))
+                  + 1
+              ),
+              len(order),
+          )
+          < rerun_index
+          for join_name, arrivals in loop_state.join_arrivals.items()
+      ):
+        return True
     if (
         event is None
         or event.is_set()
-        or run is None
-        or run.recovered_state is None
+        or self.max_concurrency is None
+        or self.max_concurrency <= 0
+        or recovered is None
     ):
       return False
     return self._classify_static_replay(
-        self._get_static_node_by_name(node_name), run.recovered_state
+        self._get_static_node_by_name(node_name), recovered
     )[1]
 
   def _pop_trigger(
