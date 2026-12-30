@@ -17,6 +17,7 @@ import logging
 from typing import Any
 
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import OpenApiSpecParser
+from jsonschema import Draft202012Validator
 import pytest
 
 
@@ -1353,3 +1354,126 @@ def test_sanitize_schema_types_removes_all_invalid_list(openapi_spec_generator):
 
   # Type field should be removed entirely
   assert "type" not in sanitized["schema"]
+
+
+def test_parse_preserves_object_values_in_schema_examples_and_defaults(
+    openapi_spec_generator,
+):
+  """Schema instance values remain valid after parsing an operation."""
+  value = {"type": "invoice", "amount": 1}
+  schema = {
+      "type": "object",
+      "properties": {"amount": {"type": "INTEGER"}},
+      "default": value,
+      "enum": [value],
+      "examples": [{"type": "STRING", "amount": 1}],
+  }
+  spec = create_minimal_openapi_spec()
+  spec["paths"]["/test"]["get"]["parameters"] = [
+      {"name": "filter", "in": "query", "schema": schema}
+  ]
+
+  parsed = openapi_spec_generator.parse(spec)[0].parameters[0].param_schema
+  result = parsed.model_dump(exclude_none=True)
+
+  assert parsed.default == value
+  assert parsed.enum == [value]
+  assert parsed.examples == [{"type": "STRING", "amount": 1}]
+  assert result["properties"]["amount"]["type"] == "integer"
+  assert Draft202012Validator(result).is_valid(value)
+
+
+@pytest.mark.parametrize("keyword", ["example", "const"])
+def test_sanitize_preserves_literal_schema_values(
+    openapi_spec_generator, keyword
+):
+  value = {"type": "invoice", "schema": {"type": "STRING"}}
+  spec = {
+      "components": {
+          "schemas": {
+              "Payload": {
+                  "type": "OBJECT",
+                  "properties": {"amount": {"type": "INTEGER"}},
+                  keyword: value,
+              }
+          }
+      }
+  }
+
+  sanitized = openapi_spec_generator._sanitize_schema_types(spec)
+  payload = sanitized["components"]["schemas"]["Payload"]
+
+  assert payload[keyword] == value
+  assert payload["type"] == "object"
+  assert payload["properties"]["amount"]["type"] == "integer"
+  assert spec["components"]["schemas"]["Payload"]["type"] == "OBJECT"
+
+
+def test_sanitize_normalizes_types_in_nested_schema_keywords(
+    openapi_spec_generator,
+):
+  """Types in nested schemas under schema keywords are still normalized."""
+  spec = {
+      "schema": {
+          "type": "ARRAY",
+          "items": {"type": "STRING"},
+          "allOf": [{"type": "OBJECT"}],
+          "additionalProperties": {"type": "INTEGER"},
+          "$defs": {"Inner": {"type": "BOOLEAN"}},
+      }
+  }
+
+  sanitized = openapi_spec_generator._sanitize_schema_types(spec)["schema"]
+
+  assert sanitized["type"] == "array"
+  assert sanitized["items"]["type"] == "string"
+  assert sanitized["allOf"][0]["type"] == "object"
+  assert sanitized["additionalProperties"]["type"] == "integer"
+  assert sanitized["$defs"]["Inner"]["type"] == "boolean"
+
+
+def test_sanitize_preserves_values_outside_schemas(openapi_spec_generator):
+  """Examples and extensions outside schemas keep their literal values."""
+  value = {"schema": {"type": "invoice"}, "schemas": {"A": {"type": "Any"}}}
+  spec = {
+      "paths": {
+          "/pets": {
+              "get": {
+                  "x-vendor": value,
+                  "parameters": [{
+                      "name": "q",
+                      "in": "query",
+                      "schema": {"type": "STRING"},
+                      "example": value,
+                  }],
+                  "responses": {
+                      "200": {
+                          "headers": {"x-next": {"schema": {"type": "STRING"}}},
+                          "content": {
+                              "application/json": {
+                                  "schema": {"type": "OBJECT"},
+                                  "example": value,
+                                  "examples": {"one": {"value": value}},
+                              },
+                              "x-world/x-vrml": {"schema": {"type": "STRING"}},
+                          },
+                      }
+                  },
+              }
+          }
+      }
+  }
+
+  sanitized = openapi_spec_generator._sanitize_schema_types(spec)
+  operation = sanitized["paths"]["/pets"]["get"]
+  response = operation["responses"]["200"]
+  media = response["content"]["application/json"]
+
+  assert operation["x-vendor"] == value
+  assert operation["parameters"][0]["example"] == value
+  assert operation["parameters"][0]["schema"]["type"] == "string"
+  assert media["example"] == value
+  assert media["examples"]["one"]["value"] == value
+  assert media["schema"]["type"] == "object"
+  assert response["headers"]["x-next"]["schema"]["type"] == "string"
+  assert response["content"]["x-world/x-vrml"]["schema"]["type"] == "string"

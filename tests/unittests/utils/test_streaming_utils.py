@@ -139,6 +139,120 @@ class TestStreamingResponseAggregator:
     )
     assert not closed_response.content.parts[1].thought
 
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("use_progressive_sse", [True, False])
+  async def test_process_response_keeps_all_text_parts_in_one_chunk(
+      self, use_progressive_sse
+  ):
+    """All text parts of a single chunk are accumulated, not just the first.
+
+    A chunk can carry a thought part and a regular part together (common
+    when thinking is enabled); the aggregated response must keep both.
+    """
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, use_progressive_sse
+    ):
+      aggregator = streaming_utils.StreamingResponseAggregator()
+      response = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      parts=[
+                          types.Part(text="Thinking...", thought=True),
+                          types.Part(text="Hello"),
+                      ]
+                  )
+              )
+          ]
+      )
+      async for _ in aggregator.process_response(response):
+        pass
+
+      closed_response = aggregator.close()
+      assert closed_response is not None
+      assert len(closed_response.content.parts) == 2
+      assert closed_response.content.parts[0].text == "Thinking..."
+      assert closed_response.content.parts[0].thought
+      assert closed_response.content.parts[1].text == "Hello"
+      assert not closed_response.content.parts[1].thought
+
+  @pytest.mark.asyncio
+  async def test_non_progressive_function_call_first_chunk_is_not_partial(
+      self,
+  ):
+    """A chunk led by a function call stays a final event, so the call runs."""
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, False
+    ):
+      aggregator = streaming_utils.StreamingResponseAggregator()
+      response = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      parts=[
+                          types.Part.from_function_call(
+                              name="get_weather", args={"city": "Paris"}
+                          ),
+                          types.Part(text="Checking the weather."),
+                      ]
+                  )
+              )
+          ]
+      )
+      results = [r async for r in aggregator.process_response(response)]
+
+      assert len(results) == 1
+      assert not results[0].partial
+      assert results[0].content.parts[0].function_call.name == "get_weather"
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "second_part, expect_flush",
+      [
+          (types.Part.from_bytes(data=b"\x02", mime_type="audio/pcm"), False),
+          (types.Part.from_function_call(name="f", args={}), True),
+      ],
+  )
+  async def test_non_progressive_only_all_audio_chunk_skips_merged_text(
+      self, second_part, expect_flush
+  ):
+    """Only a chunk made entirely of audio holds back the merged text."""
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, False
+    ):
+      aggregator = streaming_utils.StreamingResponseAggregator()
+      text_response = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(parts=[types.Part(text="Hello")])
+              )
+          ]
+      )
+      audio_response = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      parts=[
+                          types.Part.from_bytes(
+                              data=b"\x00\x01", mime_type="audio/pcm"
+                          ),
+                          second_part,
+                      ]
+                  )
+              )
+          ]
+      )
+      async for _ in aggregator.process_response(text_response):
+        pass
+      results = [r async for r in aggregator.process_response(audio_response)]
+
+      if expect_flush:
+        assert len(results) == 2
+        assert results[0].content.parts[0].text == "Hello"
+      else:
+        assert len(results) == 1
+      assert results[-1].content.parts[0].inline_data is not None
+
   def test_close_with_no_responses(self):
     aggregator = streaming_utils.StreamingResponseAggregator()
     closed_response = aggregator.close()

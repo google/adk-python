@@ -22,6 +22,7 @@ from datetime import timedelta
 from datetime import timezone
 import enum
 import json
+import logging
 import os
 from pathlib import Path
 import stat
@@ -4209,10 +4210,52 @@ async def test_gcs_list_versions_skips_blobs_without_a_version_suffix() -> None:
   await service.save_artifact(
       **scope, filename="notes.txt", artifact=types.Part.from_text(text="v0")
   )
-  stray = service.bucket.blob("app/user1/sess1/notes.txt/checkpoint")
-  stray.upload_from_string(b"", content_type="text/plain")
+  for suffix in ("checkpoint", "01"):
+    stray = service.bucket.blob(f"app/user1/sess1/notes.txt/{suffix}")
+    stray.upload_from_string(b"", content_type="text/plain")
 
   assert await service.list_versions(**scope, filename="notes.txt") == [0]
+  assert await service.load_artifact(**scope, filename="notes.txt") is not None
+
+
+@pytest.mark.asyncio  # type: ignore[untyped-decorator]
+async def test_gcs_list_artifact_keys_skips_blobs_without_a_version_suffix(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """GcsArtifactService lists only keys that have at least one version."""
+  service = mock_gcs_artifact_service()  # type: ignore[no-untyped-call]
+  scope = {"app_name": "app", "user_id": "user1", "session_id": "sess1"}
+  for filename in ("quarter/report.txt", "user:profile.json"):
+    for _ in range(2):
+      await service.save_artifact(
+          **scope, filename=filename, artifact=types.Part.from_text(text="v")
+      )
+  for stray_name in (
+      "app/user1/sess1/stray.txt",
+      "app/user1/sess1/quarter/raw.csv",
+      "app/user1/sess1/quarter/empty/",
+      "app/user1/sess1/invalid/notes.txt",
+      "app/user1/sess1/padded.txt/01",
+      "app/user1/sess1/user:session.json/0",
+      "app/user1/user/stray.txt",
+      "app/user1/user/user:profile.json/latest",
+      "app/user1/user/user:padded.json/01",
+      "app/user1/user/exports/",
+      "app/user1/user/exports/2026",
+  ):
+    service.bucket.blob(stray_name).upload_from_string(b"")
+
+  with caplog.at_level(logging.WARNING):
+    keys = await service.list_artifact_keys(**scope)
+
+  assert keys == ["quarter/report.txt", "user:profile.json"]
+  assert not caplog.records
+  for key in keys:
+    assert await service.list_versions(**scope, filename=key) == [0, 1]
+    assert await service.load_artifact(**scope, filename=key) is not None
+  assert await service.list_artifact_keys(app_name="app", user_id="user1") == [
+      "user:profile.json"
+  ]
 
 
 @pytest.mark.asyncio  # type: ignore[untyped-decorator]
