@@ -26,7 +26,9 @@ behaviorally
 (driving the app lifespan and asserting routes are attached).
 """
 
+from contextlib import asynccontextmanager
 import logging
+from typing import AsyncIterator
 from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
@@ -48,8 +50,13 @@ from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.workflow import FunctionNode
 from google.adk.workflow import START
 from google.adk.workflow import Workflow
+import httpx
 import pytest
 from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+
+from ... import testing_utils
 
 
 def _route_paths(app: Starlette) -> set:
@@ -1170,3 +1177,141 @@ class TestAttachA2aRoutesToApp:
     paths = {getattr(r, "path", None) for r in app.routes}
     assert any(p and "agent-card" in p for p in paths)
     assert any(p == "/a2a/smoke" for p in paths)
+
+
+@pytest.mark.skipif(
+    not _compat.IS_A2A_V1, reason="ADK serves HTTP+JSON on a2a-sdk 1.x only"
+)
+class TestHttpJsonBinding:
+  """``to_a2a`` serves the HTTP+JSON binding whenever its card lists it."""
+
+  def _agent(self) -> LlmAgent:
+    return LlmAgent(
+        name="hello",
+        description="Says hello.",
+        model=testing_utils.MockModel.create(responses=["hello there"]),
+    )
+
+  def _card(self, *bindings: str, tenant: str = "") -> AgentCard:
+    card = _minimal_agent_card_dict()
+    card["supported_interfaces"] = [
+        {
+            "url": "http://localhost:8001",
+            "protocol_binding": binding,
+            "protocol_version": "1.0",
+            "tenant": tenant,
+        }
+        for binding in bindings
+    ]
+    return _compat.parse_agent_card(card)
+
+  @asynccontextmanager
+  async def _serve(self, app: Starlette) -> AsyncIterator[httpx.AsyncClient]:
+    async with app.router.lifespan_context(app):
+      async with httpx.AsyncClient(
+          transport=httpx.ASGITransport(app=app),
+          base_url="http://localhost:8001",
+      ) as http_client:
+        yield http_client
+
+  async def _ask(
+      self, http_client: httpx.AsyncClient, *bindings: str
+  ) -> tuple[str, list[str]]:
+    """Sends a message with the SDK's client; returns the reply and paths hit."""
+    from a2a.client import A2ACardResolver
+    from a2a.client import ClientConfig
+    from a2a.client import ClientFactory
+    from a2a.types import SendMessageRequest
+
+    paths = []
+
+    async def record(request: httpx.Request) -> None:
+      paths.append(request.url.path)
+
+    card = await A2ACardResolver(
+        http_client, "http://localhost:8001"
+    ).get_agent_card()
+    http_client.event_hooks["request"].append(record)
+    client = ClientFactory(
+        ClientConfig(
+            httpx_client=http_client,
+            supported_protocol_bindings=list(bindings),
+        )
+    ).create(card)
+    request = SendMessageRequest(
+        message=_compat.make_message(
+            message_id="m1",
+            role=_compat.ROLE_USER,
+            parts=[_compat.make_text_part("hi")],
+        )
+    )
+    reply = "".join([str(item) async for item in client.send_message(request)])
+    return reply, paths
+
+  async def test_generated_card_serves_an_http_json_only_client(self):
+    async with self._serve(to_a2a(self._agent(), port=8001)) as http_client:
+      reply, paths = await self._ask(http_client, "HTTP+JSON")
+
+    assert "hello there" in reply
+    assert paths == ["/message:stream"]
+
+  async def test_client_supporting_both_bindings_still_uses_json_rpc(self):
+    async with self._serve(to_a2a(self._agent(), port=8001)) as http_client:
+      reply, paths = await self._ask(http_client, "HTTP+JSON", "JSONRPC")
+
+    assert "hello there" in reply
+    assert paths == ["/"]
+
+  async def test_rpc_path_prefixes_the_http_json_routes(self):
+    app = to_a2a(self._agent(), port=8001, rpc_path="hello")
+    async with self._serve(app) as http_client:
+      prefixed = await http_client.get(
+          "/hello/tasks", headers={"A2A-Version": "1.0"}
+      )
+      root = await http_client.get("/tasks", headers={"A2A-Version": "1.0"})
+
+    assert prefixed.status_code == 200
+    assert root.status_code == 404
+
+  async def test_provided_card_listing_http_json_is_served(self):
+    app = to_a2a(self._agent(), agent_card=self._card("JSONRPC", "HTTP+JSON"))
+    async with self._serve(app) as http_client:
+      reply, _ = await self._ask(http_client, "HTTP+JSON")
+
+    assert "hello there" in reply
+
+  async def test_provided_json_rpc_card_adds_no_http_json_routes(self):
+    app = to_a2a(self._agent(), agent_card=self._card("JSONRPC"))
+    async with self._serve(app) as http_client:
+      card = (await http_client.get("/.well-known/agent-card.json")).json()
+      response = await http_client.get("/tasks", headers={"A2A-Version": "1.0"})
+
+    assert [i["protocolBinding"] for i in card["supportedInterfaces"]] == [
+        "JSONRPC"
+    ]
+    assert response.status_code == 404
+
+  async def test_nested_routes_added_in_lifespan_stay_reachable(self):
+    @asynccontextmanager
+    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+      app.routes.append(
+          Route("/health/live", lambda request: PlainTextResponse("ok"))
+      )
+      yield
+
+    app = to_a2a(self._agent(), port=8001, lifespan=lifespan)
+    async with self._serve(app) as http_client:
+      response = await http_client.get("/health/live")
+
+    assert response.text == "ok"
+
+  async def test_card_with_a_tenant_serves_tenant_paths(self):
+    app = to_a2a(
+        self._agent(),
+        agent_card=self._card("JSONRPC", "HTTP+JSON", tenant="acme"),
+    )
+    async with self._serve(app) as http_client:
+      reply, paths = await self._ask(http_client, "HTTP+JSON")
+
+    assert "hello there" in reply
+    assert paths == ["/acme/message:send"]

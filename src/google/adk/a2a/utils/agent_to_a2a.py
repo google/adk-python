@@ -96,6 +96,9 @@ def to_a2a(
 ) -> Starlette:
   """Convert an ADK BaseAgent or Workflow to an A2A Starlette application.
 
+  The app serves the A2A JSON-RPC binding. With a2a-sdk 1.x it also serves the
+  HTTP+JSON binding when the agent card lists it, as the generated card does.
+
   Args:
       agent: The ADK BaseAgent (e.g. LlmAgent) or Workflow to convert.
       host: The host for the A2A RPC URL (default: "localhost")
@@ -103,12 +106,14 @@ def to_a2a(
       protocol: The protocol for the A2A RPC URL (default: "http")
       rpc_path: Optional path prefix to serve the agent under, e.g.
         "analysis-agent". Leading/trailing slashes are ignored. When set, both
-        the JSON-RPC route and the well-known agent-card route are mounted under
+        the A2A routes and the well-known agent-card route are mounted under
         this prefix instead of at the root. Defaults to "" (mount at root). A
         caller-provided agent_card's advertised url is not rewritten; a warning
         is logged if both agent_card and a non-empty rpc_path are supplied.
       agent_card: Optional pre-built AgentCard object or path to agent card
         JSON. If not provided, will be built automatically from the agent.
+        A provided card is served as-is, so HTTP+JSON is available only if one
+        of its ``supported_interfaces`` lists it.
       push_config_store: Optional A2A push notification config store. If not
         provided, an in-memory store will be created so push-notification config
         RPC methods are supported.
@@ -265,6 +270,7 @@ def to_a2a(
       final_agent_card = provided_agent_card
     else:
       final_agent_card = await card_builder.build()
+      _compat.advertise_http_json(final_agent_card)
 
     _compat.attach_a2a_routes_to_app(
         app,
