@@ -140,7 +140,7 @@ class PlanReActPlanner(BasePlanner):
       if reasoning_text.endswith(FINAL_ANSWER_TAG):
         reasoning_text = reasoning_text[: -len(FINAL_ANSWER_TAG)]
       reasoning_text = self._strip_planning_tags(reasoning_text)
-      if reasoning_text:
+      if reasoning_text.strip():
         reasoning_part = types.Part(text=reasoning_text)
         self._mark_as_thought(reasoning_part)
         preserved_parts.append(reasoning_part)
@@ -154,7 +154,9 @@ class PlanReActPlanner(BasePlanner):
       response_text = response_part.text or ''
       # If the part is a text part with a leading planning/reasoning/action tag,
       # label it as reasoning and strip all tags to produce clean text.
-      if response_text and response_text.startswith(self._PLANNING_TAGS):
+      if response_text and response_text.lstrip().startswith(
+          self._PLANNING_TAGS
+      ):
         response_part.text = self._strip_planning_tags(response_text)
         self._mark_as_thought(response_part)
       preserved_parts.append(response_part)
