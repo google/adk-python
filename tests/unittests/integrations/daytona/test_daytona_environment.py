@@ -12,19 +12,45 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for DaytonaEnvironment."""
+"""Tests for DaytonaEnvironment with SDK 0.x, which runs on Daytona v0.
+
+The test extra installs SDK 2.x, so stand-ins replace the names that
+DaytonaEnvironment imports from SDK 0.x. test_daytona_v2_sandbox.py has the
+tests with SDK 2.x.
+"""
 
 import contextlib
 from pathlib import Path
+import sys
+import types
 from unittest import mock
 
-import daytona
-from daytona import CreateSandboxFromImageParams
-from daytona import CreateSandboxFromSnapshotParams
-from daytona import DaytonaError
-from daytona import DaytonaNotFoundError
 from google.adk.integrations.daytona._daytona_environment import DaytonaEnvironment
 import pytest
+
+
+class CreateSandboxFromImageParams(types.SimpleNamespace):
+  pass
+
+
+class CreateSandboxFromSnapshotParams(types.SimpleNamespace):
+  pass
+
+
+class DaytonaConfig(types.SimpleNamespace):
+  pass
+
+
+class DaytonaError(Exception):
+  status_code = None
+
+
+class DaytonaNotFoundError(DaytonaError):
+  pass
+
+
+class DaytonaConflictError(DaytonaError):
+  pass
 
 
 def _make_sandbox() -> mock.MagicMock:
@@ -45,15 +71,28 @@ def _sandbox() -> mock.MagicMock:
 
 
 @pytest.fixture(name="daytona_patch")
-def _daytona_patch(sandbox: mock.MagicMock):
-  """Patch AsyncDaytona to return a mock client."""
+def _daytona_patch(sandbox: mock.MagicMock, monkeypatch):
+  """Install SDK 0.x with an AsyncDaytona that returns a mock client."""
   mock_client = mock.MagicMock(name="AsyncDaytona")
   mock_client.create = mock.AsyncMock(return_value=sandbox)
   mock_client.close = mock.AsyncMock()
 
-  with mock.patch.object(daytona, "AsyncDaytona", autospec=True) as mock_class:
-    mock_class.return_value = mock_client
-    yield mock_class
+  mock_class = mock.Mock(return_value=mock_client)
+  sdk = types.ModuleType("daytona")
+  sdk.AsyncDaytona = mock_class
+  for name in (
+      CreateSandboxFromImageParams,
+      CreateSandboxFromSnapshotParams,
+      DaytonaConfig,
+      DaytonaConflictError,
+      DaytonaError,
+      DaytonaNotFoundError,
+  ):
+    setattr(sdk, name.__name__, name)
+  monkeypatch.setitem(sys.modules, "daytona", sdk)
+  # SDK 0.x has no daytona.v2, so importing it fails.
+  monkeypatch.setitem(sys.modules, "daytona.v2", None)
+  return mock_class
 
 
 async def test_initialize_creates_sandbox(daytona_patch, sandbox):
@@ -92,6 +131,14 @@ async def test_initialize_creates_sandbox_default(daytona_patch, sandbox):
   assert params.auto_stop_interval == 5
   assert params.auto_delete_interval == 0
   assert env._sandbox is sandbox
+
+
+async def test_initialize_without_sdk_names_the_extra(monkeypatch):
+  monkeypatch.setitem(sys.modules, "daytona", None)
+  monkeypatch.setitem(sys.modules, "daytona.v2", None)
+
+  with pytest.raises(ImportError, match=r"pip install google-adk\[daytona\]"):
+    await DaytonaEnvironment().initialize()
 
 
 async def test_initialize_is_idempotent(daytona_patch, sandbox):
@@ -322,8 +369,6 @@ async def test_write_file_resolves_relative_path(daytona_patch, sandbox):
 
 
 async def test_initialize_propagates_api_key_and_url(daytona_patch, sandbox):
-  from daytona import DaytonaConfig
-
   env = DaytonaEnvironment(api_key="my-key", api_url="my-url")
   await env.initialize()
 

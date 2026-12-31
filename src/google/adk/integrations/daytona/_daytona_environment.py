@@ -23,6 +23,7 @@ import logging
 import os
 from pathlib import Path
 from pathlib import PurePosixPath
+from typing import Any
 from typing import cast
 from typing import Protocol
 from typing import TYPE_CHECKING
@@ -34,12 +35,16 @@ from ...environment._base_environment import ExecutionResult
 from ...environment._base_environment import resolve_sandbox_path
 
 if TYPE_CHECKING:
-  from daytona import AsyncDaytona
-  from daytona import AsyncSandbox
-  from daytona import ExecuteResponse
-  from daytona import Image
+  # Types are checked against SDK 2.x, which keeps the 0.x classes in
+  # daytona.v0.
+  from daytona import AsyncDaytonaV0Client
+  from daytona.v0 import AsyncSandbox
+  from daytona.v0 import ExecuteResponse
+  from daytona.v0 import Image
+  from daytona.v2 import ImageBuilder
 
   from ...agents.context import Context
+  from ._daytona_v2_sandbox import DaytonaV2Sandbox
 
 
 class _ClosableBytesStream(Protocol):
@@ -60,19 +65,33 @@ _DEFAULT_TIMEOUT = 300
 _SANDBOX_HOME = "/workspaces"
 
 
+def _has_sdk_v2() -> bool:
+  """Returns whether SDK 2.x is installed. SDK 0.x has no ``daytona.v2``."""
+  try:
+    import daytona.v2  # noqa: F401
+  except ImportError:
+    return False
+  return True
+
+
 class DaytonaEnvironment(BaseEnvironment):
   """A persistent remote workspace backed by a Daytona sandbox.
 
   Provides file CRUD and shell execution inside an isolated remote sandbox.
   One sandbox is created on ``initialize()`` and killed on ``close()``.
 
-  Requires the ``daytona`` extra: ``pip install google-adk[daytona]``.
+  Requires the ``daytona`` extra: ``pip install google-adk[daytona]``. It
+  installs SDK 2.x, with which the sandbox runs on Daytona v2.
+
+  Daytona v2 runs only on Daytona Cloud. For a self-hosted Daytona or another
+  custom ``api_url``, install ``daytona>=0.191,<1`` instead of the extra. The
+  environment then uses SDK 0.x and Daytona v0.
   """
 
   def __init__(
       self,
       *,
-      image: str | Image | None = None,
+      image: str | Image | ImageBuilder | None = None,
       timeout: int = _DEFAULT_TIMEOUT,
       api_key: str | None = None,
       api_url: str | None = None,
@@ -81,10 +100,17 @@ class DaytonaEnvironment(BaseEnvironment):
     """Create a Daytona environment.
 
     Args:
-      image: Daytona template/image name used to create the sandbox.
-      timeout: Sandbox time-to-live / timeout in seconds.
+      image: Image used to create the sandbox: a registry reference such as
+        ``python:3.12``, an ``ImageBuilder`` of SDK 2.x or an ``Image`` of SDK
+        0.x. With SDK 2.x, also the name or ID of an image in Daytona. If
+        ``None``, Daytona's default image is used.
+      timeout: Sandbox time-to-live in seconds, reset on every operation, and
+        the timeout of a command that is executed without one. The sandbox
+        lives at least 60 seconds.
       api_key: Daytona API key. If ``None``, the environment variable is used.
-      api_url: Daytona API URL. If ``None``, defaults to Daytona Cloud API.
+      api_url: Daytona API URL. If ``None``, defaults to Daytona Cloud API. Any
+        other URL needs SDK 0.x; with SDK 2.x, ``initialize()`` raises
+        ``ValueError`` for it.
       env_vars: Environment variables set inside the sandbox.
     """
     self._image = image
@@ -92,8 +118,10 @@ class DaytonaEnvironment(BaseEnvironment):
     self._api_key = api_key
     self._api_url = api_url
     self._env_vars = env_vars
+    self._v2_sandbox: DaytonaV2Sandbox | None = None  # Only with SDK 2.x.
+    # Only with SDK 0.x.
     self._sandbox: AsyncSandbox | None = None
-    self._client: AsyncDaytona | None = None  # To hold AsyncDaytona instance
+    self._client: AsyncDaytonaV0Client | None = None
 
   @property
   @override
@@ -103,13 +131,35 @@ class DaytonaEnvironment(BaseEnvironment):
 
   @override
   async def initialize(self, *, ctx: Context | None = None) -> None:
-    if self._sandbox is not None:
+    if self._v2_sandbox is not None or self._sandbox is not None:
       return
-    self._sandbox = await self._create_sandbox()
+    if _has_sdk_v2():
+      from ._daytona_v2_sandbox import DaytonaV2Sandbox
+
+      # An empty string stands for the default, as with SDK 0.x.
+      self._v2_sandbox = await DaytonaV2Sandbox.create(
+          # SDK 2.x refuses an Image of SDK 0.x itself.
+          image=cast("str | ImageBuilder | None", self._image or None),
+          timeout=self._timeout,
+          api_key=self._api_key or None,
+          api_url=self._api_url,
+          env_vars=self._env_vars,
+          working_dir=_SANDBOX_HOME,
+      )
+    else:
+      self._sandbox = await self._create_sandbox()
     self._is_initialized = True
 
   @override
   async def close(self) -> None:
+    if self._v2_sandbox is not None:
+      try:
+        await self._v2_sandbox.close()
+      finally:
+        self._v2_sandbox = None
+        self._is_initialized = False
+      return
+
     if self._sandbox is not None:
       await self._sandbox.delete()
       self._sandbox = None
@@ -128,6 +178,9 @@ class DaytonaEnvironment(BaseEnvironment):
       timeout: float | None = None,
       ctx: Context | None = None,
   ) -> ExecutionResult:
+    if self._v2_sandbox is not None:
+      return await self._v2_sandbox.execute(command, timeout=timeout)
+
     sandbox = await self._ensure_sandbox()
 
     # timeout needs to be int for daytona SDK
@@ -163,6 +216,9 @@ class DaytonaEnvironment(BaseEnvironment):
       ctx: Context | None = None,
   ) -> bytes:
     resolved = self._resolve_path(path)
+    if self._v2_sandbox is not None:
+      return await self._v2_sandbox.read_file(resolved)
+
     sandbox = await self._ensure_sandbox()
     try:
       content = await sandbox.fs.download_file(resolved)
@@ -183,10 +239,17 @@ class DaytonaEnvironment(BaseEnvironment):
       *,
       ctx: Context | None = None,
   ) -> AsyncGenerator[bytes, None]:
+    resolved = self._resolve_path(path)
+    if self._v2_sandbox is not None:
+      stream = self._v2_sandbox.read_file_stream(resolved)
+      async with contextlib.aclosing(stream):
+        async for chunk in stream:
+          yield chunk
+      return
+
     from daytona import DaytonaError
     from daytona import DaytonaNotFoundError
 
-    resolved = self._resolve_path(path)
     sandbox = await self._ensure_sandbox()
     received = False
     try:
@@ -224,6 +287,12 @@ class DaytonaEnvironment(BaseEnvironment):
       ctx: Context | None = None,
   ) -> None:
     resolved = self._resolve_path(path)
+    if self._v2_sandbox is not None:
+      if isinstance(content, str):
+        content = content.encode("utf-8")
+      await self._v2_sandbox.write_file(resolved, content)
+      return
+
     sandbox = await self._ensure_sandbox()
 
     # Create parent directory recursively to prevent upload failures
@@ -259,8 +328,8 @@ class DaytonaEnvironment(BaseEnvironment):
   async def _create_sandbox(self) -> AsyncSandbox:
     try:
       from daytona import AsyncDaytona
-      from daytona import CreateSandboxFromImageParams
-      from daytona import CreateSandboxFromSnapshotParams
+      from daytona import CreateSandboxFromImageParams  # type: ignore[attr-defined]  # Not in SDK 2.x.
+      from daytona import CreateSandboxFromSnapshotParams  # type: ignore[attr-defined]  # Not in SDK 2.x.
       from daytona import DaytonaConfig
     except ImportError as e:
       raise ImportError(
@@ -268,14 +337,16 @@ class DaytonaEnvironment(BaseEnvironment):
           " it with `pip install google-adk[daytona]`."
       ) from e
 
-    config_args = {}
+    config_args: dict[str, Any] = {}
     if self._api_key:
       config_args["api_key"] = self._api_key
     if self._api_url:
       config_args["api_url"] = self._api_url
 
     config = DaytonaConfig(**config_args) if config_args else None
-    self._client = AsyncDaytona(config=config)
+    # This is SDK 0.x, whose AsyncDaytona is the v0 client itself.
+    client = cast("AsyncDaytonaV0Client", AsyncDaytona(config=config))
+    self._client = client
 
     auto_stop_interval_mins = self._timeout // 60
     if self._timeout > 0 and auto_stop_interval_mins == 0:
@@ -297,7 +368,7 @@ class DaytonaEnvironment(BaseEnvironment):
           auto_delete_interval=0,
       )
 
-    return await self._client.create(params)
+    return await client.create(params)
 
   async def _ensure_sandbox(self) -> AsyncSandbox:
     sandbox = self._sandbox

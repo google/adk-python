@@ -22,18 +22,19 @@ model-generated code safely and keeping the host clean.
    pip install google-adk[daytona]
    ```
 
-1. Set your Daytona configuration. Get a server and API key by following the
-   Daytona installation guide (e.g. self-hosted or via Daytona Cloud).
-
-   If you are using Daytona Cloud, you only need to set:
+1. Create an API key in the [Daytona dashboard](https://app.daytona.com) and
+   set it:
 
    ```bash
    export DAYTONA_API_KEY="your-api-key"
    ```
 
-   If you are using a self-hosted Daytona server, also set:
+   The `daytona` extra installs the Daytona SDK 2.x, which works only with
+   Daytona Cloud. If you are using a self-hosted Daytona server, install the SDK
+   0.x instead of the extra, and also set the URL of the server:
 
    ```bash
+   pip install google-adk "daytona>=0.191,<1"
    export DAYTONA_API_URL="your-api-url"
    ```
 
@@ -81,7 +82,8 @@ EnvironmentToolset(
 )
 ```
 
-- `timeout` bounds the sandbox lifetime in seconds.
-- By default, it will spin up a sandbox from the built-in default Python snapshot.
+- `timeout` is the time in seconds after which an unused sandbox is deleted.
+- By default, it will spin up a sandbox from Daytona's default image, which
+  includes Python.
   If you want to use a custom Docker image instead, you can pass it to the
   `image` parameter (e.g. `image="python:3.12"`).
