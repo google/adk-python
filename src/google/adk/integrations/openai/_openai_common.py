@@ -30,6 +30,7 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Mapping
 import inspect
+import json
 import logging
 import os
 import re
@@ -42,6 +43,9 @@ from pydantic import Field
 from pydantic import model_validator
 from pydantic import ValidationError
 
+from ...models._malformed_function_calls import report_malformed_function_calls
+from ...models.llm_response import LlmResponse
+
 logger = logging.getLogger("google_adk." + __name__)
 
 __all__ = [
@@ -50,8 +54,11 @@ __all__ = [
     "OpenAIReasoningEffort",
     "build_api_key",
     "build_reasoning_effort",
+    "is_cut_off",
     "is_reasoning_model",
     "map_finish_reason",
+    "parse_tool_arguments",
+    "report_malformed_calls",
     "serialize_system_instruction",
     "strip_unsupported_sampling_params",
     "supported_efforts",
@@ -489,6 +496,62 @@ def map_finish_reason(
   if not finish_reason:
     return None
   return types.FinishReason.FINISH_REASON_UNSPECIFIED
+
+
+def is_cut_off(finish_reason: types.FinishReason | None) -> bool:
+  """Whether a finish reason says that the model did not finish its reply."""
+  return finish_reason in (
+      types.FinishReason.MAX_TOKENS,
+      types.FinishReason.SAFETY,
+      types.FinishReason.OTHER,
+  )
+
+
+def parse_tool_arguments(
+    arguments: str | None, *, cut_off: bool
+) -> dict[str, Any] | None:
+  """Parses the arguments of a tool call.
+
+  Args:
+    arguments: The arguments as the model wrote them.
+    cut_off: Whether the reply stopped before the model finished it.
+
+  Returns:
+    The arguments, or None if they are not a JSON object. A call with no
+    arguments gives an empty dict, unless the reply was cut off: then the model
+    may not have got to them.
+  """
+  # Some OpenAI-compatible backends send null for a call with no arguments.
+  if not arguments or arguments.strip() in ("", "null"):
+    return None if cut_off else {}
+  try:
+    parsed = json.loads(arguments)
+  except (ValueError, RecursionError):
+    return None
+  return parsed if isinstance(parsed, dict) else None
+
+
+def report_malformed_calls(
+    response: LlmResponse, names: list[str], *, cut_off: bool
+) -> LlmResponse:
+  """Reports the calls that `parse_tool_arguments` returned None for.
+
+  Args:
+    response: The final response without those calls, changed in place. If the
+      reply was cut off, its other calls are removed too, so that no part of an
+      unfinished batch runs.
+    names: Names of those calls. The response is left as it is when there are
+      none.
+    cut_off: Whether the reply stopped before the model finished it.
+
+  Returns:
+    The same response.
+  """
+  if names and cut_off and response.content:
+    response.content.parts = [
+        part for part in response.content.parts or [] if not part.function_call
+    ]
+  return report_malformed_function_calls(response, names)
 
 
 def build_api_key(
