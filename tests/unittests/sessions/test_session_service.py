@@ -1808,6 +1808,81 @@ async def test_number_valued_state_delta_is_stored_exactly(
   assert {key: reloaded.state[key] for key in numbers} == numbers
 
 
+# Half of an emoji, as json.loads() returns it from a string cut mid-character.
+_LONE_SURROGATE_TEXT = 'cut \ud83d'
+
+
+@pytest.mark.asyncio
+async def test_lone_surrogate_state_survives_a_later_state_delta(
+    session_service,
+):
+  """A lone surrogate in state does not make sessions unreadable."""
+  await session_service.create_session(
+      app_name='my_app', user_id='u1', session_id='other'
+  )
+  prefixes = ('', 'user:', 'app:')
+  session = await session_service.create_session(
+      app_name='my_app',
+      user_id='u1',
+      session_id='s1',
+      state={prefix + 'text': _LONE_SURROGATE_TEXT for prefix in prefixes},
+  )
+  # The second append merges into state that the first one rewrote.
+  for i in range(2):
+    event = Event(
+        invocation_id=f'inv{i}',
+        author='user',
+        actions=EventActions(
+            state_delta={prefix + 'count': i for prefix in prefixes}
+        ),
+    )
+    await session_service.append_event(session=session, event=event)
+
+  reloaded = await session_service.get_session(
+      app_name='my_app', user_id='u1', session_id='s1'
+  )
+  expected = {}
+  for prefix in prefixes:
+    expected[prefix + 'text'] = _LONE_SURROGATE_TEXT
+    expected[prefix + 'count'] = 1
+  assert reloaded.state == expected
+  listed = await session_service.list_sessions(app_name='my_app', user_id='u1')
+  assert {s.id: s.state for s in listed.sessions} == {
+      's1': expected,
+      'other': {k: v for k, v in expected.items() if ':' in k},
+  }
+
+
+@pytest.mark.asyncio
+async def test_event_with_lone_surrogate_round_trips(session_service):
+  """An event holding a lone surrogate is stored and reloaded unchanged."""
+  session = await session_service.create_session(
+      app_name='my_app', user_id='u1', session_id='s1'
+  )
+  event = Event(
+      invocation_id='inv1',
+      author='user',
+      content=types.Content(
+          role='user',
+          parts=[
+              types.Part(text=_LONE_SURROGATE_TEXT),
+              types.Part.from_bytes(data=b'\x00\xff', mime_type='image/png'),
+              types.Part.from_function_response(
+                  name='tool', response={'result': _LONE_SURROGATE_TEXT}
+              ),
+          ],
+      ),
+      actions=EventActions(state_delta={'text': _LONE_SURROGATE_TEXT}),
+  )
+  await session_service.append_event(session=session, event=event)
+
+  reloaded = await session_service.get_session(
+      app_name='my_app', user_id='u1', session_id='s1'
+  )
+  assert reloaded.events == [event]
+  assert reloaded.state == {'text': _LONE_SURROGATE_TEXT}
+
+
 # Integers outside the signed 64-bit range, such as an unsigned 64-bit hash.
 _LARGE_INTEGERS = {
     'uint64_hash': 2**64 - 1,

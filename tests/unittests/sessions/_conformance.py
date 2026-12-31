@@ -229,6 +229,11 @@ _BUFFERED_DIVERGENCES = {
 }
 
 
+_LONE_SURROGATE_REASON = (
+    'Stored with model_dump_json(), which raises on a lone surrogate.'
+)
+
+
 @contextlib.asynccontextmanager
 async def _make_per_agent_database(
     tmp_path: pathlib.Path,
@@ -258,8 +263,24 @@ BACKENDS = [
     _Backend(
         'redis',
         _make_redis,
+        divergences={
+            'test_lone_surrogate_state_survives_a_later_state_delta': (
+                _LONE_SURROGATE_REASON
+            ),
+            'test_event_with_lone_surrogate_round_trips': (
+                _LONE_SURROGATE_REASON
+            ),
+        },
     ),
-    _Backend('mongodb', _make_mongodb),
+    _Backend(
+        'mongodb',
+        _make_mongodb,
+        divergences={
+            'test_event_with_lone_surrogate_round_trips': (
+                _LONE_SURROGATE_REASON
+            ),
+        },
+    ),
     _Backend('per_agent_database', _make_per_agent_database),
     _Backend(
         'buffered_in_memory',

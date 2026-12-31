@@ -32,6 +32,8 @@ import aiosqlite
 from google.adk.platform import time as platform_time
 from google.adk.platform import uuid as platform_uuid
 from google.adk.utils import _json_utils
+from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError
 from typing_extensions import override
 
 from . import _session_util
@@ -97,6 +99,11 @@ _MERGE_STATE_SQL = """
       """.replace(
     "{delta_json}", _JSON_TEXT_SQL.format(source="{delta}")
 ).replace("{state_json}", _JSON_TEXT_SQL.format(source="{state}"))
+
+# Reads a state column as bytes. The merge above writes a lone surrogate, such as
+# half of a cut emoji, as three bytes that are not valid UTF-8, and sqlite3
+# cannot decode a TEXT column that holds them. json.loads() can.
+_STATE_COLUMN = "CAST(state AS BLOB) AS state"
 
 APP_STATES_TABLE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS app_states (
@@ -199,6 +206,27 @@ def _decode_state(
       raise ValueError("Persisted session state keys must be strings.")
     state[key] = item
   return state
+
+
+def _encode_event(event: Event) -> str:
+  """Serializes an event to JSON, keeping lone surrogates as escapes."""
+  try:
+    return event.model_dump_json(exclude_none=True)
+  except PydanticSerializationError:
+    # pydantic writes UTF-8, which has no form for a lone surrogate, such as
+    # half of a cut emoji. json.dumps() writes it as an escape.
+    return json.dumps(event.model_dump(mode="json", exclude_none=True))
+
+
+def _decode_event(event_data: str) -> Event:
+  """Deserializes an event written by _encode_event."""
+  try:
+    return Event.model_validate_json(event_data)
+  except ValidationError:
+    # pydantic's JSON parser rejects the escape of a lone surrogate.
+    if "\\ud" not in event_data:
+      raise
+    return Event.model_validate(json.loads(event_data))
 
 
 class SqliteSessionService(BaseSessionService):
@@ -332,8 +360,8 @@ class SqliteSessionService(BaseSessionService):
           db, app_name, user_id, session_id
       )
       async with db.execute(
-          "SELECT state, update_time FROM sessions WHERE app_name=? AND"
-          " user_id=? AND id=?",
+          f"SELECT {_STATE_COLUMN}, update_time FROM sessions WHERE app_name=?"
+          " AND user_id=? AND id=?",
           (app_name, user_id, session_id),
       ) as cursor:
         session_row = await cursor.fetchone()
@@ -377,7 +405,7 @@ class SqliteSessionService(BaseSessionService):
 
     # Deserialize events and reverse to chronological order
     events = [
-        Event.model_validate_json(event_data)
+        _decode_event(event_data)
         for event_data in reversed(storage_events_data)
     ]
 
@@ -399,14 +427,15 @@ class SqliteSessionService(BaseSessionService):
       # Fetch sessions
       if user_id is not None:
         session_rows = await db.execute_fetchall(
-            "SELECT id, user_id, state, update_time FROM sessions WHERE"
-            " app_name=? AND user_id=? ORDER BY update_time, user_id, id",
+            f"SELECT id, user_id, {_STATE_COLUMN}, update_time FROM sessions"
+            " WHERE app_name=? AND user_id=? ORDER BY update_time,"
+            " user_id, id",
             (app_name, user_id),
         )
       else:
         session_rows = await db.execute_fetchall(
-            "SELECT id, user_id, state, update_time FROM sessions WHERE"
-            " app_name=? ORDER BY update_time, user_id, id",
+            f"SELECT id, user_id, {_STATE_COLUMN}, update_time FROM sessions"
+            " WHERE app_name=? ORDER BY update_time, user_id, id",
             (app_name,),
         )
 
@@ -421,7 +450,8 @@ class SqliteSessionService(BaseSessionService):
           user_states_map[user_id] = user_state
       else:
         async with db.execute(
-            "SELECT user_id, state FROM user_states WHERE app_name=?",
+            f"SELECT user_id, {_STATE_COLUMN} FROM user_states WHERE"
+            " app_name=?",
             (app_name,),
         ) as cursor:
           async for row in cursor:
@@ -512,7 +542,7 @@ class SqliteSessionService(BaseSessionService):
           session.id,
           event.invocation_id,
           event.timestamp,
-          _without_temp_delta_state(event).model_dump_json(exclude_none=True),
+          _encode_event(_without_temp_delta_state(event)),
       ))
 
     async with self._get_db_connection() as db:
@@ -678,7 +708,9 @@ class SqliteSessionService(BaseSessionService):
       self, db: aiosqlite.Connection, app_name: str
   ) -> dict[str, Any]:
     return await self._get_state(
-        db, "SELECT state FROM app_states WHERE app_name=?", (app_name,)
+        db,
+        f"SELECT {_STATE_COLUMN} FROM app_states WHERE app_name=?",
+        (app_name,),
     )
 
   async def _get_user_state(
@@ -686,7 +718,8 @@ class SqliteSessionService(BaseSessionService):
   ) -> dict[str, Any]:
     return await self._get_state(
         db,
-        "SELECT state FROM user_states WHERE app_name=? AND user_id=?",
+        f"SELECT {_STATE_COLUMN} FROM user_states WHERE app_name=? AND"
+        " user_id=?",
         (app_name, user_id),
     )
 
