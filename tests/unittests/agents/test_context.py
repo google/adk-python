@@ -841,6 +841,7 @@ class TestContextGetInvocationContext:
     mock_copy.invocation_id = "inv-1"
     mock_copy.session = mock_invocation_context.session
     mock_copy._enqueue_event = AsyncMock()
+    mock_copy.plugin_manager.plugins = []
     mock_copy.model_copy.return_value = mock_copy
     mock_invocation_context.model_copy.return_value = mock_copy
 

@@ -426,6 +426,19 @@ class NodeRunner:
       ctx.output = self._node._validate_output_data(ctx._delegated_output)
 
   async def _run_node_loop(self, ctx: Context, node_input: Any) -> None:
+    """Keep both hooks inside wait_for, in the task that drives the node."""
+    manager = ctx._invocation_context.plugin_manager
+    if not manager.plugins:
+      await self._iterate_node(ctx, node_input)
+      return
+
+    try:
+      await manager.run_before_node_callback(node=self._node, ctx=ctx)
+      await self._iterate_node(ctx, node_input)
+    finally:
+      await manager.run_after_node_callback(node=self._node, ctx=ctx)
+
+  async def _iterate_node(self, ctx: Context, node_input: Any) -> None:
     """Iterate node.run(), track events in context, and enqueue them."""
     from ..utils.context_utils import Aclosing
 
