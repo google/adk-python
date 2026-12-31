@@ -913,3 +913,37 @@ async def test_context_run_node_delegates_to_dynamic_node_executor(
   assert args[0] is ctx
   assert args[1] is mock_node
   assert kwargs.get("node_input") == "test_input"
+
+
+class TestContextOutput:
+  """Test Context.output property validation."""
+
+  def test_set_output_without_interrupts(self, mock_invocation_context):
+    """Setting output succeeds when no interrupts are pending."""
+    ctx = Context(mock_invocation_context)
+
+    ctx.output = {"status": "done"}
+
+    assert ctx.output == {"status": "done"}
+
+  def test_set_output_twice_raises_value_error(self, mock_invocation_context):
+    """Setting output a second time raises ValueError and keeps original."""
+    ctx = Context(mock_invocation_context)
+    ctx.output = "first"
+
+    with pytest.raises(ValueError, match="already set"):
+      ctx.output = "second"
+
+    assert ctx.output == "first"
+
+  def test_set_output_with_interrupt_ids_raises_value_error(
+      self, mock_invocation_context
+  ):
+    """Setting output while interrupt_ids is non-empty raises ValueError."""
+    ctx = Context(mock_invocation_context)
+    ctx._interrupt_ids.add("human_review")
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+      ctx.output = {"status": "done"}
+
+    assert ctx.output is None

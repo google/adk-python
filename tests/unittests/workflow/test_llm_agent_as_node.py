@@ -2193,6 +2193,7 @@ def _bare_ctx() -> Context:
 
   ctx = MagicMock(spec=Context)
   ctx.actions = EventActions()
+  ctx.interrupt_ids = set()
   return ctx
 
 
@@ -2276,6 +2277,22 @@ def test_process_llm_agent_output_blank_schema_response_writes_no_state():
   process_llm_agent_output(agent, ctx, event)
 
   assert event.output is None
+  assert ctx.actions.state_delta == {}
+
+
+def test_process_llm_agent_output_skips_when_interrupt_pending():
+  """Interim model text after an interrupt is not promoted to node output."""
+  from google.adk.workflow._llm_agent_wrapper import process_llm_agent_output
+
+  agent = _make_agent(output_key='answer')
+  ctx = _bare_ctx()
+  ctx.interrupt_ids = {'fc-lro'}
+  event = _output_model_event(types.Part(text='Waiting for approval.'))
+
+  process_llm_agent_output(agent, ctx, event)
+
+  assert event.output is None
+  assert not event.node_info.message_as_output
   assert ctx.actions.state_delta == {}
 
 

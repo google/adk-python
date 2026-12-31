@@ -376,6 +376,11 @@ class Context(ReadonlyContext):
       raise ValueError(
           'Output already set. A node can produce at most one output.'
       )
+    if self._interrupt_ids:
+      raise ValueError(
+          'Cannot set output when interrupt_ids is non-empty.'
+          ' Output and interrupt are mutually exclusive.'
+      )
     self._output_value = value
 
   @property

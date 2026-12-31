@@ -33,6 +33,7 @@ from google.adk.events import _rewind_events
 from google.adk.events.event import Event
 from google.adk.events.event import NodeInfo
 from google.adk.events.event_actions import EventActions
+from google.adk.events.request_input import RequestInput
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.adk.workflow._base_node import BaseNode
@@ -239,6 +240,54 @@ async def test_yield_then_ctx_output_raises():
   assert len(error_events) == 1
   assert error_events[0].error_code == 'ValueError'
   assert 'already set' in error_events[0].error_message
+
+
+@pytest.mark.asyncio
+async def test_interrupt_then_ctx_output_raises():
+  """Yielding an interrupt then setting ctx.output raises ValueError."""
+
+  class _Node(BaseNode):
+
+    async def _run_impl(self, *, ctx, node_input):
+      yield RequestInput(interrupt_id='human_review')
+      ctx.output = {'status': 'done'}
+
+  parent_ctx, events = _make_ctx()
+  child_ctx = await NodeRunner(
+      node=_Node(name='n'), parent_ctx=parent_ctx
+  ).run()
+
+  assert child_ctx.output is None
+  assert child_ctx.interrupt_ids == {'human_review'}
+  assert isinstance(child_ctx.error, ValueError)
+  assert 'mutually exclusive' in str(child_ctx.error)
+  assert [e for e in events if e.output is not None] == []
+  error_events = [e for e in events if e.error_code]
+  assert len(error_events) == 1
+  assert error_events[0].error_code == 'ValueError'
+  assert 'mutually exclusive' in error_events[0].error_message
+
+
+@pytest.mark.asyncio
+async def test_interrupt_then_yield_output_raises():
+  """Yielding an interrupt then yielding output raises ValueError."""
+
+  class _Node(BaseNode):
+
+    async def _run_impl(self, *, ctx, node_input):
+      yield RequestInput(interrupt_id='human_review')
+      yield {'status': 'done'}
+
+  parent_ctx, events = _make_ctx()
+  child_ctx = await NodeRunner(
+      node=_Node(name='n'), parent_ctx=parent_ctx
+  ).run()
+
+  assert child_ctx.output is None
+  assert child_ctx.interrupt_ids == {'human_review'}
+  assert isinstance(child_ctx.error, ValueError)
+  assert 'mutually exclusive' in str(child_ctx.error)
+  assert [e for e in events if e.output is not None] == []
 
 
 # --- ctx.route ---
