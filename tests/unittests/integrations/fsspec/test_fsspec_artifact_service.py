@@ -1867,6 +1867,82 @@ async def test_local_backend_reserves_concurrent_versions_atomically(
   assert loaded_bytes == {b"first", b"second"}
 
 
+async def test_generic_backend_reserves_concurrent_versions() -> None:
+  """Overlapping generic-backend saves do not overwrite one version.
+
+  The base ``pipe_file(mode="create")`` checks existence and then writes,
+  which is not atomic. The fake below holds both saves between the check
+  and the write unless creates are serialized.
+  """
+  store = _FakePosixStore()
+  service = FsspecArtifactService("sftp:///data", fs=store)
+  original_find = store.find
+  first_reads = threading.Barrier(2)
+  calls_lock = threading.Lock()
+  synchronized_calls = 0
+
+  def synchronize_initial_finds(
+      path: str, detail: bool = False, **kwargs: Any
+  ) -> Any:
+    nonlocal synchronized_calls
+    found = original_find(path, detail=detail, **kwargs)
+    with calls_lock:
+      synchronized_calls += 1
+      should_wait = synchronized_calls <= 2
+    if should_wait:
+      first_reads.wait(timeout=5)
+    return found
+
+  create_barrier = threading.Barrier(2)
+
+  def non_atomic_pipe_file(
+      path: str, value: bytes, mode: str = "overwrite", **kwargs: Any
+  ) -> None:
+    key = store._strip_protocol(path)
+    if mode == "create" and key in store.objects:
+      raise FileExistsError(key)
+    if mode == "create":
+      # Without serialized creates both saves reach here and overwrite.
+      # With them, the first save times out alone and the second save
+      # raises FileExistsError above, then retries at the next version.
+      try:
+        create_barrier.wait(timeout=2)
+      except threading.BrokenBarrierError:
+        pass
+    store.put(key, value)
+
+  with mock.patch.object(store, "find", side_effect=synchronize_initial_finds):
+    with mock.patch.object(store, "pipe_file", side_effect=non_atomic_pipe_file):
+      saved_versions = await asyncio.gather(
+          service.save_artifact(
+              **SCOPE,
+              filename="report.txt",
+              artifact=types.Part.from_bytes(
+                  data=b"first", mime_type="text/plain"
+              ),
+          ),
+          service.save_artifact(
+              **SCOPE,
+              filename="report.txt",
+              artifact=types.Part.from_bytes(
+                  data=b"second", mime_type="text/plain"
+              ),
+          ),
+      )
+
+  loaded_parts = [
+      await service.load_artifact(**SCOPE, filename="report.txt", version=v)
+      for v in saved_versions
+  ]
+  loaded_bytes = {
+      part.inline_data.data
+      for part in loaded_parts
+      if part is not None and part.inline_data is not None
+  }
+  assert sorted(saved_versions) == [0, 1]
+  assert loaded_bytes == {b"first", b"second"}
+
+
 # ---------------------------------------------------------------------------
 # get_authenticated_url and get_signed_url
 # ---------------------------------------------------------------------------

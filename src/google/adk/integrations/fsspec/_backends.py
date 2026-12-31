@@ -24,6 +24,7 @@ import dataclasses
 import datetime
 import re
 import sys
+import threading
 from typing import Any
 from typing import ClassVar
 from typing import Optional
@@ -689,7 +690,17 @@ class _GenericBackendAdapter(_BackendAdapter):
 
   Stores payload bytes only. The service rejects saves that need metadata
   before calling ``create_object``.
+
+  Non-local backends inherit ``AbstractFileSystem.pipe_file(mode="create")``,
+  whose exists check and write are not atomic, so two concurrent saves in
+  this process could both create the same version. A process-wide lock
+  serializes those creates; the second save then sees the object, raises
+  ``FileExistsError``, and the service retries at the next version. Saves
+  from other processes still depend on the backend honoring exclusive
+  create.
   """
+
+  _create_lock: ClassVar[threading.Lock] = threading.Lock()
 
   @override
   def create_object(
@@ -703,11 +714,13 @@ class _GenericBackendAdapter(_BackendAdapter):
     del content_type, metadata
     if getattr(self._fs, "auto_mkdir", True) is False:
       self._fs.makedirs(key.rsplit("/", 1)[0], exist_ok=True)
-    # Exclusive create is atomic on file:// (open with "xb") and memory://.
+    # Exclusive create is atomic on file:// (open with "xb").
     # Other backends inherit AbstractFileSystem.pipe_file(mode="create"), which
-    # uses a non-atomic exists() check before open("wb").
+    # uses a non-atomic exists() check before open("wb"), so hold the lock
+    # across the check and the write.
     if not _LOCAL_PROTOCOLS.isdisjoint(_fs_protocols(self._fs)):
       with self._fs.open(key, "xb") as stream:
         stream.write(data)
     else:
-      self._fs.pipe_file(key, data, mode="create")
+      with self._create_lock:
+        self._fs.pipe_file(key, data, mode="create")
