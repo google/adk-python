@@ -25,6 +25,8 @@ import warnings
 import weakref
 
 from google.adk.utils._event_loop_cache import PerLoopCachedProperty
+from pydantic import BaseModel
+from pydantic import ConfigDict
 import pytest
 
 
@@ -319,3 +321,171 @@ def test_a_used_owner_pickles_without_its_cached_values():
 
   assert not _cache(restored)
   assert restored.value is not original
+
+
+def test_shallow_pydantic_model_copy_does_not_share_warmed_cache():
+  """A shallow model_copy(update=...) builds its own per-loop value."""
+
+  class _ModelOwner(BaseModel):
+    model_config = ConfigDict(ignored_types=(PerLoopCachedProperty,))
+    label: str
+
+    @PerLoopCachedProperty
+    def value(self):
+      return self.label, object()
+
+  async def read_original_and_copy():
+    original = _ModelOwner(label='original')
+    original_value = original.value
+    copied = original.model_copy(update={'label': 'copy'})
+    return (
+        original,
+        copied,
+        original_value,
+        copied.value,
+        copied.value,
+        original.value,
+    )
+
+  (
+      original,
+      copied,
+      original_value,
+      copied_first,
+      copied_second,
+      original_after,
+  ) = asyncio.run(read_original_and_copy())
+
+  assert copied_first[0] == 'copy'
+  assert copied_first is not original_value
+  assert copied_second is copied_first
+  assert original_after is original_value
+  assert original_after[0] == 'original'
+  # Per-loop semantics still hold on the copy across different loops.
+  next_loop_value = asyncio.run(_read(copied))
+  assert next_loop_value[0] == 'copy'
+  assert next_loop_value is not copied_first
+  assert original.value[0] == 'original'
+
+
+def test_shallow_copy_of_plain_owner_does_not_share_warmed_cache():
+  """copy.copy() of a non-Pydantic owner does not share the warmed cache."""
+
+  async def read_original_and_copy():
+    original = _Owner()
+    original_value = original.value
+    copied = copy.copy(original)
+    copied.builds = []
+    return (
+        original,
+        copied,
+        original_value,
+        copied.value,
+        copied.value,
+        original.value,
+    )
+
+  (
+      original,
+      copied,
+      original_value,
+      copied_first,
+      copied_second,
+      original_after,
+  ) = asyncio.run(read_original_and_copy())
+
+  assert copied_first is not original_value
+  assert copied_second is copied_first
+  assert original_after is original_value
+  assert len(original.builds) == 1
+  assert len(copied.builds) == 1
+
+
+def test_shallow_copy_of_non_weakrefable_owner_caches_and_isolates():
+  """Owners without __weakref__ still cache per loop and isolate copies."""
+
+  class _NoWeakrefOwner:
+    __slots__ = ('__dict__',)
+
+    def __init__(self, label):
+      self.label = label
+
+    @PerLoopCachedProperty
+    def value(self):
+      return self.label, object()
+
+  async def read_original_and_copy():
+    original = _NoWeakrefOwner('original')
+    first = original.value
+    second = original.value
+    copied = copy.copy(original)
+    copied.label = 'copy'
+    return first, second, copied.value, copied.value, original.value
+
+  first, second, copied_first, copied_second, original_after = asyncio.run(
+      read_original_and_copy()
+  )
+
+  assert first is second
+  assert copied_first[0] == 'copy'
+  assert copied_first is not first
+  assert copied_second is copied_first
+  assert original_after is first
+
+
+def test_shallow_copy_does_not_retain_original_or_hit_after_collection():
+  """Dropping the original lets it be collected and never leaks its cache."""
+
+  class _ModelOwner(BaseModel):
+    model_config = ConfigDict(ignored_types=(PerLoopCachedProperty,))
+    label: str
+
+    @PerLoopCachedProperty
+    def value(self):
+      return self.label, object()
+
+  original = _ModelOwner(label='original')
+  original_value = original.value
+  original_ref = weakref.ref(original)
+  copied = original.model_copy(update={'label': 'copy'})
+  del original
+  gc.collect()
+
+  assert original_ref() is None
+  # Repeated copies after collection may reuse the freed address.
+  copies = [copied.model_copy(update={'label': f'copy-{i}'}) for i in range(20)]
+  values = [item.value for item in copies]
+
+  assert all(val is not original_value for val in values)
+  assert [val[0] for val in values] == [f'copy-{i}' for i in range(20)]
+
+
+def test_concurrent_first_reads_on_shallow_copy_build_only_one_value():
+  """Racing threads on a fresh shallow copy share one new cache and build."""
+  thread_count = 8
+  ready = threading.Barrier(thread_count, timeout=30)
+
+  def slow_build():
+    time.sleep(0.05)
+    return object()
+
+  original = _Owner()
+  original_value = original.value
+  copied = copy.copy(original)
+  copied._factory = slow_build
+  copied.builds = []
+
+  def read():
+    ready.wait()
+    return copied.value
+
+  with concurrent.futures.ThreadPoolExecutor(
+      max_workers=thread_count
+  ) as executor:
+    futures = [executor.submit(read) for _ in range(thread_count)]
+    seen = [future.result() for future in futures]
+
+  assert len(copied.builds) == 1
+  assert len({id(value) for value in seen}) == 1
+  assert seen[0] is not original_value
+  assert original.value is original_value

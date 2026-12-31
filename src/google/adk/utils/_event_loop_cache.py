@@ -21,7 +21,6 @@ from collections.abc import Callable
 from functools import cached_property
 import threading
 from typing import Any
-from typing import cast
 from typing import Generic
 from typing import TYPE_CHECKING
 from typing import TypeVar
@@ -72,7 +71,7 @@ class _PerLoopCache(Generic[_T]):
   dropped the entry by then in any case.
   """
 
-  def __init__(self) -> None:
+  def __init__(self, owner: Any = None) -> None:
     self._lock = threading.Lock()
     self._values: weakref.WeakKeyDictionary[Any, _T] = (
         weakref.WeakKeyDictionary()
@@ -80,6 +79,26 @@ class _PerLoopCache(Generic[_T]):
     self._build_locks: weakref.WeakKeyDictionary[Any, threading.Lock] = (
         weakref.WeakKeyDictionary()
     )
+    # Record the owner weakly so a shallow copy that inherits this cache via
+    # __dict__ sees a mismatch and creates its own, without keeping the owner
+    # alive or colliding on address reuse after the original is collected.
+    self._owner_ref: weakref.ref[Any] | None = None
+    self._owner_id: int | None = None
+    if owner is not None:
+      try:
+        self._owner_ref = weakref.ref(owner)
+      except TypeError:
+        # Owners without weakref support (e.g. __slots__ = ('__dict__',))
+        # fall back to object identity while alive.
+        self._owner_id = id(owner)
+
+  def is_owned_by(self, owner: Any) -> bool:
+    """Returns whether this cache was created for ``owner``."""
+    if self._owner_ref is not None:
+      return self._owner_ref() is owner
+    if self._owner_id is not None:
+      return self._owner_id == id(owner)
+    return False
 
   def __reduce__(self) -> tuple[type[_PerLoopCache[Any]], tuple[()]]:
     """Copies and pickles as an empty cache.
@@ -143,18 +162,28 @@ class _PerLoopCache(Generic[_T]):
       return built
 
 
+_CACHE_INIT_LOCK = threading.Lock()
+
+
 def _cache_for(owner: Any, key: str) -> _PerLoopCache[Any]:
   """Returns ``owner``'s cache for ``key``, creating it on first use.
 
   The cache lives in ``owner.__dict__``, the way
   ``functools.cached_property`` stores its own value, so an owner that is
-  copied or discarded takes its values with it.
+  discarded releases its values with it. A shallow copy inherits the original's
+  cache reference in its ``__dict__``, so ownership is checked and a foreign
+  cache is replaced with one bound to ``owner``.
   """
   cache = owner.__dict__.get(key)
-  if cache is None:
-    # setdefault so that two threads racing the first read share one cache.
-    cache = owner.__dict__.setdefault(key, _PerLoopCache())
-  return cast('_PerLoopCache[Any]', cache)
+  if isinstance(cache, _PerLoopCache) and cache.is_owned_by(owner):
+    return cache
+  with _CACHE_INIT_LOCK:
+    existing = owner.__dict__.get(key)
+    if isinstance(existing, _PerLoopCache) and existing.is_owned_by(owner):
+      return existing
+    cache = _PerLoopCache(owner)
+    owner.__dict__[key] = cache
+  return cache
 
 
 def per_loop_value(owner: Any, key: str, build: Callable[[], _T]) -> _T:
