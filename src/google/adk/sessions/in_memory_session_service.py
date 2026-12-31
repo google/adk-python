@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+from collections.abc import Sequence
 import copy
 import logging
 from typing import Any
@@ -324,6 +325,7 @@ class InMemorySessionService(BaseSessionService):
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     return self._list_sessions_impl(
         app_name=app_name,
@@ -331,6 +333,7 @@ class InMemorySessionService(BaseSessionService):
         page_size=page_size,
         page_token=page_token,
         descending=descending,
+        include_state_keys=include_state_keys,
     )
 
   def list_sessions_sync(
@@ -341,6 +344,7 @@ class InMemorySessionService(BaseSessionService):
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     logger.warning('Deprecated. Please migrate to the async method.')
     return self._list_sessions_impl(
@@ -349,6 +353,7 @@ class InMemorySessionService(BaseSessionService):
         page_size=page_size,
         page_token=page_token,
         descending=descending,
+        include_state_keys=include_state_keys,
     )
 
   def _list_sessions_impl(
@@ -359,6 +364,7 @@ class InMemorySessionService(BaseSessionService):
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     # Validate first so bad arguments fail the same way for an empty app.
     _pagination.validate_list_arguments(
@@ -367,6 +373,7 @@ class InMemorySessionService(BaseSessionService):
         page_size=page_size,
         page_token=page_token,
         descending=descending,
+        include_state_keys=include_state_keys,
     )
 
     empty_response = ListSessionsResponse()
@@ -397,10 +404,18 @@ class InMemorySessionService(BaseSessionService):
     sessions_without_events = []
     for session in page:
       update: dict[str, Any] = {'events': []}
+      if include_state_keys is not None:
+        # Copy only the returned keys of the session's own state.
+        update['state'] = _pagination.project_state(
+            session.state, include_state_keys
+        )
 
       copied_session = _copy_session(session.model_copy(update=update))
       merged_session = self._merge_state(
           app_name, session.user_id, copied_session
+      )
+      merged_session.state = _pagination.project_state(
+          merged_session.state, include_state_keys
       )
       sessions_without_events.append(merged_session)
     return ListSessionsResponse(

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import abc
+from collections.abc import Sequence
 from typing import Any
 
 from pydantic import BaseModel
@@ -54,6 +55,7 @@ class ListSessionsResponse(BaseModel):
   """The response of listing sessions.
 
   Events are not set within each Session object.
+  State is set as selected by the ``include_state_keys`` argument to ``list_sessions``.
 
   Attributes:
     sessions: The sessions of this page, in the requested order.
@@ -112,6 +114,7 @@ class BaseSessionService(abc.ABC):
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     """Lists the sessions for a user, optionally one page at a time.
 
@@ -137,14 +140,15 @@ class BaseSessionService(abc.ABC):
       page_size: The maximum number of sessions to return per page.
       page_token: An opaque token to use for fetching the next page of results.
       descending: Order sessions by last update time in descending order.
+      include_state_keys: The keys of the state to include in the response.
 
     Returns:
       A ListSessionsResponse containing the sessions, and the token of the next
       page if there are more sessions.
 
     Raises:
-      ValueError: If ``page_size`` is not a positive integer, or
-      ``page_token`` is malformed or was issued for a
+      ValueError: If ``page_size`` is not a positive integer, ``include_state_keys`` is
+      a single string, or ``page_token`` is malformed or was issued for a
       different ``app_name``, ``user_id``, or ``descending``.
     """
 

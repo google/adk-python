@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from contextlib import AsyncExitStack
 import copy
@@ -54,6 +55,7 @@ try:
   from sqlalchemy.ext.asyncio import AsyncEngine
   from sqlalchemy.ext.asyncio import AsyncSession as DatabaseSessionFactory
   from sqlalchemy.ext.asyncio import create_async_engine
+  from sqlalchemy.orm import defer
   from sqlalchemy.pool import StaticPool
 except ImportError as e:
   # Re-raised by __init__, so the module still imports without the db extra.
@@ -921,6 +923,7 @@ class DatabaseSessionService(BaseSessionService):
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     cursor = _pagination.validate_list_arguments(
         app_name=app_name,
@@ -928,6 +931,14 @@ class DatabaseSessionService(BaseSessionService):
         page_size=page_size,
         page_token=page_token,
         descending=descending,
+        include_state_keys=include_state_keys,
+    )
+    load_session_state = _pagination.wants_state_scope(include_state_keys, None)
+    load_app_state = _pagination.wants_state_scope(
+        include_state_keys, State.APP_PREFIX
+    )
+    load_user_state = _pagination.wants_state_scope(
+        include_state_keys, State.USER_PREFIX
     )
     await self.prepare_tables()
     schema = self._get_schema_classes()
@@ -936,6 +947,8 @@ class DatabaseSessionService(BaseSessionService):
     ) as sql_session:
       storage_session_cls = schema.StorageSession
       stmt = select(storage_session_cls)
+      if not load_session_state:
+        stmt = stmt.options(defer(storage_session_cls.state))
       stmt = stmt.filter(storage_session_cls.app_name == app_name)
       if user_id is not None:
         stmt = stmt.filter(storage_session_cls.user_id == user_id)
@@ -998,14 +1011,18 @@ class DatabaseSessionService(BaseSessionService):
         )
 
       # Fetch app state from storage
-      storage_app_state = _optional_storage_app_state(
-          await sql_session.get(schema.StorageAppState, app_name)
-      )
-      app_state = storage_app_state.state if storage_app_state else {}
+      app_state: dict[str, Any] = {}
+      if load_app_state:
+        storage_app_state = _optional_storage_app_state(
+            await sql_session.get(schema.StorageAppState, app_name)
+        )
+        app_state = storage_app_state.state if storage_app_state else {}
 
       # Fetch user state(s) from storage
       user_states_map: dict[str, dict[str, Any]] = {}
-      if user_id is not None:
+      if not load_user_state:
+        pass
+      elif user_id is not None:
         storage_user_state = _optional_storage_user_state(
             await sql_session.get(schema.StorageUserState, (app_name, user_id))
         )
@@ -1034,9 +1051,12 @@ class DatabaseSessionService(BaseSessionService):
 
       sessions = []
       for storage_session in rows:
-        session_state = storage_session.state
+        session_state = storage_session.state if load_session_state else {}
         user_state = user_states_map.get(storage_session.user_id, {})
-        merged_state = _merge_state(app_state, user_state, session_state)
+        merged_state = _pagination.project_state(
+            _merge_state(app_state, user_state, session_state),
+            include_state_keys,
+        )
         sessions.append(storage_session.to_session(state=merged_state))
       return ListSessionsResponse(
           sessions=sessions, next_page_token=next_page_token

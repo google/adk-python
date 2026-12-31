@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 import copy
 import json
 import logging
@@ -296,6 +297,7 @@ class RedisSessionService(BaseSessionService):
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     """Lists sessions matching the given app_name and optional user_id.
 
@@ -310,6 +312,7 @@ class RedisSessionService(BaseSessionService):
         page_size=page_size,
         page_token=page_token,
         descending=descending,
+        include_state_keys=include_state_keys,
     )
     client = self._get_redis()
     escaped_app_name = _escape_glob(app_name)
@@ -362,6 +365,10 @@ class RedisSessionService(BaseSessionService):
         page_token=page_token,
         descending=descending,
     )
+    for session in page:
+      session.state = _pagination.project_state(
+          session.state, include_state_keys
+      )
     return ListSessionsResponse(sessions=page, next_page_token=next_page_token)
 
   async def delete_session(

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 import copy
 from datetime import datetime
@@ -514,6 +515,7 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     """Lists sessions from Firestore.
 
@@ -528,6 +530,7 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
         page_size=page_size,
         page_token=page_token,
         descending=descending,
+        include_state_keys=include_state_keys,
     )
 
     if user_id == "":
@@ -617,6 +620,10 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
         descending=descending,
     )
 
+    for session in page:
+      session.state = _pagination.project_state(
+          session.state, include_state_keys
+      )
     return ListSessionsResponse(sessions=page, next_page_token=next_page_token)
 
   async def get_user_state(

@@ -194,6 +194,7 @@ class BufferedSessionService(BaseSessionService):
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     """Waits for the buffered writes the listing would see, then lists."""
     self._buffer.check_loop()
@@ -208,6 +209,8 @@ class BufferedSessionService(BaseSessionService):
       options['page_token'] = page_token
     if descending:
       options['descending'] = descending
+    if include_state_keys is not None:
+      options['include_state_keys'] = include_state_keys
 
     return await self._delegate.list_sessions(
         app_name=app_name, user_id=user_id, **options

@@ -36,10 +36,13 @@ from datetime import datetime
 from datetime import timezone
 import json
 import math
+from typing import Any
 from typing import Optional
 from typing import Protocol
+from typing import Sequence
 from typing import TypeVar
 
+from .state import State
 
 _TOKEN_VERSION = 1
 
@@ -88,6 +91,54 @@ def validate_page_size(page_size: Optional[int]) -> None:
     )
 
 
+def validate_include_state_keys(
+    include_state_keys: Optional[Sequence[str]],
+) -> None:
+  """Raises ValueError unless ``include_state_keys`` is None or a sequence of str."""
+  if include_state_keys is None:
+    return
+  if isinstance(include_state_keys, (str, bytes)) or not all(
+      isinstance(key, str) for key in include_state_keys
+  ):
+    raise ValueError(
+        'include_state_keys must be None or a sequence of strings, not a single'
+        ' string.'
+    )
+
+
+def wants_state_scope(
+    include_state_keys: Optional[Sequence[str]], prefix: Optional[str]
+) -> bool:
+  """Returns whether ``include_state_keys`` selects any key of one state scope.
+
+  Args:
+    include_state_keys: The ``include_state_keys`` argument of ``list_sessions``.
+    prefix: ``State.APP_PREFIX``, ``State.USER_PREFIX``, or None for the
+      session's own keys.
+  """
+  if include_state_keys is None:
+    return True
+  if prefix is not None:
+    return any(key.startswith(prefix) for key in include_state_keys)
+  return any(
+      not key.startswith((State.APP_PREFIX, State.USER_PREFIX))
+      for key in include_state_keys
+  )
+
+
+def project_state(
+    state: dict[str, Any], include_state_keys: Optional[Sequence[str]]
+) -> dict[str, Any]:
+  """Returns the entries of ``state`` named by ``include_state_keys`` (all if None)."""
+  if include_state_keys is None:
+    return state
+  return {
+      key: state[key]
+      for key in dict.fromkeys(include_state_keys)
+      if key in state
+  }
+
+
 def validate_list_arguments(
     *,
     app_name: str,
@@ -95,9 +146,11 @@ def validate_list_arguments(
     page_size: Optional[int],
     page_token: Optional[str],
     descending: bool,
+    include_state_keys: Optional[Sequence[str]],
 ) -> Optional[PageCursor]:
   """Validates every ``list_sessions`` argument; returns the decoded cursor."""
   validate_page_size(page_size)
+  validate_include_state_keys(include_state_keys)
   return decode_page_token(
       page_token, app_name=app_name, user_id=user_id, descending=descending
   )

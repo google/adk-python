@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from collections.abc import Iterable
+from collections.abc import Sequence
 from contextlib import asynccontextmanager
 import copy
 import json
@@ -406,6 +407,7 @@ class SqliteSessionService(BaseSessionService):
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     cursor = _pagination.validate_list_arguments(
         app_name=app_name,
@@ -413,13 +415,23 @@ class SqliteSessionService(BaseSessionService):
         page_size=page_size,
         page_token=page_token,
         descending=descending,
+        include_state_keys=include_state_keys,
+    )
+    load_session_state = _pagination.wants_state_scope(include_state_keys, None)
+    load_app_state = _pagination.wants_state_scope(
+        include_state_keys, State.APP_PREFIX
+    )
+    load_user_state = _pagination.wants_state_scope(
+        include_state_keys, State.USER_PREFIX
     )
 
     sessions_list = []
     next_page_token = None
     async with self._read_transaction() as db:
       # Fetch sessions
-      columns = "id, user_id, state, update_time"
+      columns = "id, user_id, update_time"
+      if load_session_state:
+        columns += ", state"
 
       query = f"SELECT {columns} FROM sessions WHERE app_name=?"
       params: list[Any] = [app_name]
@@ -473,11 +485,15 @@ class SqliteSessionService(BaseSessionService):
         )
 
       # Fetch app state
-      app_state = await self._get_app_state(db, app_name)
+      app_state = (
+          await self._get_app_state(db, app_name) if load_app_state else {}
+      )
 
       # Fetch user states
       user_states_map: dict[str, dict[str, Any]] = {}
-      if user_id is not None:
+      if not load_user_state:
+        pass
+      elif user_id is not None:
         user_state = await self._get_user_state(db, app_name, user_id)
         if user_state:
           user_states_map[user_id] = user_state
@@ -505,9 +521,16 @@ class SqliteSessionService(BaseSessionService):
     # Build session list
     for row in session_rows:
       session_user_id = row["user_id"]
-      session_state = _decode_state(row["state"], context="session state")
+      session_state = (
+          _decode_state(row["state"], context="session state")
+          if load_session_state
+          else {}
+      )
       user_state = user_states_map.get(session_user_id, {})
-      merged_state = _merge_state(app_state, user_state, session_state)
+      merged_state = _pagination.project_state(
+          _merge_state(app_state, user_state, session_state),
+          include_state_keys,
+      )
       sessions_list.append(
           Session(
               app_name=app_name,

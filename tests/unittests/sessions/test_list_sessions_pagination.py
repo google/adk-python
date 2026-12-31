@@ -551,6 +551,122 @@ async def test_page_token_of_the_other_direction_is_rejected(session_service):
     )
 
 
+# State selection.
+
+
+async def _create_with_scoped_state(service):
+  await _create(
+      service,
+      'alice',
+      'a1',
+      state={
+          'app:theme': 'dark',
+          'user:lang': 'en',
+          'title': 'Trip',
+          'big': {'nested': [1, 2.5, None, 'x']},
+          'nothing': None,
+      },
+  )
+  await asyncio.sleep(0.005)
+  await _create(service, 'bob', 'b1', state={'other': 1})
+
+
+@pytest.mark.asyncio
+async def test_include_state_keys_none_returns_the_whole_merged_state(
+    session_service,
+):
+  await _create_with_scoped_state(session_service)
+
+  response = await session_service.list_sessions(
+      app_name=_APP, include_state_keys=None
+  )
+
+  assert {s.id: s.state for s in response.sessions} == {
+      'a1': {
+          'app:theme': 'dark',
+          'user:lang': 'en',
+          'title': 'Trip',
+          'big': {'nested': [1, 2.5, None, 'x']},
+          'nothing': None,
+      },
+      'b1': {'app:theme': 'dark', 'other': 1},
+  }
+
+
+@pytest.mark.asyncio
+async def test_empty_include_state_keys_omits_state(session_service):
+  await _create_with_scoped_state(session_service)
+
+  for page_size in (None, 1):
+    pages = await _walk(session_service, page_size, include_state_keys=[])
+    assert [(s.id, s.state) for p in pages for s in p.sessions] == [
+        ('a1', {}),
+        ('b1', {}),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('descending', [False, True])
+@pytest.mark.parametrize('page_size', [None, 1, 2])
+async def test_include_state_keys_returns_only_the_named_keys(
+    session_service, descending, page_size
+):
+  await _create_with_scoped_state(session_service)
+
+  pages = await _walk(
+      session_service,
+      page_size,
+      descending=descending,
+      include_state_keys=[
+          'title',
+          'big',
+          'nothing',
+          'user:lang',
+          'app:theme',
+          'gone',
+      ],
+  )
+
+  states = {s.id: s.state for p in pages for s in p.sessions}
+  assert states == {
+      'a1': {
+          'title': 'Trip',
+          'big': {'nested': [1, 2.5, None, 'x']},
+          'nothing': None,
+          'user:lang': 'en',
+          'app:theme': 'dark',
+      },
+      'b1': {'app:theme': 'dark'},
+  }
+  assert _ids(pages) == (['b1', 'a1'] if descending else ['a1', 'b1'])
+
+
+@pytest.mark.asyncio
+async def test_include_state_keys_of_one_session_key_skips_scoped_state(
+    session_service,
+):
+  await _create_with_scoped_state(session_service)
+
+  response = await session_service.list_sessions(
+      app_name=_APP, user_id='alice', include_state_keys=['title']
+  )
+
+  assert [(s.id, s.state) for s in response.sessions] == [
+      ('a1', {'title': 'Trip'})
+  ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('include_state_keys', ['title', b'title', ['ok', 3]])
+async def test_invalid_include_state_keys_are_rejected(
+    session_service, include_state_keys
+):
+  with pytest.raises(ValueError, match='include_state_keys'):
+    await session_service.list_sessions(
+        app_name=_APP, include_state_keys=include_state_keys
+    )
+
+
 def test_paginate_sorted_sessions_walks_backwards_when_descending():
   sessions = [_session('u', f's{i}', float(i)) for i in range(5)]
   page, token = _pagination.paginate_sorted_sessions(
@@ -574,6 +690,16 @@ def test_paginate_sorted_sessions_walks_backwards_when_descending():
   )
   assert [s.id for s in page] == ['s1', 's0']
   assert token is None
+
+
+def test_project_state_keeps_present_keys_in_request_order():
+  state = {'a': 1, 'b': None, 'c': 3}
+  assert _pagination.project_state(state, None) is state
+  assert _pagination.project_state(state, []) == {}
+  assert list(_pagination.project_state(state, ['c', 'b', 'x', 'c'])) == [
+      'c',
+      'b',
+  ]
 
 
 @pytest.mark.asyncio

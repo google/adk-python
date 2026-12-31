@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 import logging
 from pathlib import Path
 from types import TracebackType
@@ -223,6 +224,7 @@ class PerAgentDatabaseSessionService(BaseSessionService):
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     service = await self._get_service(app_name)
     return await service.list_sessions(
@@ -231,6 +233,7 @@ class PerAgentDatabaseSessionService(BaseSessionService):
         page_size=page_size,
         page_token=page_token,
         descending=descending,
+        include_state_keys=include_state_keys,
     )
 
   @override

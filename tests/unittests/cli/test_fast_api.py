@@ -2537,7 +2537,7 @@ async def test_list_sessions_rejects_bad_paging_parameters(
   assert test_app.get(url, params={"page_token": ""}).status_code == 200
 
 
-async def test_list_sessions_pages_newest_first(
+async def test_list_sessions_pages_newest_first_with_selected_state(
     test_app, test_session_info, mock_session_service
 ):
   app_name = test_session_info["app_name"]
@@ -2555,7 +2555,7 @@ async def test_list_sessions_pages_newest_first(
   pages = []
   token = None
   while True:
-    params = {"page_size": 2, "order": "desc"}
+    params = {"page_size": 2, "order": "desc", "include_state_keys": ["title"]}
     if token:
       params["page_token"] = token
     response = test_app.get(url, params=params)
@@ -2566,12 +2566,12 @@ async def test_list_sessions_pages_newest_first(
       break
 
   assert [[(s["id"], s["state"]) for s in page] for page in pages] == [
-      [
-          ("s2", {"title": "t2", "secret_stuff": "x"}),
-          ("s1", {"title": "t1", "secret_stuff": "x"}),
-      ],
-      [("s0", {"title": "t0", "secret_stuff": "x"})],
+      [("s2", {"title": "t2"}), ("s1", {"title": "t1"})],
+      [("s0", {"title": "t0"})],
   ]
+  no_state = test_app.get(url, params={"include_state_keys": ""})
+  assert no_state.status_code == 200
+  assert all(not s.get("state") for s in no_state.json())
   ascending_token = test_app.get(url, params={"page_size": 1}).headers[
       "x-next-page-token"
   ]
@@ -2606,6 +2606,10 @@ async def test_list_sessions_without_paging_parameters_omits_them(
   assert test_app.get(url, params={"order": "asc"}).status_code == 200
   assert test_app.get(url, params={"page_size": 2}).status_code == 501
   assert test_app.get(url, params={"order": "desc"}).status_code == 501
+  assert (
+      test_app.get(url, params={"include_state_keys": "title"}).status_code
+      == 501
+  )
   assert calls == [
       (test_session_info["app_name"], test_session_info["user_id"]),
       (test_session_info["app_name"], test_session_info["user_id"]),

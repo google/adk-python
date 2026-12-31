@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from collections.abc import Sequence
 import copy
 import datetime
 import json
@@ -375,6 +376,7 @@ class VertexAiSessionService(BaseSessionService):
       page_size: int | None = None,
       page_token: str | None = None,
       descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     """Lists sessions, oldest last update first unless ``descending``.
 
@@ -390,6 +392,7 @@ class VertexAiSessionService(BaseSessionService):
         page_size=page_size,
         page_token=page_token,
         descending=descending,
+        include_state_keys=include_state_keys,
     )
 
     reasoning_engine_id = self._get_reasoning_engine_id(app_name)
@@ -424,6 +427,10 @@ class VertexAiSessionService(BaseSessionService):
         page_token=page_token,
         descending=descending,
     )
+    for session in page:
+      session.state = _pagination.project_state(
+          session.state, include_state_keys
+      )
     return ListSessionsResponse(sessions=page, next_page_token=next_page_token)
 
   async def delete_session(

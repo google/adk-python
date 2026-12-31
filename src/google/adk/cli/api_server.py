@@ -2039,6 +2039,14 @@ class ApiServer:
                 " (desc). Pass the same value on every page."
             ),
         ),
+        include_state_keys: list[str] | None = Query(
+            default=None,
+            description=(
+                "Repeat to return only these state keys. An empty value"
+                " (include_state_keys=) returns no state. Without it, the whole"
+                " state is returned."
+            ),
+        ),
     ) -> Response:
       list_kwargs: dict[str, Any] = {}
       if page_size is not None:
@@ -2047,6 +2055,10 @@ class ApiServer:
         list_kwargs["page_token"] = page_token
       if order == "desc":
         list_kwargs["descending"] = True
+      if include_state_keys is not None:
+        list_kwargs["include_state_keys"] = [
+            key for key in include_state_keys if key
+        ]
       if list_kwargs and not _accepts_keyword_arguments(
           self.session_service.list_sessions, list_kwargs
       ):

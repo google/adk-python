@@ -107,7 +107,7 @@ loudly instead of dropping the event.
 Use `page_size` to limit a response and `next_page_token` to continue from its
 last sort key. Pass the same app, user filter, and sort direction on every call.
 The following example collects all matching sessions in pages of 20, newest
-first:
+first, with only the `title` state key included:
 
 ```python
 page = await session_service.list_sessions(
@@ -115,6 +115,7 @@ page = await session_service.list_sessions(
     user_id=USER_ID,
     page_size=20,
     descending=True,
+    include_state_keys=["title"],
 )
 sessions = list(page.sessions)
 
@@ -125,18 +126,20 @@ while page.next_page_token is not None:
       page_size=20,
       page_token=page.next_page_token,
       descending=True,
+      include_state_keys=["title"],
   )
   sessions.extend(page.sessions)
 ```
 
-The order is deterministic for sessions with the same update time: user ID and
-then session ID break ties. A page token marks a position, not
+`include_state_keys=None` includes the whole merged state, while an empty sequence
+includes no state. The order is deterministic for sessions with the same update
+time: user ID and then session ID break ties. A page token marks a position, not
 a snapshot, and each page reflects the data when it is fetched. Sessions created
 after the cursor in the requested order may appear on later pages; sessions
 created before it will not. Deleted sessions are omitted. If a session's update
 time changes between calls, it can move across the cursor and be repeated or
-skipped. The REST sessions endpoint accepts `page_size`, `page_token`, and
-`order` query parameters, and returns the next token in the
+skipped. The REST sessions endpoint accepts `page_size`, `page_token`, `order`,
+and repeated `include_state_keys` query parameters, and returns the next token in the
 `X-Next-Page-Token` response header.
 
 ### State scoping
