@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import email.message
+import json
 import logging
 import ssl
 from typing import Any
@@ -25,6 +26,7 @@ from typing import cast
 from typing import Final
 from urllib.parse import parse_qs
 from urllib.parse import quote
+from urllib.parse import urlencode
 from urllib.parse import urlparse
 from urllib.parse import urlunparse
 
@@ -111,6 +113,30 @@ def _to_param_string(value: object) -> str:
         f"{k},{_to_param_string(v)}" for k, v in value.items() if v is not None
     )
   return str(value)
+
+
+def _serialize_content_param(media_type: str, value: object) -> str:
+  """Serializes a parameter value declared with an OpenAPI `content` map."""
+  base_mime_type = media_type.split(";", 1)[0].strip().lower()
+  if base_mime_type == "application/json" or base_mime_type.endswith("+json"):
+    return json.dumps(value)
+  if base_mime_type == "application/x-www-form-urlencoded" and isinstance(
+      value, dict
+  ):
+    encoded_entries: dict[str, str | list[str]] = {}
+    for key, item in value.items():
+      if item is None:
+        continue
+      if isinstance(item, (list, tuple)):
+        encoded_entries[str(key)] = [
+            _to_param_string(elem) for elem in item if elem is not None
+        ]
+      else:
+        encoded_entries[str(key)] = _to_param_string(item)
+    return urlencode(encoded_entries, doseq=True)
+  if isinstance(value, str):
+    return value
+  return _to_param_string(value)
 
 
 HttpxClientFactory = Callable[[], httpx.AsyncClient]
@@ -513,7 +539,11 @@ class RestApiTool(BaseTool):
         # py_name instead of emitting an empty or whitespace path segment.
         if v is None:
           continue
-        param_value = _to_param_string(v)
+        param_value = (
+            _serialize_content_param(param_obj.media_type, v)
+            if param_obj.media_type
+            else _to_param_string(v)
+        )
         if not param_value.strip():
           continue
         # Percent-encode path parameter values (including '/') before they
@@ -545,10 +575,18 @@ class RestApiTool(BaseTool):
               spread_query_keys.add(k)
       elif param_location == "header":
         if v is not None:
-          header_params[original_k] = _to_param_string(v)
+          header_params[original_k] = (
+              _serialize_content_param(param_obj.media_type, v)
+              if param_obj.media_type
+              else _to_param_string(v)
+          )
       elif param_location == "cookie":
         if v is not None:
-          cookie_params[original_k] = _to_param_string(v)
+          cookie_params[original_k] = (
+              _serialize_content_param(param_obj.media_type, v)
+              if param_obj.media_type
+              else _to_param_string(v)
+          )
 
     # Construct URL
     base_url = self.endpoint.base_url or ""
@@ -959,6 +997,8 @@ def _serialize_query_param(
     The query entries to send, keyed by query parameter name.
   """
   name = param.original_name
+  if param.media_type:
+    return {name: _serialize_content_param(param.media_type, value)}
   style = param.style or "form"
   explode = param.explode if param.explode is not None else style == "form"
   if isinstance(value, dict):
