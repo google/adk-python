@@ -1912,7 +1912,9 @@ async def test_generic_backend_reserves_concurrent_versions() -> None:
     store.put(key, value)
 
   with mock.patch.object(store, "find", side_effect=synchronize_initial_finds):
-    with mock.patch.object(store, "pipe_file", side_effect=non_atomic_pipe_file):
+    with mock.patch.object(
+        store, "pipe_file", side_effect=non_atomic_pipe_file
+    ):
       saved_versions = await asyncio.gather(
           service.save_artifact(
               **SCOPE,
