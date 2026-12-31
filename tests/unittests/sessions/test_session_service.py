@@ -5258,6 +5258,33 @@ async def test_get_session_orders_tied_timestamps_by_id(
 
 
 @pytest.mark.asyncio
+async def test_database_session_service_preserves_order_on_tied_timestamps_with_default_ids(
+    tmp_path,
+):
+  """DatabaseSessionService preserves creation order when events share a timestamp."""
+  app_name = 'my_app'
+  user_id = 'user'
+  shared_timestamp = 1234567.89
+
+  service = get_session_service(SessionServiceType.DATABASE, tmp_path)
+  try:
+    session = await service.create_session(app_name=app_name, user_id=user_id)
+    appended_ids = []
+    for _ in range(8):
+      event = Event(author='agent', timestamp=shared_timestamp)
+      appended_ids.append(event.id)
+      await service.append_event(session, event)
+
+    retrieved_session = await service.get_session(
+        app_name=app_name, user_id=user_id, session_id=session.id
+    )
+  finally:
+    await service.close()
+
+  assert [event.id for event in retrieved_session.events] == appended_ids
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('append_ids_in_reverse', [False, True])
 async def test_sqlite_session_service_preserves_append_order_on_tied_timestamps(
     append_ids_in_reverse, tmp_path
