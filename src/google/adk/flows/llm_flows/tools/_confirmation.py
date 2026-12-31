@@ -24,6 +24,8 @@ from google.genai import types
 from typing_extensions import override
 
 from . import _toolset_auth
+from ._functions import build_resumed_dispatch_marker_event
+from ._functions import collect_resumed_function_call_ids
 from ....agents.invocation_context import InvocationContext
 from ....agents.readonly_context import ReadonlyContext
 from ....events.event import Event
@@ -352,6 +354,17 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
           consumed_confirmation_fc_ids.add(confirmation_fc_id)
           if i > k:
             consumed_in_current_turn = True
+      # A resumed long-running tool returning None produces no function
+      # response event; its dispatch marker is the consumption record.
+      for original_fc_id in collect_resumed_function_call_ids([event]):
+        confirmation_fc_id = original_to_confirmation_fc_id.get(original_fc_id)
+        if (
+            confirmation_fc_id
+            and confirmation_fc_id in answered_confirmation_fc_ids
+        ):
+          consumed_confirmation_fc_ids.add(confirmation_fc_id)
+          if i > k:
+            consumed_in_current_turn = True
 
     confirmations_by_fc_id = {
         confirmation_fc_id: confirmation
@@ -416,14 +429,34 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
     # Step 4: Re-execute the confirmed tools.
     from .. import functions
 
-    if function_response_event := await functions.handle_function_call_list_async(
+    function_response_event = await functions.handle_function_call_list_async(
         invocation_context,
         list(tools_to_resume_with_args.values()),
         tools_dict,
         set(tools_to_resume_with_confirmation.keys()),
         tools_to_resume_with_confirmation,
-    ):
+    )
+    if function_response_event:
       yield function_response_event
+    # Record dispatch of any resumed call that produced no function
+    # response (long-running tool returning None), so the next LLM step
+    # does not re-execute the human-approved tool.
+    answered_fc_ids = (
+        {
+            fr.id
+            for fr in function_response_event.get_function_responses()
+            if fr.id
+        }
+        if function_response_event
+        else set()
+    )
+    unanswered_fc_ids = (
+        set(tools_to_resume_with_confirmation.keys()) - answered_fc_ids
+    )
+    if unanswered_fc_ids:
+      yield build_resumed_dispatch_marker_event(
+          invocation_context, unanswered_fc_ids
+      )
     return
 
 

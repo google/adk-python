@@ -1522,3 +1522,99 @@ async def test_request_confirmation_processor_skips_events_authored_by_other_age
 
   # Current agent should skip the other agent's confirmation request without error.
   assert not events
+
+
+@pytest.mark.asyncio
+async def test_confirmed_long_running_tool_returning_none_runs_once():
+  """A confirmed long-running tool with no response must not re-run per step.
+
+  The resume processor re-runs on every LLM step and the approval stays the
+  last user event. A long-running tool returning None produces no function
+  response event, so consumption must be recorded at dispatch; otherwise
+  each subsequent step re-executes the human-approved tool.
+  """
+  calls = []
+
+  def long_running_tool(param1: str):
+    """Long-running mock tool."""
+    calls.append(param1)
+    return None
+
+  tool = FunctionTool(long_running_tool, require_confirmation=True)
+  tool.is_long_running = True
+  agent = LlmAgent(name="test_agent", tools=[tool])
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+
+  original_function_call = types.FunctionCall(
+      name="long_running_tool",
+      args={"param1": "test"},
+      id=MOCK_FUNCTION_CALL_ID,
+  )
+  invocation_context.session.events.append(
+      Event(
+          author=agent.name,
+          content=types.Content(
+              parts=[types.Part(function_call=original_function_call)]
+          ),
+      )
+  )
+  tool_confirmation_args = {
+      "originalFunctionCall": original_function_call.model_dump(
+          exclude_none=True, by_alias=True
+      ),
+      "toolConfirmation": (
+          ToolConfirmation(confirmed=False).model_dump(
+              by_alias=True, exclude_none=True
+          )
+      ),
+  }
+  invocation_context.session.events.append(
+      Event(
+          author=agent.name,
+          content=types.Content(
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          name=functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                          args=tool_confirmation_args,
+                          id=MOCK_CONFIRMATION_FUNCTION_CALL_ID,
+                      )
+                  )
+              ]
+          ),
+      )
+  )
+  invocation_context.session.events.append(
+      Event(
+          author="user",
+          content=types.Content(
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name=functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                          id=MOCK_CONFIRMATION_FUNCTION_CALL_ID,
+                          response={
+                              "response": (
+                                  ToolConfirmation(
+                                      confirmed=True
+                                  ).model_dump_json()
+                              )
+                          },
+                      )
+                  )
+              ]
+          ),
+      )
+  )
+
+  # Simulate three LLM steps: yielded events are appended to the session,
+  # as the runner does, before the next step.
+  for _ in range(3):
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      invocation_context.session.events.append(event)
+
+  assert calls == ["test"]
