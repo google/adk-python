@@ -36,6 +36,7 @@ from google.adk.events.event import Event
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.exit_loop_tool import exit_loop
+from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_context import ToolContext
 from google.adk.workflow._dynamic_node_scheduler import DynamicNodeScheduler
 from google.adk.workflow._errors import WorkflowDataError
@@ -1405,6 +1406,104 @@ async def test_three_level_nested_dynamic_node_transfer():
   assert ('mid_agent', transfer_call_part('leaf_agent')) in simple_events
   assert ('leaf_agent', transfer_call_part('target_agent')) in simple_events
   assert ('target_agent', 'hello from target') in simple_events
+
+
+@pytest.mark.parametrize(
+    'in_workflow', [False, True], ids=['round_trip', 'chat_workflow']
+)
+async def test_transfer_resumes_confirmed_tool(in_workflow: bool):
+  """A transferred chat agent resumes its pending tool exactly once."""
+  calls = []
+
+  def record(value: int) -> dict[str, int]:
+    calls.append(value)
+    return {'value': value}
+
+  responses: list[Part | str] = [transfer_call_part('receiver')]
+  if not in_workflow:
+    responses += [transfer_call_part('other'), transfer_call_part('receiver')]
+  responses += [
+      Part.from_function_call(name='record', args={'value': 42}),
+      'done',
+  ]
+  model = testing_utils.MockModel.create(responses=responses)
+  receiver = Agent(
+      name='receiver',
+      model=model,
+      tools=[FunctionTool(record, require_confirmation=True)],
+  )
+  root: BaseAgent = Agent(
+      name='sender',
+      mode='chat',
+      model=model,
+      sub_agents=[receiver, Agent(name='other', model=model)],
+  )
+  if in_workflow:
+    root = workflow.Workflow(name='wf', edges=[(workflow.START, root)])
+  runner = testing_utils.InMemoryRunner(root_agent=root)
+
+  events = await runner.run_async('start')
+  assert not calls
+  [confirmation] = [
+      call
+      for event in events
+      for call in event.get_function_calls()
+      if call.name == 'adk_request_confirmation'
+  ]
+  resumed = await runner.run_async(
+      Part(
+          function_response=types.FunctionResponse(
+              name=confirmation.name,
+              id=confirmation.id,
+              response={'confirmed': True},
+          )
+      )
+  )
+
+  assert calls == [42]
+  assert ('receiver', 'done') in testing_utils.simplify_events(resumed)
+
+
+@pytest.mark.parametrize(
+    'transfer, explicit_wait, should_wait',
+    [(False, False, True), (True, True, True), (True, False, False)],
+)
+async def test_chat_transfer_preserves_requested_output_wait(
+    transfer: bool, explicit_wait: bool, should_wait: bool
+):
+  """Only the implicit wait on a transfer target lets the caller continue."""
+  recipient = Agent(
+      name='recipient',
+      mode='chat',
+      model=testing_utils.MockModel.create(responses=['reply']),
+  )
+  if explicit_wait:
+    recipient.wait_for_output = True
+  sender = Agent(
+      name='sender',
+      mode='chat',
+      model=testing_utils.MockModel.create(
+          responses=[transfer_call_part('recipient')]
+      ),
+      sub_agents=[recipient],
+  )
+  completed = []
+
+  @workflow.node(rerun_on_resume=True)
+  async def step(*, ctx: Context, node_input: Any):
+    await ctx.run_node(
+        sender if transfer else recipient,
+        node_input=node_input,
+        raise_on_wait=True,
+    )
+    completed.append(True)
+
+  wf = workflow.Workflow(name='wf', edges=[(workflow.START, step)])
+  runner = testing_utils.InMemoryRunner(root_agent=wf)
+  events = await runner.run_async('start')
+
+  assert ('recipient', 'reply') in testing_utils.simplify_events(events)
+  assert completed == ([] if should_wait else [True])
 
 
 @pytest.mark.asyncio
