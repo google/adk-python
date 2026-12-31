@@ -15,6 +15,7 @@
 
 import json
 import os
+import re
 import socket
 import ssl
 from typing import Any
@@ -3385,6 +3386,237 @@ class TestRestApiTool:
         request_params["url"]
         == f"https://petstore.example.com/pets/{expected_segment}/toys"
     )
+
+  @pytest.mark.parametrize(
+      "path,param_name,arg_name,value,expected_url",
+      [
+          (
+              "/users/{user.id}",
+              "user.id",
+              "user_id",
+              "42",
+              "https://api.example.com/users/42",
+          ),
+          (
+              "/items/{item[0]}",
+              "item[0]",
+              "item_0",
+              "abc",
+              "https://api.example.com/items/abc",
+          ),
+          (
+              "/resources/{ns:id}",
+              "ns:id",
+              "ns_id",
+              "7",
+              "https://api.example.com/resources/7",
+          ),
+          (
+              "/resources/{val!s}",
+              "val!s",
+              "val_s",
+              "ok",
+              "https://api.example.com/resources/ok",
+          ),
+      ],
+  )
+  def test_prepare_request_params_literal_path_param_names(
+      self, path, param_name, arg_name, value, expected_url
+  ):
+    """Path param names with str.format metacharacters are looked up literally."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Test API", "version": "1.0.0"},
+        "servers": [{"url": "https://api.example.com"}],
+        "paths": {
+            path: {
+                "get": {
+                    "operationId": "getItem",
+                    "parameters": [{
+                        "name": param_name,
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "ok"}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("get_item")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    request_params = tool._prepare_request_params(params, {arg_name: value})
+
+    assert request_params["url"] == expected_url
+
+  @pytest.mark.parametrize(
+      "path,param_names,args,expected_url",
+      [
+          (
+              "/users/{user}/{user.id}",
+              ("user", "user.id"),
+              {"user": "alice", "user_id": "42"},
+              "https://api.example.com/users/alice/42",
+          ),
+          (
+              "/items/{item}/{item[0]}",
+              ("item", "item[0]"),
+              {"item": "xyz", "item_0": "abc"},
+              "https://api.example.com/items/xyz/abc",
+          ),
+      ],
+  )
+  def test_prepare_request_params_special_path_param_prefix_collision(
+      self, path, param_names, args, expected_url
+  ):
+    """Dotted/bracketed names do not traverse or index a sibling path param."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Test API", "version": "1.0.0"},
+        "servers": [{"url": "https://api.example.com"}],
+        "paths": {
+            path: {
+                "get": {
+                    "operationId": "getNested",
+                    "parameters": [
+                        {
+                            "name": name,
+                            "in": "path",
+                            "required": True,
+                            "schema": {"type": "string"},
+                        }
+                        for name in param_names
+                    ],
+                    "responses": {"200": {"description": "ok"}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("get_nested")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    request_params = tool._prepare_request_params(params, args)
+
+    assert request_params["url"] == expected_url
+
+  @pytest.mark.parametrize(
+      "preserve_property_names,expected_name",
+      [(False, "user_id"), (True, "user.id")],
+  )
+  def test_prepare_request_params_missing_dotted_path_param_raises_validation_error(
+      self, preserve_property_names, expected_name
+  ):
+    """Omitting a dotted path param raises InputValidationError, not KeyError."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Test API", "version": "1.0.0"},
+        "servers": [{"url": "https://api.example.com"}],
+        "paths": {
+            "/users/{user.id}": {
+                "get": {
+                    "operationId": "getUser",
+                    "parameters": [{
+                        "name": "user.id",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "ok"}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(
+        spec_dict=spec, preserve_property_names=preserve_property_names
+    ).get_tool("get_user")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    with pytest.raises(
+        InputValidationError,
+        match=rf"^Missing required path parameter '{re.escape(expected_name)}'\.$",
+    ):
+      tool._prepare_request_params(params, {})
+
+  @pytest.mark.parametrize(
+      "path,expected_url",
+      [
+          (
+              "/items/{{literal}}/{user.id}",
+              "https://api.example.com/items/{literal}/42",
+          ),
+          (
+              "/items/{{{user.id}}}",
+              "https://api.example.com/items/{42}",
+          ),
+      ],
+  )
+  def test_prepare_request_params_preserves_escaped_braces(
+      self, path, expected_url
+  ):
+    """Escaped double braces in path templates render as single literal braces."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Test API", "version": "1.0.0"},
+        "servers": [{"url": "https://api.example.com"}],
+        "paths": {
+            path: {
+                "get": {
+                    "operationId": "getEscaped",
+                    "parameters": [{
+                        "name": "user.id",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "ok"}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("get_escaped")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    request_params = tool._prepare_request_params(params, {"user_id": "42"})
+
+    assert request_params["url"] == expected_url
+
+  @pytest.mark.parametrize(
+      "path",
+      [
+          "/items/{}",
+          "/items/{unclosed",
+          "/items/unopened}",
+          "/items/{a{b}}",
+      ],
+  )
+  def test_prepare_request_params_malformed_path_braces_raise_value_error(
+      self, path
+  ):
+    """Empty placeholders and unmatched or nested braces raise ValueError."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Test API", "version": "1.0.0"},
+        "servers": [{"url": "https://api.example.com"}],
+        "paths": {
+            path: {
+                "get": {
+                    "operationId": "getMalformed",
+                    "responses": {"200": {"description": "ok"}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("get_malformed")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    with pytest.raises(ValueError):
+      tool._prepare_request_params(params, {})
 
   @patch(
       "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
