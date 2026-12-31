@@ -17,18 +17,26 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from typing import AsyncGenerator
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
 
 from google.adk.agents import CallbackInfo
 from google.adk.agents import CallbackType
+from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.callback_context import CallbackContext
+from google.adk.agents.invocation_context import InvocationContext
+from google.adk.apps.app import App
+from google.adk.events.event import Event
 from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 # Assume the following path to your modules
 # You might need to adjust this based on your project structure.
 from google.adk.plugins.plugin_manager import PluginCallbackName
 from google.adk.plugins.plugin_manager import PluginManager
+from google.adk.runners import InMemoryRunner
+from google.genai import types
 import pytest
 
 
@@ -588,3 +596,351 @@ async def test_set_skip_closing_plugins_false_reverts_to_closing(
   await service.close()
 
   plugin1.close.assert_awaited_once()
+
+
+class _ParentPolicyError(Exception):
+  """Base domain exception for passthrough tests."""
+
+
+class _ChildPolicyError(_ParentPolicyError):
+  """Subclass domain exception for passthrough tests."""
+
+
+class _UnrelatedError(Exception):
+  """Non-passthrough exception for passthrough tests."""
+
+
+class _PassthroughPlugin(TestPlugin):
+  """Plugin declaring _ParentPolicyError as a passthrough exception."""
+
+  passthrough_exceptions = (_ParentPolicyError,)
+
+
+class _NoOpAgent(BaseAgent):
+  """Minimal offline agent that yields a single text event without LLM calls."""
+
+  async def _run_async_impl(
+      self, ctx: InvocationContext
+  ) -> AsyncGenerator[Event, None]:
+    yield Event(
+        author=self.name,
+        invocation_id=ctx.invocation_id,
+        content=types.Content(parts=[types.Part(text="ok")]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_default_passthrough_exceptions_wraps_and_logs_error(
+    service: PluginManager,
+    plugin1: TestPlugin,
+    caplog: pytest.LogCaptureFixture,
+):
+  """Default empty passthrough_exceptions wraps in RuntimeError and logs ERROR."""
+  assert BasePlugin.passthrough_exceptions == ()
+  assert plugin1.passthrough_exceptions == ()
+
+  original_exception = _ParentPolicyError("policy denied")
+  plugin1.exceptions_to_raise["before_run_callback"] = original_exception
+  service.register_plugin(plugin1)
+
+  with caplog.at_level(logging.ERROR, logger="google_adk"):
+    with pytest.raises(RuntimeError) as excinfo:
+      await service.run_before_run_callback(invocation_context=Mock())
+
+  assert excinfo.value.__cause__ is original_exception
+  assert any(record.levelno == logging.ERROR for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_passthrough_exact_exception_reraises_directly_without_error_log(
+    service: PluginManager,
+    caplog: pytest.LogCaptureFixture,
+):
+  """Exact class match re-raises the original exception without ERROR logs."""
+  plugin = _PassthroughPlugin(name="passthrough_plugin")
+  original_exception = _ParentPolicyError("denied by policy")
+  plugin.exceptions_to_raise["before_run_callback"] = original_exception
+  service.register_plugin(plugin)
+
+  with caplog.at_level(logging.DEBUG, logger="google_adk"):
+    with pytest.raises(_ParentPolicyError) as excinfo:
+      await service.run_before_run_callback(invocation_context=Mock())
+
+  assert excinfo.value is original_exception
+  assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+  assert any(
+      record.levelno == logging.DEBUG
+      and "passthrough_plugin" in record.getMessage()
+      and "_ParentPolicyError" in record.getMessage()
+      and "before_run_callback" in record.getMessage()
+      for record in caplog.records
+  )
+
+
+@pytest.mark.asyncio
+async def test_passthrough_subclass_exception_reraises_directly(
+    service: PluginManager,
+    caplog: pytest.LogCaptureFixture,
+):
+  """Subclasses of declared passthrough_exceptions are re-raised directly."""
+  plugin = _PassthroughPlugin(name="passthrough_plugin")
+  original_exception = _ChildPolicyError("child policy denied")
+  plugin.exceptions_to_raise["before_tool_callback"] = original_exception
+  service.register_plugin(plugin)
+
+  with caplog.at_level(logging.ERROR, logger="google_adk"):
+    with pytest.raises(_ChildPolicyError) as excinfo:
+      await service.run_before_tool_callback(
+          tool=Mock(), tool_args={}, tool_context=Mock()
+      )
+
+  assert excinfo.value is original_exception
+  assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_passthrough_instance_level_override(
+    service: PluginManager,
+    plugin1: TestPlugin,
+    caplog: pytest.LogCaptureFixture,
+):
+  """Instance-level passthrough_exceptions works identically to class-level."""
+  plugin1.passthrough_exceptions = (_ParentPolicyError,)
+  original_exception = _ParentPolicyError("instance override denied")
+  plugin1.exceptions_to_raise["before_run_callback"] = original_exception
+  service.register_plugin(plugin1)
+
+  with caplog.at_level(logging.ERROR, logger="google_adk"):
+    with pytest.raises(_ParentPolicyError) as excinfo:
+      await service.run_before_run_callback(invocation_context=Mock())
+
+  assert excinfo.value is original_exception
+  assert not any(record.levelno >= logging.ERROR for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_non_matching_exception_still_wrapped_and_logged(
+    service: PluginManager,
+    caplog: pytest.LogCaptureFixture,
+):
+  """Non-matching exceptions on a passthrough plugin remain wrapped."""
+  plugin = _PassthroughPlugin(name="passthrough_plugin")
+  original_exception = _UnrelatedError("unexpected internal bug")
+  plugin.exceptions_to_raise["before_run_callback"] = original_exception
+  service.register_plugin(plugin)
+
+  with caplog.at_level(logging.ERROR, logger="google_adk"):
+    with pytest.raises(RuntimeError) as excinfo:
+      await service.run_before_run_callback(invocation_context=Mock())
+
+  assert excinfo.value.__cause__ is original_exception
+  assert any(record.levelno == logging.ERROR for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_passthrough_exception_halts_subsequent_plugins(
+    service: PluginManager,
+    plugin2: TestPlugin,
+):
+  """When plugin 1 raises a passthrough exception, plugin 2 is not invoked."""
+  plugin1 = _PassthroughPlugin(name="passthrough_plugin")
+  original_exception = _ParentPolicyError("halt chain")
+  plugin1.exceptions_to_raise["before_run_callback"] = original_exception
+
+  service.register_plugin(plugin1)
+  service.register_plugin(plugin2)
+
+  with pytest.raises(_ParentPolicyError) as excinfo:
+    await service.run_before_run_callback(invocation_context=Mock())
+
+  assert excinfo.value is original_exception
+  assert "before_run_callback" in plugin1.call_log
+  assert "before_run_callback" not in plugin2.call_log
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    [
+        _ParentPolicyError,
+        [_ParentPolicyError],
+        {_ParentPolicyError},
+        (BaseException,),
+        (KeyboardInterrupt,),
+        ("not_an_exception",),
+        (int,),
+        (_ParentPolicyError, "bad_entry"),
+    ],
+)
+def test_invalid_class_passthrough_exceptions_raises_type_error(invalid_value):
+  """Declaring invalid passthrough_exceptions fails fast at class definition."""
+  with pytest.raises(TypeError, match="passthrough_exceptions"):
+
+    class _InvalidPlugin(BasePlugin):
+      passthrough_exceptions = invalid_value  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize(
+    "invalid_tuple",
+    [
+        (BaseException,),
+        ("not_an_exception",),
+        (int,),
+        (_ParentPolicyError, 123),
+    ],
+)
+@pytest.mark.asyncio
+async def test_invalid_instance_passthrough_tuple_raises_type_error(
+    service: PluginManager,
+    plugin1: TestPlugin,
+    invalid_tuple: tuple[object, ...],
+):
+  """Invalid entries in an instance-assigned tuple raise TypeError."""
+  plugin1.passthrough_exceptions = invalid_tuple  # type: ignore[assignment]
+  plugin1.exceptions_to_raise["before_run_callback"] = _ParentPolicyError(
+      "boom"
+  )
+  service.register_plugin(plugin1)
+
+  with pytest.raises(TypeError, match="passthrough_exceptions"):
+    await service.run_before_run_callback(invocation_context=Mock())
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        _ParentPolicyError,
+        [_ParentPolicyError],
+    ],
+)
+@pytest.mark.asyncio
+async def test_non_tuple_instance_passthrough_falls_back_to_wrapping(
+    service: PluginManager,
+    plugin1: TestPlugin,
+    caplog: pytest.LogCaptureFixture,
+    override: object,
+):
+  """Non-tuple instance overrides fall back to default RuntimeError wrapping."""
+  plugin1.passthrough_exceptions = override  # type: ignore[assignment]
+  original_exception = _ParentPolicyError("non-tuple override")
+  plugin1.exceptions_to_raise["before_run_callback"] = original_exception
+  service.register_plugin(plugin1)
+
+  with caplog.at_level(logging.ERROR, logger="google_adk"):
+    with pytest.raises(RuntimeError) as excinfo:
+      await service.run_before_run_callback(invocation_context=Mock())
+
+  assert excinfo.value.__cause__ is original_exception
+  assert any(record.levelno == logging.ERROR for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_mock_spec_base_plugin_wraps_exceptions_safely(
+    service: PluginManager,
+):
+  """Mock(spec=BasePlugin) does not fail passthrough inspection."""
+  mock_plugin = Mock(spec=BasePlugin)
+  mock_plugin.name = "mock_plugin"
+  original_exception = ValueError("mock failure")
+  mock_plugin.before_run_callback = AsyncMock(side_effect=original_exception)
+  service.register_plugin(mock_plugin)
+
+  with pytest.raises(RuntimeError) as excinfo:
+    await service.run_before_run_callback(invocation_context=Mock())
+
+  assert excinfo.value.__cause__ is original_exception
+
+
+@pytest.mark.asyncio
+async def test_notification_callbacks_remain_best_effort_with_passthrough(
+    service: PluginManager,
+    plugin2: TestPlugin,
+    caplog: pytest.LogCaptureFixture,
+):
+  """Notification callbacks stay best-effort even for passthrough exceptions."""
+  plugin1 = _PassthroughPlugin(name="passthrough_plugin")
+  plugin1.exceptions_to_raise["on_agent_error_callback"] = _ParentPolicyError(
+      "agent error hook failed"
+  )
+  plugin1.exceptions_to_raise["on_run_error_callback"] = _ParentPolicyError(
+      "run error hook failed"
+  )
+
+  service.register_plugin(plugin1)
+  service.register_plugin(plugin2)
+
+  with caplog.at_level(logging.ERROR, logger="google_adk"):
+    await service.run_on_agent_error_callback(
+        agent=Mock(), callback_context=Mock(), error=RuntimeError("agent boom")
+    )
+    await service.run_on_run_error_callback(
+        invocation_context=Mock(), error=RuntimeError("run boom")
+    )
+
+  assert "on_agent_error_callback" in plugin2.call_log
+  assert "on_run_error_callback" in plugin2.call_log
+  error_records = [r for r in caplog.records if r.levelno == logging.ERROR]
+  assert len(error_records) == 2
+
+
+@pytest.mark.asyncio
+async def test_close_behavior_unchanged_with_passthrough_exceptions():
+  """close() still aggregates failures into RuntimeError for passthrough types."""
+  plugin = _PassthroughPlugin(name="passthrough_plugin")
+  plugin.close = AsyncMock(side_effect=_ParentPolicyError("close failed"))
+  service = PluginManager(plugins=[plugin])
+
+  with pytest.raises(
+      RuntimeError,
+      match="Failed to close plugins: 'passthrough_plugin': _ParentPolicyError",
+  ):
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_e2e_in_memory_runner_propagates_passthrough_exception():
+  """End-to-end: InMemoryRunner surfaces unwrapped passthrough exceptions."""
+  expected_error = _ParentPolicyError("approval required before run")
+  observed_run_errors: list[Exception] = []
+
+  class _GuardPlugin(BasePlugin):
+    passthrough_exceptions = (_ParentPolicyError,)
+
+    async def before_run_callback(
+        self, *, invocation_context: InvocationContext
+    ) -> types.Content | None:
+      raise expected_error
+
+  class _RunErrorRecorder(BasePlugin):
+
+    async def on_run_error_callback(
+        self, *, invocation_context: InvocationContext, error: Exception
+    ) -> None:
+      observed_run_errors.append(error)
+
+  app = App(
+      name="passthrough_test_app",
+      root_agent=_NoOpAgent(name="noop_agent"),
+      plugins=[
+          _GuardPlugin(name="guard_plugin"),
+          _RunErrorRecorder(name="error_recorder"),
+      ],
+  )
+  runner = InMemoryRunner(app=app)
+  session = await runner.session_service.create_session(
+      app_name="passthrough_test_app", user_id="test_user"
+  )
+
+  with pytest.raises(_ParentPolicyError) as excinfo:
+    _ = [
+        event
+        async for event in runner.run_async(
+            user_id="test_user",
+            session_id=session.id,
+            new_message=types.Content(
+                role="user", parts=[types.Part(text="hello")]
+            ),
+        )
+    ]
+
+  assert excinfo.value is expected_error
+  assert observed_run_errors == [expected_error]

@@ -69,6 +69,25 @@ class BasePlugin(ABC):
   before_tool_callback of the next plugin, and further passed to the agent
   callbacks if not short-circuited.
 
+  **Exception Passthrough**
+  By default, exceptions raised by plugin callbacks are logged at `ERROR` level
+  and wrapped in a `RuntimeError` by `PluginManager`. Plugins that raise
+  domain exceptions intended for callers to catch directly may declare
+  `passthrough_exceptions = (MyDomainError,)` on the subclass (or instance).
+  Matching exceptions raised during standard lifecycle callbacks
+  (`_run_callbacks`) are re-raised directly without `PluginManager`'s
+  `RuntimeError` wrapping or `PluginManager` `ERROR` traceback logging; outer
+  runtime layers (such as `_node_runner` and `Runner`) may still log unhandled
+  execution failures for agent, model, or tool callbacks while propagating the
+  exact original exception instance directly to callers. `passthrough_exceptions`
+  must be a `tuple` of `Exception` subclasses: subclass definitions are
+  validated fail-fast via `__init_subclass__`; malformed entries inside a
+  `tuple` assigned on an instance raise `TypeError` when a callback raises;
+  non-`tuple` instance overrides fall back to default `RuntimeError` wrapping so
+  unconfigured `Mock(spec=BasePlugin)` test doubles continue to work safely.
+  Notification callbacks (`on_agent_error_callback`, `on_run_error_callback`)
+  and `close()` keep their existing best-effort and teardown behavior.
+
   To use a plugin, implement the desired callback methods and pass an instance
   of your custom plugin class to the ADK Runner.
 
@@ -100,6 +119,41 @@ class BasePlugin(ABC):
       >>> #     plugins=[ToolLoggerPlugin(), AgentPolicyPlugin()],
       >>> # )
   """
+
+  passthrough_exceptions: tuple[type[Exception], ...] = ()
+  """Exception types re-raised directly from plugin callbacks without wrapping.
+
+  Must be a `tuple` of `Exception` subclasses (for example,
+  `(MyDomainError,)`). Subclass definitions are validated fail-fast via
+  `__init_subclass__`; malformed entries inside a `tuple` assigned on an
+  instance raise `TypeError` when a callback raises; non-`tuple` instance
+  overrides fall back to default `RuntimeError` wrapping so unconfigured
+  `Mock(spec=BasePlugin)` test doubles continue to work safely.
+
+  For matching exceptions raised during standard lifecycle callbacks
+  (`_run_callbacks`), `PluginManager` skips its `RuntimeError` wrapping and
+  `PluginManager` `ERROR` traceback logging and re-raises the original exception
+  instance directly. Outer runtime layers (such as `_node_runner` and `Runner`)
+  may still log unhandled execution failures for agent, model, or tool callbacks
+  while propagating that original exception instance. Notification callbacks
+  (`on_agent_error_callback`, `on_run_error_callback`) and `close()` keep their
+  existing best-effort and teardown behavior.
+  """
+
+  def __init_subclass__(cls, **kwargs: Any) -> None:
+    super().__init_subclass__(**kwargs)
+    passthrough: object = cls.passthrough_exceptions
+    if not isinstance(passthrough, tuple):
+      raise TypeError(
+          f"{cls.__name__}.passthrough_exceptions must be a tuple of Exception"
+          f" subclasses, got {type(passthrough).__name__}."
+      )
+    for exc_type in passthrough:
+      if not (isinstance(exc_type, type) and issubclass(exc_type, Exception)):
+        raise TypeError(
+            f"{cls.__name__}.passthrough_exceptions entries must be Exception"
+            f" subclasses, got {exc_type!r}."
+        )
 
   def __init__(self, name: str):
     """Initializes the plugin.
