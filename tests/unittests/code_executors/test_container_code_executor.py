@@ -234,7 +234,7 @@ def test_execute_code_reports_the_exit_code(mock_docker, exit_code):
             types.Outcome.OUTCOME_FAILED,
         ),
         (0, b'', '', types.Outcome.OUTCOME_OK),
-        (0, b'warning', 'warning', types.Outcome.OUTCOME_FAILED),
+        (0, b'warning', 'warning', types.Outcome.OUTCOME_OK),
         (7, b'original error', 'original error', types.Outcome.OUTCOME_FAILED),
         (
             124,

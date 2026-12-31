@@ -568,20 +568,17 @@ async def post_process_code_execution_result(
     code_execution_result: CodeExecutionResult,
 ) -> Event:
   """Post-process the code execution result and emit an Event."""
-  result_content = types.Content(
-      role='model',
-      parts=[
-          CodeExecutionUtils.build_code_execution_result_part(
-              code_execution_result
-          ),
-      ],
+  result_part = CodeExecutionUtils.build_code_execution_result_part(
+      code_execution_result
   )
+  result_content = types.Content(role='model', parts=[result_part])
   event_actions = EventActions(
       state_delta=code_executor_context.get_state_delta()
   )
 
   # Handle code execution error retry.
-  if code_execution_result.stderr:
+  result = result_part.code_execution_result
+  if result and result.outcome == types.Outcome.OUTCOME_FAILED:
     code_executor_context.increment_error_count(
         invocation_context.invocation_id
     )

@@ -71,9 +71,12 @@ seeing.
    `stdout`, `stderr` and `output_files`, which reaches the model as a
    `types.Part.from_code_execution_result` whose outcome is `OUTCOME_OK` or
    `OUTCOME_FAILED`.
-4. **Retry on error.** A non-empty `stderr` counts as a failed run. While the
-   number of consecutive failures is within `error_retry_attempts`, the error
-   text goes back into the conversation and the model is asked to fix its code.
+4. **Retry on error.** A nonzero `exit_code` counts as a failed run, so a
+   program that exits 0 has succeeded even if it wrote a warning to `stderr`.
+   When the executor reports no exit code, a non-empty `stderr` counts as a
+   failure instead. While the number of consecutive failures is within
+   `error_retry_attempts`, the error text goes back into the conversation and
+   the model is asked to fix its code.
 5. **Replay as text.** On later model calls, the earlier code and result parts
    are rewritten as plain text, so a chat model with no native code-execution
    parts can still read what happened.

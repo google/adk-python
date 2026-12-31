@@ -281,6 +281,48 @@ def test_build_code_execution_result_part_stderr_reports_failure():
   assert part.code_execution_result.output == "Traceback: boom"
 
 
+def test_build_code_execution_result_part_zero_exit_ignores_stderr():
+  """A run that exits 0 succeeded, even if it wrote a warning to stderr."""
+  result = code_execution_utils.CodeExecutionResult(
+      stdout="42", stderr="DeprecationWarning: old api", exit_code=0
+  )
+  part = (
+      code_execution_utils.CodeExecutionUtils.build_code_execution_result_part(
+          result
+      )
+  )
+  assert part.code_execution_result.outcome == types.Outcome.OUTCOME_OK
+  assert part.code_execution_result.output == "Code execution result:\n42\n"
+
+
+def test_build_code_execution_result_part_nonzero_exit_reports_stderr():
+  result = code_execution_utils.CodeExecutionResult(
+      stdout="partial output", stderr="Traceback: boom", exit_code=1
+  )
+  part = (
+      code_execution_utils.CodeExecutionUtils.build_code_execution_result_part(
+          result
+      )
+  )
+  assert part.code_execution_result.outcome == types.Outcome.OUTCOME_FAILED
+  assert part.code_execution_result.output == "Traceback: boom"
+
+
+def test_build_code_execution_result_part_silent_nonzero_exit_reports_status():
+  """A run that died without writing to stderr is not reported as a success."""
+  result = code_execution_utils.CodeExecutionResult(exit_code=7)
+  part = (
+      code_execution_utils.CodeExecutionUtils.build_code_execution_result_part(
+          result
+      )
+  )
+  assert part.code_execution_result.outcome == types.Outcome.OUTCOME_FAILED
+  assert (
+      part.code_execution_result.output
+      == "Code execution exited with status 7."
+  )
+
+
 def test_build_code_execution_result_part_stdout_only():
   result = code_execution_utils.CodeExecutionResult(stdout="42")
   part = (
