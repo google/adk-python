@@ -25,6 +25,7 @@ from a2a.types import TaskArtifactUpdateEvent
 from a2a.types import TaskStatusUpdateEvent
 from google.adk.a2a import _compat
 from google.adk.a2a.converters.from_adk_event import convert_event_to_a2a_events
+from google.adk.a2a.converters.from_adk_event import create_error_status_event
 from google.adk.a2a.converters.part_converter import A2A_DATA_PART_END_TAG
 from google.adk.a2a.converters.part_converter import A2A_DATA_PART_METADATA_IS_LONG_RUNNING_KEY
 from google.adk.a2a.converters.part_converter import A2A_DATA_PART_START_TAG
@@ -1103,6 +1104,52 @@ class TestToAdk:
     assert event is not None
     assert event.error_code == "SAFETY"
     assert event.error_message == "Blocked by safety"
+
+  @pytest.mark.parametrize("error_code", ["429", "1e3", "true", "NaN"])
+  def test_error_code_that_parses_as_json_stays_text(self, error_code):
+    """An error code such as an HTTP status survives the A2A hop as text."""
+    failed = create_error_status_event(
+        Event(
+            author="remote",
+            error_code=error_code,
+            error_message="Resource exhausted",
+        ),
+        task_id="task-failed",
+        context_id="context-1",
+    )
+
+    event = convert_a2a_status_update_to_event(
+        failed, "test-author", self.mock_context
+    )
+
+    assert event is not None
+    assert event.error_code == error_code
+    assert event.error_message == "Resource exhausted"
+
+  def test_non_text_error_code_from_peer_is_ignored(self):
+    """A failed update with a numeric error code keeps the peer's message."""
+    update = _compat.make_task_status_update_event(
+        task_id="task-failed",
+        status=_compat.make_task_status(
+            _compat.TS_FAILED,
+            message=Message(
+                message_id="msg-failed",
+                role=_compat.ROLE_AGENT,
+                parts=[_compat.make_text_part("Resource exhausted")],
+                metadata={_get_adk_metadata_key("error_code"): 429},
+            ),
+        ),
+        context_id="context-1",
+        final=True,
+    )
+
+    event = convert_a2a_status_update_to_event(
+        update, "test-author", self.mock_context
+    )
+
+    assert event is not None
+    assert event.error_code == A2A_TASK_FAILED_ERROR_CODE
+    assert event.error_message == "Resource exhausted"
 
   def test_convert_a2a_status_update_to_event_working_drops_relayed_client_error(
       self,

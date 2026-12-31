@@ -526,7 +526,11 @@ def _extract_all_metadata_fields(metadata: Any) -> dict[str, Any]:
   metadata_dict = _compat.meta_to_dict(metadata)
   if not metadata_dict:
     return {}
-  error_code = _extract_genai_metadata(metadata_dict, "error_code", None)
+  # An error code is plain text. Parsing it as JSON would turn a code such as
+  # "429" into a number, which Event rejects.
+  error_code = metadata_dict.get(_get_adk_metadata_key("error_code"))
+  if not isinstance(error_code, str):
+    error_code = None
   if error_code == A2A_CLIENT_ERROR_CODE:
     # A2A_CLIENT_ERROR describes a failure on the caller's own client hop, so a
     # peer must not propagate it through metadata; failed task boundaries map
