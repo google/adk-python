@@ -29,6 +29,7 @@ from fastapi.openapi.models import Response
 from fastapi.openapi.models import Schema
 
 from ..._gemini_schema_util import _to_snake_case
+from ..common._request_media_type import select_request_media_type
 from ..common.common import _schema_from_openapi
 from ..common.common import ApiParameter
 from ..common.common import PydocHelper
@@ -179,7 +180,9 @@ class OperationParser:
       return
 
     # If request body is an object, expand the properties as parameters
-    for media_type, media_type_object in content.items():
+    selected = select_request_media_type(content)
+    if selected is not None:
+      media_type, media_type_object = selected
       schema = _schema_from_openapi(
           media_type_object.schema_,
           context=f'request body media type {media_type!r}',
@@ -233,7 +236,6 @@ class OperationParser:
                 description=description,
             )
         )
-      break  # Process first mime type only
 
   def _dedupe_param_names(self) -> None:
     """Deduplicates parameter names to avoid conflicts."""
