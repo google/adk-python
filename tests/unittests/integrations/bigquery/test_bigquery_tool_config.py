@@ -198,3 +198,25 @@ def test_bigquery_tool_config_default_project_conflicting_compute_project():
     BigQueryToolConfig(
         compute_project_id="compute-project", default_project_id="data-project"
     )
+
+
+def test_bigquery_tool_config_job_timeout_ms_default():
+  """Test BigQueryToolConfig sets no job timeout by default."""
+  config = BigQueryToolConfig()
+  assert config.job_timeout_ms is None
+
+
+def test_bigquery_tool_config_valid_job_timeout_ms():
+  """Test BigQueryToolConfig accepts a positive job timeout."""
+  config = BigQueryToolConfig(job_timeout_ms=30_000)
+  assert config.job_timeout_ms == 30_000
+
+
+@pytest.mark.parametrize("job_timeout_ms", [0, -1])
+def test_bigquery_tool_config_invalid_job_timeout_ms(job_timeout_ms):
+  """Test BigQueryToolConfig rejects a job timeout that is not positive."""
+  with pytest.raises(
+      ValueError,
+      match="job_timeout_ms must be a positive number of milliseconds.",
+  ):
+    BigQueryToolConfig(job_timeout_ms=job_timeout_ms)

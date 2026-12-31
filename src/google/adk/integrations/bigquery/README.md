@@ -92,6 +92,7 @@ tracking labels, and encryption settings:
 | :--- | :--- | :--- | :--- |
 | `write_mode` | `WriteMode` | `WriteMode.BLOCKED` | `BLOCKED` allows `SELECT` only (`analyze_contribution` and `detect_anomalies` reject calls in this mode); `PROTECTED` allows writes only inside the BigQuery session's anonymous dataset; `ALLOWED` allows all writes. |
 | `maximum_bytes_billed` | `int \| None` | `None` | Maximum bytes billed per query (must be `>= 10485760`, i.e., 10 MiB). |
+| `job_timeout_ms` | `int \| None` | `None` | Time limit per query in milliseconds, after which BigQuery stops the job and the tool returns an error (must be `> 0`; enforced on a best-effort basis). |
 | `max_query_result_rows` | `int` | `50` | Maximum number of rows returned from a query. |
 | `application_name` | `str \| None` | `None` | Application identifier added to BigQuery user agent and the `adk-bigquery-application-name` job label (no spaces). |
 | `compute_project_id` | `str \| None` | `None` | Guardrail pinning the GCP project used for BigQuery compute jobs. |
@@ -103,9 +104,9 @@ tracking labels, and encryption settings:
 
 > **Field scope:** Query and BigQuery ML tools (`execute_sql`, `forecast`,
 > `analyze_contribution`, `detect_anomalies`) enforce all job-level guardrails
-> and settings (`write_mode`, `maximum_bytes_billed`, `max_query_result_rows`,
-> `application_name`, `compute_project_id`, `location`, `job_labels`,
-> `kms_key_name`, and `default_project_id`). Metadata tools apply `location`,
+> and settings (`write_mode`, `maximum_bytes_billed`, `job_timeout_ms`,
+> `max_query_result_rows`, `application_name`, `compute_project_id`,
+> `location`, `job_labels`, `kms_key_name`, and `default_project_id`). Metadata tools apply `location`,
 > `application_name` (user agent), `default_project_id`, and (where applicable)
 > `default_dataset_id`. `ask_data_insights` applies only
 > `max_query_result_rows` and `default_project_id`, always uses the `"global"`

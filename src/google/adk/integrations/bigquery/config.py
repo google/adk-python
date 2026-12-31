@@ -71,6 +71,17 @@ class BigQueryToolConfig(BaseModel):
   minimum 10 MB data processed per query. So this value must be set >=10485760.
   """
 
+  job_timeout_ms: int | None = None
+  """Maximum time, in milliseconds, a query may run before BigQuery stops it.
+
+  By default, a query runs for as long as BigQuery takes, and the tool call
+  waits for it. If set, the query job carries this timeout and BigQuery cancels
+  it once the timeout passes, so the tool returns an error instead of blocking
+  the agent. BigQuery enforces the timeout on a best-effort basis, so a job may
+  run somewhat longer than this value. For details, see
+  https://cloud.google.com/bigquery/docs/reference/rest/v2/Job#JobConfiguration.FIELDS.job_timeout_ms.
+  """
+
   max_query_result_rows: int = 50
   """Maximum number of rows to return from a query.
 
@@ -179,6 +190,16 @@ class BigQueryToolConfig(BaseModel):
           ' MB, with a minimum 10 MB data processed per table referenced by the'
           ' query, and with a minimum 10 MB data processed per query. So'
           ' max_bytes_billed must be set >=10485760.'
+      )
+    return v
+
+  @field_validator('job_timeout_ms')
+  @classmethod
+  def validate_job_timeout_ms(cls, v: int | None) -> int | None:
+    """Validate the job timeout."""
+    if v is not None and v <= 0:
+      raise ValueError(
+          'job_timeout_ms must be a positive number of milliseconds.'
       )
     return v
 
