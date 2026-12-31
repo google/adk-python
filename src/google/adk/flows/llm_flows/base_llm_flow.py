@@ -21,6 +21,7 @@ from typing import AsyncGenerator
 from typing import TYPE_CHECKING
 
 from google.adk.platform import time as platform_time
+from google.genai import types
 from opentelemetry import trace
 
 from . import functions as functions
@@ -83,6 +84,73 @@ logger = logging.getLogger('google_adk.' + __name__)
 _ADK_AGENT_NAME_LABEL_KEY = ADK_AGENT_NAME_LABEL_KEY
 _NO_CONTENT_ERROR_CODE = NO_CONTENT_ERROR_CODE
 _NO_CONTENT_ERROR_MESSAGE = NO_CONTENT_ERROR_MESSAGE
+
+_INTERRUPTED_UNSAFE_TOOL_RESPONSE = {
+    'error': 'Tool execution was interrupted.',
+    'outcome': 'unknown',
+    'guidance': 'Check whether the operation took effect before retrying.',
+}
+
+
+def _partition_replay_event(
+    invocation_context: InvocationContext,
+    model_response_event: Event,
+    llm_request: LlmRequest,
+    *,
+    explicit_continuation_ids: frozenset[str] = frozenset(),
+    explicit_continuation_all: bool = False,
+) -> tuple[Event | None, Event | None]:
+  """Splits calls to re-execute from ``replay='unsafe'`` calls to interrupt."""
+  if model_response_event.content is None:
+    return model_response_event, None
+
+  replay_parts: list[types.Part] = []
+  interrupted_parts: list[types.Part] = []
+  has_replay_call = False
+
+  for part in model_response_event.content.parts or []:
+    fc = part.function_call
+    if fc is None:
+      replay_parts.append(part)
+      continue
+    tool = llm_request.tools_dict.get(fc.name or '')
+    is_explicit = explicit_continuation_all or (
+        fc.id is not None and fc.id in explicit_continuation_ids
+    )
+    if getattr(tool, 'replay', 'safe') == 'unsafe' and not is_explicit:
+      response_part = types.Part.from_function_response(
+          name=fc.name or '',
+          response=dict(_INTERRUPTED_UNSAFE_TOOL_RESPONSE),
+      )
+      if response_part.function_response is None:
+        raise RuntimeError('Function response part was not created.')
+      response_part.function_response.id = fc.id
+      interrupted_parts.append(response_part)
+    else:
+      replay_parts.append(part)
+      has_replay_call = True
+
+  if not interrupted_parts:
+    return model_response_event, None
+
+  interrupted_event = Event(
+      id=Event.new_id(),
+      invocation_id=invocation_context.invocation_id,
+      author=_as_llm_agent(invocation_context).name,
+      branch=invocation_context.branch,
+      content=types.Content(role='user', parts=interrupted_parts),
+  )
+  if not has_replay_call:
+    return None, interrupted_event
+
+  filtered_event = model_response_event.model_copy(
+      update={
+          'content': model_response_event.content.model_copy(
+              update={'parts': replay_parts}
+          )
+      }
+  )
+  return filtered_event, interrupted_event
 
 
 class BaseLlmFlow(ABC):
@@ -309,8 +377,16 @@ class BaseLlmFlow(ABC):
       invocation_context: InvocationContext,
       model_response_event: Event,
       llm_request: LlmRequest,
+      *,
+      explicit_continuation_ids: frozenset[str] = frozenset(),
+      explicit_continuation_all: bool = False,
   ) -> AsyncGenerator[Event, None]:
     """Runs `model_response_event`'s function calls, re-issuing event ids.
+
+    Calls whose tool sets ``replay="unsafe"`` are skipped during automatic
+    crash-recovery replay and answered once with an interruption result so the
+    model can check external state before retrying. Explicit HITL, auth, and
+    confirmation continuations still execute normally.
 
     A node that interrupts mid-call raises `NodeInterruptedError`, which is a
     `BaseException` specifically so intermediate handlers do not swallow it.
@@ -318,14 +394,39 @@ class BaseLlmFlow(ABC):
     ids it carries into the node's context, since a tool's context is not the
     node's.
     """
+    event_to_run, interrupted_event = _partition_replay_event(
+        invocation_context,
+        model_response_event,
+        llm_request,
+        explicit_continuation_ids=explicit_continuation_ids,
+        explicit_continuation_all=explicit_continuation_all,
+    )
+    if event_to_run is None:
+      if interrupted_event is not None:
+        yield interrupted_event
+      return
+
+    interrupted_emitted = interrupted_event is None
     async with Aclosing(
         self._postprocess_handle_function_calls_async(
-            invocation_context, model_response_event, llm_request
+            invocation_context, event_to_run, llm_request
         )
     ) as agen:
       async for event in agen:
         event.id = Event.new_id()
+        if (
+            not interrupted_emitted
+            and interrupted_event is not None
+            and event.get_function_responses()
+        ):
+          event = functions.merge_parallel_function_response_events(
+              [event, interrupted_event]
+          )
+          event.id = Event.new_id()
+          interrupted_emitted = True
         yield event
+    if not interrupted_emitted and interrupted_event is not None:
+      yield interrupted_event
 
   async def _run_one_step_async(
       self,
@@ -356,7 +457,11 @@ class BaseLlmFlow(ABC):
     if resume_decision.action is ResumeAction.REPLAY_CALLS:
       async with Aclosing(
           self._replay_function_calls(
-              invocation_context, resume_decision.replay_event(), llm_request
+              invocation_context,
+              resume_decision.replay_event(),
+              llm_request,
+              explicit_continuation_ids=resume_decision.explicit_continuation_ids,
+              explicit_continuation_all=resume_decision.explicit_continuation_all,
           )
       ) as agen:
         async for event in agen:

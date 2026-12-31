@@ -28,6 +28,7 @@ from typing import Callable
 from typing import get_args
 from typing import get_origin
 from typing import get_type_hints
+from typing import Literal
 from typing import TYPE_CHECKING
 from typing import TypeVar
 from typing import Union
@@ -240,6 +241,15 @@ class BaseTool(ABC):
   preserves the default behavior.
   """
 
+  replay: Literal["safe", "unsafe"] = "safe"
+  """Controls automatic replay when resuming a resumable invocation.
+
+  - ``"safe"`` (default): automatically re-executes an unexecuted call after an
+    interruption before saving its result.
+  - ``"unsafe"``: skips automatic re-execution and emits an interrupted
+    ``FunctionResponse`` with ``outcome="unknown"``.
+  """
+
   def __init__(
       self,
       *,
@@ -250,7 +260,12 @@ class BaseTool(ABC):
       custom_metadata: dict[str, Any] | None = None,
       behavior: types.Behavior | None = None,
       response_scheduling: types.FunctionResponseScheduling | None = None,
+      replay: Literal["safe", "unsafe"] = "safe",
   ):
+    if replay not in ("safe", "unsafe"):
+      raise ValueError(
+          f"Invalid replay policy: {replay!r}. Expected 'safe' or 'unsafe'."
+      )
     self.name = name
     self.description = description
     if title is not None:
@@ -260,6 +275,7 @@ class BaseTool(ABC):
     self.custom_metadata = custom_metadata
     self.behavior = behavior
     self.response_scheduling = response_scheduling
+    self.replay = replay
 
   def _get_declaration(self) -> types.FunctionDeclaration | None:
     """Gets the OpenAPI specification of this tool in the form of a FunctionDeclaration.
