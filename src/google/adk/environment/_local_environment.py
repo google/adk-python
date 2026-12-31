@@ -246,7 +246,9 @@ class LocalEnvironment(BaseEnvironment):
     """Resolve a file path inside the working directory."""
     if self._working_dir is None:
       raise RuntimeError('`working_dir` is not set. Call initialize() first.')
-    candidate = Path(path)
+    # Python 3.11 on Windows loses the drive root when constructing Path
+    # directly from a PurePosixPath such as a materialized skill path.
+    candidate = Path(os.fspath(path))
     working_dir = self._working_dir.resolve()
     if not candidate.is_absolute():
       candidate = working_dir / candidate
