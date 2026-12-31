@@ -334,15 +334,17 @@ class LocalEvalSetsManager(EvalSetsManager):
       self, eval_set_path: str, eval_set: EvalSet
   ) -> None:
     os.makedirs(os.path.dirname(eval_set_path), exist_ok=True)
+
+    # Serialize before opening the file: opening truncates it, so a failure
+    # here would otherwise erase the existing eval set.
+    eval_set_json = eval_set.model_dump_json(
+        indent=2,
+        exclude_unset=True,
+        exclude_defaults=True,
+        exclude_none=True,
+    )
     with open(eval_set_path, "w", encoding="utf-8") as f:
-      f.write(
-          eval_set.model_dump_json(
-              indent=2,
-              exclude_unset=True,
-              exclude_defaults=True,
-              exclude_none=True,
-          )
-      )
+      f.write(eval_set_json)
 
   def _save_eval_set(
       self, app_name: str, eval_set_id: str, eval_set: EvalSet
