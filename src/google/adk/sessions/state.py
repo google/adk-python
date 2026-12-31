@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Collection
 from collections.abc import Iterator
 import copy
@@ -84,6 +85,52 @@ def _equals_its_json_form(value: Any) -> bool:
     return bool(to_jsonable_python(value, inf_nan_mode="null") == value)
   except Exception:  # pylint: disable=broad-exception-caught
     return False
+
+
+def _values_equal(current: Any, snapshot: Any) -> bool:
+  """Whether two values are equal with the same type at every level.
+
+  Plain equality treats `True == 1`, `False == 0` and `1 == 1.0` as equal,
+  so a nested write that only changed a value's type would look unchanged
+  against the snapshot and never reach the delta, even though the stored
+  JSON would keep the old type (`true` instead of `1`). Dicts, lists and
+  tuples are compared element by element with the same rule, and dict keys
+  must match in type as well as value. Plain dicts with the same keys in
+  a different order still compare equal, but an OrderedDict compares with
+  order in Python, so its key order must match too. A float zero must
+  also keep its sign, since `-0.0` and `0.0` compare equal but store differently.
+  """
+  if current is snapshot:
+    return True
+  if type(current) is not type(snapshot):
+    return False
+  if isinstance(current, dict):
+    if len(current) != len(snapshot):
+      return False
+    if isinstance(current, OrderedDict) and [
+        (type(key), key) for key in current
+    ] != [(type(key), key) for key in snapshot]:
+      return False
+    # Keys must match by type as well as value: dict lookup treats True
+    # and 1 (and 1 and 1.0) as the same key, so compare (type, key) pairs.
+    snapshot_by_typed_key = {
+        (type(key), key): value for key, value in snapshot.items()
+    }
+    for key, value in current.items():
+      typed_key = (type(key), key)
+      if typed_key not in snapshot_by_typed_key:
+        return False
+      if not _values_equal(value, snapshot_by_typed_key[typed_key]):
+        return False
+    return True
+  if isinstance(current, (list, tuple)):
+    return len(current) == len(snapshot) and all(
+        _values_equal(item, snapshot_item)
+        for item, snapshot_item in zip(current, snapshot)
+    )
+  if isinstance(current, float) and current == 0.0:
+    return bool(current == snapshot) and (repr(current) == repr(snapshot))
+  return bool(current == snapshot)
 
 
 class _StateAccesses:
@@ -230,7 +277,7 @@ class State:
     self._non_json_nested_keys.discard(key)
     try:
       snapshot = copy.deepcopy(value)
-      if bool(value != snapshot):
+      if not _values_equal(value, snapshot):
         return
     except Exception:  # pylint: disable=broad-exception-caught
       return
@@ -267,7 +314,7 @@ class State:
         self._withdrawn_nested_keys.discard(key)
         continue
       try:
-        changed = bool(current != snapshot)
+        changed = not _values_equal(current, snapshot)
       except Exception:  # pylint: disable=broad-exception-caught
         changed = True
       # A withdrawn write is still owed when its container is back to the
