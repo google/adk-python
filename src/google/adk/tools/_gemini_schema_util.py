@@ -353,7 +353,7 @@ def sanitize_schema_formats_for_gemini(
   return _sanitize_schema_type(snake_case_schema, preserve_null_type)
 
 
-def _to_gemini_schema(openapi_schema: dict[str, Any]) -> Schema:
+def to_gemini_schema(openapi_schema: dict[str, Any]) -> Schema:
   """Converts an OpenAPI v3.1. schema dictionary to a Gemini Schema object."""
   if openapi_schema is None:
     return None
@@ -371,3 +371,7 @@ def _to_gemini_schema(openapi_schema: dict[str, Any]) -> Schema:
       json_schema=_ExtendedJSONSchema.model_validate(sanitized_schema),
       api_option=api_option,
   )
+
+
+# Temporary backward-compatibility alias; remove once callers migrate.
+_to_gemini_schema = to_gemini_schema
