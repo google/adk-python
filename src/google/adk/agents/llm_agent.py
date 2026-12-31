@@ -48,6 +48,7 @@ from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
 from ..models.registry import LLMRegistry
 from ..planners.base_planner import BasePlanner
+from ..plugins.base_plugin import ChainedToolResult
 from ..tools.base_tool import BaseTool
 from ..tools.base_toolset import BaseToolset
 from ..tools.function_tool import FunctionTool
@@ -129,7 +130,10 @@ BeforeToolCallback: TypeAlias = (
 
 _SingleAfterToolCallback: TypeAlias = Callable[
     [BaseTool, dict[str, Any], ToolContext, dict[str, Any]],
-    Awaitable[dict[str, Any] | None] | dict[str, Any] | None,
+    Awaitable[dict[str, Any] | ChainedToolResult | None]
+    | dict[str, Any]
+    | ChainedToolResult
+    | None,
 ]
 
 AfterToolCallback: TypeAlias = (
@@ -579,7 +583,7 @@ class LlmAgent(BaseAgent, abc.ABC):
   """Callback or list of callbacks to be called after calling the tool.
 
   When a list of callbacks is provided, the callbacks will be called in the
-  order they are listed until a callback does not return None.
+  order they are listed until a callback returns a plain ``dict``.
 
   Args:
     tool: The tool to be called.
@@ -588,10 +592,12 @@ class LlmAgent(BaseAgent, abc.ABC):
     tool_response: The response from the tool.
 
   Returns:
-    Optional[dict[str, Any]]: A response to use instead of the tool result.
-      Any non-None response, including an empty dict, stops the callback chain
-      and replaces the tool result. Return None to keep the current result
-      and allow subsequent callbacks to run.
+    Optional[dict[str, Any] | ChainedToolResult]: A response to use instead of
+      the tool result. Returning a plain ``dict`` (including an empty dict)
+      stops the callback chain and replaces the tool result. Returning a
+      ``ChainedToolResult`` replaces ``tool_response`` for subsequent callbacks
+      without stopping the chain. Return None to keep the current result and
+      allow subsequent callbacks to run.
   """
   on_tool_error_callback: OnToolErrorCallback | None = None
   """Callback or list of callbacks to be called when a tool call encounters an error.
