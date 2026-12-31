@@ -37,6 +37,7 @@ from ...events._node_path_builder import NodePathBuilder
 from ...events.event import Event
 from ...flows.llm_flows.tools._functions import collect_function_call_ids
 from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+from ...utils._function_call_names import WORKFLOW_AUTH_INTERRUPT_PREFIX
 from ...utils._schema_utils import _strip_json_code_fence
 from ...utils._schema_utils import is_type_schema
 from ...utils._schema_utils import schema_to_json_schema
@@ -657,6 +658,23 @@ def _reconstruct_node_states(
 
     # 6. Extract interrupts and their schemas
     interrupt_ids_to_process = extract_event_interrupt_ids(event)
+    # ``wf_auth:<node_path>`` and ``wf_tool_confirmation:<node_path>`` ids
+    # are scoped to the node named in the id (see
+    # ``find_workflow_auth_request_config``). An event from a different node
+    # carrying such an id -- e.g. a peer A2A message sharing the session --
+    # must not become a second owner of the interrupt: on resume that makes
+    # the user's answer ambiguous and the waiting node never resumes.
+    interrupt_ids_to_process = {
+        interrupt_id
+        for interrupt_id in interrupt_ids_to_process
+        if not (
+            interrupt_id.startswith(
+                (WORKFLOW_AUTH_INTERRUPT_PREFIX, 'wf_tool_confirmation:')
+            )
+            and interrupt_id.split(':', 1)[1].lstrip('/')
+            != event_node_path.lstrip('/')
+        )
+    }
 
     if interrupt_ids_to_process:
       for interrupt_id in interrupt_ids_to_process:
