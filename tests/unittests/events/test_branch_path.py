@@ -315,3 +315,50 @@ def test_has_tool_segment_below_matches_is_tool_branch(path, base):
       _BranchPath.has_tool_segment_below(path, base, "worker", call_ids)
       is expected
   )
+
+
+def test_is_tool_branch_handles_dots_in_tool_call_id():
+  """A function call id containing dots is still recognized as a tool branch."""
+  call_ids = {"functions.report:0"}
+  assert _BranchPath.is_tool_branch(
+      "report@functions.report:0", "worker", call_ids
+  )
+  assert _BranchPath.is_tool_branch(
+      "coordinator.report@functions.report:0", "worker", call_ids
+  )
+  # Agent run as a tool with a dotted call id is still owned by that node.
+  assert not _BranchPath.is_tool_branch(
+      "coordinator.worker@functions.report:0", "worker", call_ids
+  )
+  assert not _BranchPath.is_tool_branch(
+      "worker@functions.report:0", "worker", call_ids
+  )
+  # A nested node below the tool branch is not a leaf tool branch itself.
+  assert not _BranchPath.is_tool_branch(
+      "report@functions.report:0.child@1", "worker", call_ids
+  )
+
+
+@pytest.mark.parametrize(
+    ("path", "base", "expected"),
+    [
+        ("report@functions.report:0", None, True),
+        ("report@functions.report:0", "", True),
+        ("worker@1.report@functions.report:0", "worker@1", True),
+        ("worker@1.report@functions.report:0.child@2", "worker@1", True),
+        ("worker@1.node@2.report@functions.report:0", "worker@1", True),
+        ("worker@1.worker@functions.report:0", "worker@1", False),
+        ("worker@functions.report:0", None, False),
+        ("report@functions.report:00", None, False),
+        ("report@prefix.functions.report:0", None, False),
+    ],
+)
+def test_has_tool_segment_below_handles_dots_in_tool_call_id(
+    path, base, expected
+):
+  """Dotted function call ids are matched anywhere below base."""
+  call_ids = {"functions.report:0"}
+  assert (
+      _BranchPath.has_tool_segment_below(path, base, "worker", call_ids)
+      is expected
+  )
