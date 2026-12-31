@@ -297,8 +297,10 @@ class FinalResponseMatchV2Evaluator(LlmAsJudge[LlmAsAJudgeCriterion]):
     """Computes the fraction of invocation results that are valid."""
     num_valid: float = 0
     num_evaluated = 0
+    num_unscored = 0
     for result in per_invocation_results:
       if result.score is None or result.eval_status == EvalStatus.NOT_EVALUATED:
+        num_unscored += 1
         continue
       num_evaluated += 1
       num_valid += result.score
@@ -310,7 +312,19 @@ class FinalResponseMatchV2Evaluator(LlmAsJudge[LlmAsAJudgeCriterion]):
           per_invocation_results=per_invocation_results,
       )
 
-    overall_score = num_valid / num_evaluated
+    overall_score: float | None = num_valid / num_evaluated
+    if num_unscored:
+      # An unscored invocation (judge call failed or its reply had no label)
+      # would drop out of the mean and inflate the score, so the case is scored
+      # only when it fails even with each unscored invocation counted as valid.
+      best_case_score = (num_valid + num_unscored) / (
+          num_evaluated + num_unscored
+      )
+      overall_score = (
+          best_case_score
+          if best_case_score < self._criterion.threshold
+          else None
+      )
     return EvaluationResult(
         overall_score=overall_score,
         overall_eval_status=get_eval_status(
