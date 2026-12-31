@@ -1358,6 +1358,9 @@ class Runner:
 
       if not invocation_id and new_message is None:
         raise ValueError(missing_input_error)
+
+      event_count_before_setup = len(session.events)
+      invocation_ended = False
       is_resumable = (
           self.resumability_config and self.resumability_config.is_resumable
       )
@@ -1422,10 +1425,23 @@ class Runner:
         active_agent = invocation_context.agent
         if not isinstance(active_agent, BaseAgent):
           raise RuntimeError('Resumed agent execution has no active BaseAgent.')
-        if invocation_context.end_of_agents.get(active_agent.name):
-          # Directly return if the current agent in invocation context is
-          # already final.
-          return
+        invocation_ended = bool(
+            invocation_context.end_of_agents.get(active_agent.name)
+        )
+      # Yield the user events stored by the setup above (a new message or a
+      # state-delta-only resume event), reusing the stored objects so their
+      # ids match the session. Like the node runtime path, this happens before
+      # before_run callbacks, and also when the resumed invocation has already
+      # finished and nothing else runs.
+      if yield_user_message:
+        for event in invocation_context.session.events[
+            event_count_before_setup:
+        ]:
+          if event.author == 'user':
+            yield event
+
+      if invocation_ended:
+        return
 
       invocation_context._abort_state.loop = asyncio.get_running_loop()  # pylint: disable=protected-access
 
