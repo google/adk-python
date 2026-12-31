@@ -19,6 +19,12 @@ from __future__ import annotations
 from .event import Event
 
 
+def _rewind_target(event: Event) -> str | None:
+  actions = getattr(event, "actions", None)
+  target = getattr(actions, "rewind_before_invocation_id", None)
+  return target if isinstance(target, str) and target else None
+
+
 # Single source of truth for "which events are live" after rewinds. Both LLM
 # prompt building (google.adk.flows.llm_flows.context._contents) and context
 # compaction (google.adk.apps.compaction) must agree on it, otherwise rewound
@@ -39,9 +45,7 @@ def get_active_events(events: list[Event]) -> list[Event]:
   """
   # Fast path: a history with no rewind is already live; skip the backward
   # walk.
-  if not any(
-      e.actions and e.actions.rewind_before_invocation_id for e in events
-  ):
+  if not any(_rewind_target(e) for e in events):
     return list(events)
 
   first_idx_by_inv: dict[str, int] | None = None
@@ -49,15 +53,13 @@ def get_active_events(events: list[Event]) -> list[Event]:
   i = len(events) - 1
   while i >= 0:
     event = events[i]
-    if event.actions and event.actions.rewind_before_invocation_id:
+    if rewind_target := _rewind_target(event):
       if first_idx_by_inv is None:
         first_idx_by_inv = {}
         for idx, ev in enumerate(events):
           if ev.invocation_id and ev.invocation_id not in first_idx_by_inv:
             first_idx_by_inv[ev.invocation_id] = idx
-      rewind_idx = first_idx_by_inv.get(
-          event.actions.rewind_before_invocation_id
-      )
+      rewind_idx = first_idx_by_inv.get(rewind_target)
       if rewind_idx is not None and rewind_idx < i:
         i = rewind_idx
     else:

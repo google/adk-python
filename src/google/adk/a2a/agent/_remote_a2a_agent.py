@@ -61,6 +61,7 @@ from ...auth._auth_headers import build_auth_headers
 from ...auth.auth_credential import AuthCredential
 from ...auth.auth_schemes import AuthScheme
 from ...auth.auth_tool import AuthConfig
+from ...events._rewind_events import get_active_events
 from ...events.event import Event
 from ...flows.llm_flows.context._fencing import _present_other_agent_message
 from ...flows.llm_flows.context._fencing import is_other_agent_reply
@@ -1560,7 +1561,9 @@ class RemoteA2aAgent(BaseAgent):
     """
     if not ctx.session.events or ctx.session.events[-1].author != "user":
       return None
-    function_call_event = find_matching_function_call(ctx.session.events)
+    function_call_event = find_matching_function_call(
+        get_active_events(ctx.session.events)
+    )
     if not function_call_event:
       return None
 
@@ -1647,10 +1650,11 @@ class RemoteA2aAgent(BaseAgent):
     context_id = None
 
     events_to_process = []
+    active_events = get_active_events(ctx.session.events)
     task_scope = ctx.isolation_scope if self.mode == AgentMode.TASK else None
     broke_loop = False
 
-    for event in reversed(ctx.session.events):
+    for event in reversed(active_events):
       if task_scope:
         # In task mode, we restrict the history to the current task scope
         # (isolation scope) to prevent cross-task data leakage and minimize
@@ -1735,7 +1739,7 @@ class RemoteA2aAgent(BaseAgent):
     # the peer itself made; anything else is history that belongs to someone
     # else's call.
     remote_fc_ids = set()
-    for event in ctx.session.events:
+    for event in active_events:
       if (
           not task_scope or event.isolation_scope == task_scope
       ) and event.author == self.name:
@@ -1831,7 +1835,7 @@ class RemoteA2aAgent(BaseAgent):
     if not context_id or not self._has_default_response_persistence():
       return None
     task_scope = ctx.isolation_scope if self.mode == AgentMode.TASK else None
-    for event in reversed(ctx.session.events):
+    for event in reversed(get_active_events(ctx.session.events)):
       if task_scope and event.isolation_scope != task_scope:
         # Do not resume a task from an earlier delegation to the same agent.
         if any(fc.id == task_scope for fc in event.get_function_calls()):
