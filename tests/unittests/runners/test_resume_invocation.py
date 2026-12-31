@@ -494,3 +494,78 @@ async def test_resumable_parallel_agent_escalation_short_circuits_persisted_run(
   assert not await runner.run_async(
       invocation_id=invocation_events[0].invocation_id
   )
+
+
+@pytest.mark.asyncio
+async def test_resumable_parallel_agent_single_message_resumes_all_branches():
+  """One user message answering calls in multiple branches resumes all of them."""
+  from google.adk.models.base_llm import BaseLlm
+  from google.adk.models.llm_response import LlmResponse
+  from google.adk.tools import LongRunningFunctionTool
+
+  def approve():
+    return None
+
+  class _FakeBranchLlm(BaseLlm):
+    async def generate_content_async(self, llm_request, stream=False):
+      answered = any(
+          p.function_response
+          for c in llm_request.contents
+          for p in c.parts or []
+      )
+      part = (
+          types.Part(text=f"{self.model} done")
+          if answered
+          else types.Part.from_function_call(name="approve", args={})
+      )
+      yield LlmResponse(content=types.Content(role="model", parts=[part]))
+
+  def _branch(name: str) -> LlmAgent:
+    return LlmAgent(
+        name=name,
+        model=_FakeBranchLlm(model=name),
+        tools=[LongRunningFunctionTool(func=approve)],
+    )
+
+  runner = testing_utils.InMemoryRunner(
+      app=App(
+          name="test_app",
+          root_agent=ParallelAgent(
+              name="root_agent",
+              sub_agents=[_branch("branch_a"), _branch("branch_b")],
+          ),
+          resumability_config=ResumabilityConfig(is_resumable=True),
+      )
+  )
+
+  initial_events = await runner.run_async("start")
+  invocation_id = initial_events[0].invocation_id
+  calls = [c for e in initial_events for c in e.get_function_calls()]
+  assert len(calls) == 2
+
+  answer = types.Content(
+      role="user",
+      parts=[
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=c.id, name="approve", response={"result": "ok"}
+              )
+          )
+          for c in calls
+      ],
+  )
+  resumed_events = await runner.run_async(
+      answer, invocation_id=invocation_id
+  )
+  texts = sorted(
+      f"{e.author}: {p.text}"
+      for e in resumed_events
+      if e.content
+      for p in e.content.parts or []
+      if p.text
+  )
+  assert texts == ["branch_a: branch_a done", "branch_b: branch_b done"]
+  assert any(
+      e.author == "root_agent" and e.actions.end_of_agent
+      for e in resumed_events
+  )
