@@ -498,7 +498,9 @@ async def test_searches_reuse_one_client_per_event_loop(mocker):
     )
 
   client_cls.assert_called_once_with(
-      project="test-project", location="us-central1"
+      project="test-project",
+      location="us-central1",
+      http_options=types.HttpOptions(timeout=60_000),
   )
   assert fake_client.rag.retrieve_contexts.await_count == 5
   fake_client.aclose.assert_not_awaited()

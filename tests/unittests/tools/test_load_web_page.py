@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import itertools
 import os
 import socket
 from unittest import mock
@@ -496,6 +495,49 @@ def test_load_web_page_tries_another_resolved_address_after_connect_error(
   mock_get.assert_not_called()
 
 
+def test_load_web_page_shares_one_deadline_across_resolved_addresses(
+    monkeypatch,
+):
+  """A host answering with many dead addresses cannot restart the timeout."""
+  _clear_proxy_env(monkeypatch)
+  _mock_getaddrinfo(
+      monkeypatch, *(f'93.184.216.{last_octet}' for last_octet in range(1, 21))
+  )
+  timeout_seconds = load_web_page_module._DEFAULT_TIMEOUT_SECONDS
+  monkeypatch.setattr(
+      load_web_page_module, '_MAX_FETCH_SECONDS', 2 * timeout_seconds + 10
+  )
+  clock = {'now': 0.0}
+  monkeypatch.setattr(
+      load_web_page_module,
+      'time',
+      mock.Mock(monotonic=lambda: clock['now']),
+  )
+  captured_timeouts: list[float] = []
+
+  def _send(
+      self,
+      request,
+      stream=False,
+      timeout=None,
+      verify=True,
+      cert=None,
+      proxies=None,
+  ):
+    del self, request, stream, verify, cert, proxies
+    captured_timeouts.append(timeout)
+    # Every address is blackholed, so each attempt burns its whole timeout.
+    clock['now'] += timeout
+    raise requests.ConnectionError('no route to host')
+
+  monkeypatch.setattr(load_web_page_module.HTTPAdapter, 'send', _send)
+
+  assert load_web_page('https://example.com') == (
+      'Failed to fetch url: https://example.com'
+  )
+  assert captured_timeouts == [timeout_seconds, timeout_seconds, 10]
+
+
 def test_load_web_page_passes_timeout_to_pinned_session(monkeypatch):
   """Verify that the default timeout is passed to the pinned IP session."""
   _clear_proxy_env(monkeypatch)
@@ -734,21 +776,64 @@ def test_load_web_page_still_caps_an_unusable_content_length(
   )
 
 
-def test_load_web_page_rejects_bodies_that_exceed_the_read_deadline(
+def test_load_web_page_rejects_bodies_that_exceed_the_fetch_deadline(
     monkeypatch,
 ):
-  """A drip-feed body is abandoned once the total read budget is spent."""
+  """A drip-feed body is abandoned once the fetch budget is spent."""
   _clear_proxy_env(monkeypatch)
   _mock_getaddrinfo(monkeypatch, '93.184.216.34')
   _mock_soup(monkeypatch)
-  monkeypatch.setattr(load_web_page_module, '_MAX_BODY_READ_SECONDS', 60)
-  # Every chunk appears to take much longer than the total budget to arrive,
-  # without ever tripping the per-chunk socket timeout.
-  ticks = itertools.count(start=0.0, step=1000.0)
+  clock = {'now': 0.0}
   monkeypatch.setattr(
       load_web_page_module,
       'time',
-      mock.Mock(monotonic=lambda: next(ticks)),
+      mock.Mock(monotonic=lambda: clock['now']),
+  )
+  response = _create_response('a' * 1024)
+
+  def _slow_chunks(chunk_size=1, decode_unicode=False):
+    del chunk_size, decode_unicode
+    clock['now'] = load_web_page_module._MAX_FETCH_SECONDS + 1
+    yield b'a' * 1024
+
+  response.iter_content = mock.Mock(side_effect=_slow_chunks)
+
+  def _send(
+      self,
+      request,
+      stream=False,
+      timeout=None,
+      verify=True,
+      cert=None,
+      proxies=None,
+  ):
+    del self, request, stream, timeout, verify, cert, proxies
+    return response
+
+  monkeypatch.setattr(load_web_page_module.HTTPAdapter, 'send', _send)
+
+  assert load_web_page('https://example.com') == (
+      'Failed to fetch url: https://example.com'
+  )
+  response.iter_content.assert_called_once()
+
+
+def test_load_web_page_skips_body_read_when_fetch_deadline_already_passed(
+    monkeypatch,
+):
+  """A response arriving past the fetch deadline is rejected without reading."""
+  _clear_proxy_env(monkeypatch)
+  _mock_getaddrinfo(monkeypatch, '93.184.216.34')
+  _mock_soup(monkeypatch)
+  clock = {'now': 0.0}
+  monkeypatch.setattr(
+      load_web_page_module,
+      'time',
+      mock.Mock(monotonic=lambda: clock['now']),
+  )
+  response = _create_response('')
+  response.iter_content = mock.Mock(
+      side_effect=AssertionError('body must not be read')
   )
 
   def _send(
@@ -761,13 +846,49 @@ def test_load_web_page_rejects_bodies_that_exceed_the_read_deadline(
       proxies=None,
   ):
     del self, request, stream, timeout, verify, cert, proxies
-    return _create_response('a' * 1024)
+    clock['now'] = load_web_page_module._MAX_FETCH_SECONDS + 1
+    return response
 
   monkeypatch.setattr(load_web_page_module.HTTPAdapter, 'send', _send)
 
   assert load_web_page('https://example.com') == (
       'Failed to fetch url: https://example.com'
   )
+
+
+def test_load_web_page_rejects_a_proxied_body_past_the_fetch_deadline(
+    monkeypatch,
+):
+  """The proxied path spends one fetch budget across headers and body."""
+  _set_proxy_env(monkeypatch)
+  _mock_getaddrinfo(monkeypatch, '93.184.216.34')
+  _mock_soup(monkeypatch)
+  clock = {'now': 0.0}
+  monkeypatch.setattr(
+      load_web_page_module,
+      'time',
+      mock.Mock(monotonic=lambda: clock['now']),
+  )
+  response = _create_response('a' * 1024)
+
+  def _slow_chunks(chunk_size=1, decode_unicode=False):
+    del chunk_size, decode_unicode
+    clock['now'] += 11
+    yield b'a' * 1024
+
+  response.iter_content = mock.Mock(side_effect=_slow_chunks)
+
+  def _get(url, **kwargs):
+    del url, kwargs
+    clock['now'] += load_web_page_module._MAX_FETCH_SECONDS - 10
+    return response
+
+  monkeypatch.setattr(load_web_page_module.requests, 'get', _get)
+
+  assert load_web_page('https://example.com') == (
+      'Failed to fetch url: https://example.com'
+  )
+  response.iter_content.assert_called_once()
 
 
 def test_load_web_page_returns_failure_for_non_200_responses(monkeypatch):

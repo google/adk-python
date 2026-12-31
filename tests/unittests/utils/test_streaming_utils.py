@@ -139,6 +139,120 @@ class TestStreamingResponseAggregator:
     )
     assert not closed_response.content.parts[1].thought
 
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("use_progressive_sse", [True, False])
+  async def test_process_response_keeps_all_text_parts_in_one_chunk(
+      self, use_progressive_sse
+  ):
+    """All text parts of a single chunk are accumulated, not just the first.
+
+    A chunk can carry a thought part and a regular part together (common
+    when thinking is enabled); the aggregated response must keep both.
+    """
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, use_progressive_sse
+    ):
+      aggregator = streaming_utils.StreamingResponseAggregator()
+      response = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      parts=[
+                          types.Part(text="Thinking...", thought=True),
+                          types.Part(text="Hello"),
+                      ]
+                  )
+              )
+          ]
+      )
+      async for _ in aggregator.process_response(response):
+        pass
+
+      closed_response = aggregator.close()
+      assert closed_response is not None
+      assert len(closed_response.content.parts) == 2
+      assert closed_response.content.parts[0].text == "Thinking..."
+      assert closed_response.content.parts[0].thought
+      assert closed_response.content.parts[1].text == "Hello"
+      assert not closed_response.content.parts[1].thought
+
+  @pytest.mark.asyncio
+  async def test_non_progressive_function_call_first_chunk_is_not_partial(
+      self,
+  ):
+    """A chunk led by a function call stays a final event, so the call runs."""
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, False
+    ):
+      aggregator = streaming_utils.StreamingResponseAggregator()
+      response = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      parts=[
+                          types.Part.from_function_call(
+                              name="get_weather", args={"city": "Paris"}
+                          ),
+                          types.Part(text="Checking the weather."),
+                      ]
+                  )
+              )
+          ]
+      )
+      results = [r async for r in aggregator.process_response(response)]
+
+      assert len(results) == 1
+      assert not results[0].partial
+      assert results[0].content.parts[0].function_call.name == "get_weather"
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "second_part, expect_flush",
+      [
+          (types.Part.from_bytes(data=b"\x02", mime_type="audio/pcm"), False),
+          (types.Part.from_function_call(name="f", args={}), True),
+      ],
+  )
+  async def test_non_progressive_only_all_audio_chunk_skips_merged_text(
+      self, second_part, expect_flush
+  ):
+    """Only a chunk made entirely of audio holds back the merged text."""
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, False
+    ):
+      aggregator = streaming_utils.StreamingResponseAggregator()
+      text_response = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(parts=[types.Part(text="Hello")])
+              )
+          ]
+      )
+      audio_response = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      parts=[
+                          types.Part.from_bytes(
+                              data=b"\x00\x01", mime_type="audio/pcm"
+                          ),
+                          second_part,
+                      ]
+                  )
+              )
+          ]
+      )
+      async for _ in aggregator.process_response(text_response):
+        pass
+      results = [r async for r in aggregator.process_response(audio_response)]
+
+      if expect_flush:
+        assert len(results) == 2
+        assert results[0].content.parts[0].text == "Hello"
+      else:
+        assert len(results) == 1
+      assert results[-1].content.parts[0].inline_data is not None
+
   def test_close_with_no_responses(self):
     aggregator = streaming_utils.StreamingResponseAggregator()
     closed_response = aggregator.close()
@@ -1128,6 +1242,110 @@ class TestStreamingThoughtSignature:
         p.thought_signature for p in closed.content.parts if p.thought_signature
     ]
     assert signatures == [b"call-context"]
+
+
+def _part_chunk(part: types.Part) -> types.GenerateContentResponse:
+  return types.GenerateContentResponse(
+      candidates=[
+          types.Candidate(content=types.Content(role="model", parts=[part]))
+      ]
+  )
+
+
+async def _aggregate_parts(parts: list[types.Part]) -> list[types.Part]:
+  """Streams each part as its own chunk and returns the final parts."""
+  aggregator = streaming_utils.StreamingResponseAggregator()
+  for part in parts:
+    async for _ in aggregator.process_response(_part_chunk(part)):
+      pass
+  closed = aggregator.close()
+  assert closed is not None and closed.content is not None
+  return closed.content.parts
+
+
+class TestStreamingEmptyTextParts:
+  """Empty text chunks must not add parts to the aggregated response."""
+
+  @pytest.mark.asyncio
+  async def test_empty_text_after_function_call_is_dropped(self):
+    call = types.Part(
+        function_call=types.FunctionCall(name="f", args={"a": 1}, id="call-1")
+    )
+
+    parts = await _aggregate_parts([call, types.Part(text="")])
+
+    assert parts == [call]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("empty_is_thought", [None, True])
+  @pytest.mark.parametrize(
+      "texts", [["", "hello"], ["hel", "", "lo"], ["hello", ""]]
+  )
+  async def test_empty_text_does_not_split_text(self, texts, empty_is_thought):
+    parts = await _aggregate_parts([
+        types.Part(text=text, thought=None if text else empty_is_thought)
+        for text in texts
+    ])
+
+    assert [part.text for part in parts] == ["hello"]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "preceding",
+      [
+          pytest.param(types.Part(text="hello"), id="text"),
+          pytest.param(types.Part(text="hmm", thought=True), id="thought"),
+          pytest.param(
+              types.Part(text="hello", thought_signature=b"first"),
+              id="signed_text",
+          ),
+          pytest.param(
+              types.Part(
+                  function_call=types.FunctionCall(
+                      name="f", args={"a": 1}, id="call-1"
+                  )
+              ),
+              id="function_call",
+          ),
+      ],
+  )
+  async def test_signed_empty_text_keeps_its_part(self, preceding):
+    """The model expects a signature back in the part it arrived in."""
+    signed = types.Part(text="", thought_signature=b"sig")
+
+    parts = await _aggregate_parts([preceding, signed])
+
+    assert parts == [preceding, signed]
+
+  @pytest.mark.asyncio
+  async def test_signed_empty_text_keeps_its_position(self):
+    streamed = [
+        types.Part(text="a"),
+        types.Part(text="", thought_signature=b"first"),
+        types.Part(text="b"),
+        types.Part(text="", thought_signature=b"second"),
+    ]
+
+    parts = await _aggregate_parts(streamed)
+
+    assert parts == streamed
+
+  @pytest.mark.asyncio
+  async def test_empty_text_with_other_payload_is_kept(self):
+    image = types.Part(
+        text="", inline_data=types.Blob(data=b"img", mime_type="image/png")
+    )
+
+    parts = await _aggregate_parts([types.Part(text="hello"), image])
+
+    assert len(parts) == 2
+    assert parts[1] == image
+
+  @pytest.mark.asyncio
+  async def test_only_empty_text_keeps_one_part(self):
+    parts = await _aggregate_parts([types.Part(text=""), types.Part(text="")])
+
+    assert parts == [types.Part(text="")]
 
 
 def _streaming_fc_response(
