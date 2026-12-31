@@ -690,6 +690,84 @@ async def test_perform_inference_with_use_live(
   )
 
 
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        (["case2", "case1"], ["case1", "case2"]),
+        (["case1", "case1"], ["case1"]),
+        (None, ["case1", "case2", "case3"]),
+        ([], ["case1", "case2", "case3"]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_perform_inference_selects_requested_cases(
+    eval_service,
+    mock_eval_sets_manager,
+    mocker,
+    requested,
+    expected,
+):
+  mock_eval_sets_manager.get_eval_set.return_value = EvalSet(
+      eval_set_id="test_eval_set",
+      eval_cases=[
+          EvalCase(eval_id=eval_id, conversation=[])
+          for eval_id in ("case1", "case2", "case3")
+      ],
+  )
+  run_case = mocker.AsyncMock()
+  eval_service._perform_inference_single_eval_item = run_case
+  inference_request = InferenceRequest(
+      app_name="test_app",
+      eval_set_id="test_eval_set",
+      eval_case_ids=requested,
+      inference_config=InferenceConfig(parallelism=1),
+  )
+
+  async for _ in eval_service.perform_inference(inference_request):
+    pass
+
+  ran = [c.kwargs["eval_case"].eval_id for c in run_case.await_args_list]
+  assert sorted(ran) == expected
+
+
+@pytest.mark.parametrize(
+    ("requested", "missing"),
+    [
+        (["case1", "typo"], "['typo']"),
+        (["typo", "other"], "['typo', 'other']"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_perform_inference_rejects_unknown_case_ids(
+    eval_service,
+    mock_eval_sets_manager,
+    mocker,
+    requested,
+    missing,
+):
+  mock_eval_sets_manager.get_eval_set.return_value = EvalSet(
+      eval_set_id="test_eval_set",
+      eval_cases=[EvalCase(eval_id="case1", conversation=[])],
+  )
+  run_case = mocker.AsyncMock()
+  eval_service._perform_inference_single_eval_item = run_case
+  inference_request = InferenceRequest(
+      app_name="test_app",
+      eval_set_id="test_eval_set",
+      eval_case_ids=requested,
+      inference_config=InferenceConfig(parallelism=1),
+  )
+
+  with pytest.raises(NotFoundError) as exc_info:
+    async for _ in eval_service.perform_inference(inference_request):
+      pass
+
+  assert exc_info.value.message == (
+      f"Eval case ids not found in eval set test_eval_set: {missing}"
+  )
+  run_case.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_perform_inference_eval_set_not_found(
     eval_service,

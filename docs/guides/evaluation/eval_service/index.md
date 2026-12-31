@@ -322,8 +322,8 @@ InferenceRequest(
 )
 ```
 
-A name that matches nothing is silently skipped rather than raising, so a typo
-quietly shrinks the run.
+A name that matches nothing raises `NotFoundError` before any case in the
+request runs, so a typo cannot quietly shrink the run.
 
 ### Implement your own eval service
 

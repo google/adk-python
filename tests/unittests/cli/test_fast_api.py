@@ -936,6 +936,45 @@ def test_run_eval_without_eval_set_results_manager_succeeds(
   assert response.json() == {"runEvalResults": []}
 
 
+def test_run_eval_with_unknown_case_id_returns_404(
+    tmp_path,
+    mock_session_service,
+    mock_artifact_service,
+    mock_memory_service,
+    mock_agent_loader,
+):
+  from google.adk.cli.dev_server import DevServer
+  from google.adk.evaluation.in_memory_eval_sets_manager import InMemoryEvalSetsManager
+
+  eval_sets_manager = InMemoryEvalSetsManager()
+  eval_sets_manager.create_eval_set("test_app", "s")
+  dev_server = DevServer(
+      agent_loader=mock_agent_loader,
+      session_service=mock_session_service,
+      memory_service=mock_memory_service,
+      artifact_service=mock_artifact_service,
+      credential_service=InMemoryCredentialService(),
+      eval_sets_manager=eval_sets_manager,
+      eval_set_results_manager=None,
+      agents_dir=str(tmp_path),
+  )
+  client = TestClient(
+      dev_server.get_fast_api_app(),
+      base_url=_LOOPBACK_BASE_URL,
+      client=("127.0.0.1", 51234),
+  )
+
+  response = client.post(
+      "/dev/apps/test_app/eval-sets/s/run",
+      json={"eval_case_ids": ["typo"], "eval_metrics": []},
+  )
+
+  assert response.status_code == 404
+  assert response.json() == {
+      "detail": "Eval case ids not found in eval set s: ['typo']"
+  }
+
+
 @pytest.fixture
 def workflow_root_client(
     tmp_path,

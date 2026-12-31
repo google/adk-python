@@ -386,6 +386,19 @@ class LocalEvalService(BaseEvalService):
         enable_sse_streaming=enable_sse_streaming,
     )
 
+    # A requested case that never runs must not let the run look successful.
+    known_ids = {eval_case.eval_id for eval_case in eval_set.eval_cases}
+    unknown_ids = [
+        eval_id
+        for eval_id in inference_request.eval_case_ids or []
+        if eval_id not in known_ids
+    ]
+    if unknown_ids:
+      raise NotFoundError(
+          "Eval case ids not found in eval set"
+          f" {inference_request.eval_set_id}: {unknown_ids}"
+      )
+
     async def run_inference(
         eval_case: EvalCase,
         repetition_index: int,
