@@ -65,8 +65,15 @@ _BUSY_TIMEOUT_SECONDS = 30.0
 # Each `->` lookup searches the whole object, so it runs only for those values;
 # running it for every key would make the merge quadratic in the key count.
 # Older SQLite has no `->`, and there such an integer still reads back rounded.
+#
+# printf() drops the sign of -0.0, and the check that picks 15 or 17 digits
+# cannot see it because -0.0 = 0.0, so a zero REAL is also read back from its
+# JSON text. has_negative_zero skips that when no -0.0 can be present, so a
+# state with many ordinary zeros still merges in linear time. Its LIMIT keeps
+# SQLite from inlining the subquery, which would search the text for every key.
 _JSON_TEXT_SQL = (
-    "CASE WHEN type = 'integer' AND typeof(value) = 'real'"
+    "CASE WHEN (type = 'integer' AND typeof(value) = 'real')"
+    " OR (type = 'real' AND value = 0 AND has_negative_zero)"
     " THEN {source} -> fullkey END"
     if sqlite3.sqlite_version_info >= (3, 38)
     else "NULL"
@@ -77,6 +84,8 @@ _MERGE_STATE_SQL = """
                  CASE
                    WHEN type IN ('object','array') THEN json(value)
                    WHEN type IN ('true','false') THEN json(type)
+                   WHEN type = 'real' AND raw_json IS NOT NULL
+                     THEN json(raw_json)
                    WHEN type = 'real' THEN json(
                      CASE
                        WHEN CAST(printf('%!.15g', value) AS REAL) = value
@@ -89,9 +98,12 @@ _MERGE_STATE_SQL = """
                  END)
         FROM (
           SELECT key, value, type, {delta_json} AS raw_json
-            FROM json_each({delta})
+            FROM (SELECT instr({delta}, '-0.0') AS has_negative_zero LIMIT 1)
+            CROSS JOIN json_each({delta})
           UNION ALL
-          SELECT key, value, type, {state_json} FROM json_each({state})
+          SELECT key, value, type, {state_json}
+            FROM (SELECT instr({state}, '-0.0') AS has_negative_zero LIMIT 1)
+            CROSS JOIN json_each({state})
            WHERE key NOT IN (SELECT key FROM json_each({delta}))
         )
       """.replace(

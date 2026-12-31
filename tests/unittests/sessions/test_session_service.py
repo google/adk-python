@@ -20,6 +20,7 @@ import enum
 import gc
 import importlib
 import inspect
+import math
 import os
 from pathlib import Path
 import pickle
@@ -1806,6 +1807,37 @@ async def test_number_valued_state_delta_is_stored_exactly(
   )
 
   assert {key: reloaded.state[key] for key in numbers} == numbers
+
+
+@pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 38),
+    reason='Keeping the sign of -0.0 needs the SQLite 3.38+ -> operator.',
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('prefix', ['', 'user:', 'app:'])
+async def test_negative_zero_state_keeps_its_sign(session_service, prefix):
+  """-0.0 reads back as -0.0, whether stored before or by a state_delta."""
+  session = await session_service.create_session(
+      app_name='my_app',
+      user_id='u1',
+      session_id='s1',
+      state={prefix + 'stored': -0.0},
+  )
+  event = Event(
+      invocation_id='inv1',
+      author='user',
+      actions=EventActions(state_delta={prefix + 'written': -0.0}),
+  )
+  await session_service.append_event(session=session, event=event)
+
+  reloaded = await session_service.get_session(
+      app_name='my_app', user_id='u1', session_id='s1'
+  )
+
+  for key in (prefix + 'stored', prefix + 'written'):
+    value = reloaded.state[key]
+    assert type(value) is float
+    assert math.copysign(1.0, value) == -1.0
 
 
 # Integers outside the signed 64-bit range, such as an unsigned 64-bit hash.
