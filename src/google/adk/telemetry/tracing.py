@@ -48,8 +48,14 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_A
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_CONVERSATION_ID
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OPERATION_NAME
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_PROVIDER_NAME
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_FREQUENCY_PENALTY
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_MAX_TOKENS
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_MODEL
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_PRESENCE_PENALTY
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_SEED
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_STOP_SEQUENCES
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_TEMPERATURE
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_TOP_K
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_TOP_P
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_RESPONSE_FINISH_REASONS
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_RESPONSE_MODEL
@@ -1288,12 +1294,20 @@ def _set_common_generate_content_attributes(
 ) -> None:
   span.set_attribute(GEN_AI_OPERATION_NAME, "generate_content")
   span.set_attribute(GEN_AI_REQUEST_MODEL, llm_request.model or "")
-  if llm_request.config.top_p is not None:
-    span.set_attribute(GEN_AI_REQUEST_TOP_P, llm_request.config.top_p)
-  if llm_request.config.max_output_tokens is not None:
-    span.set_attribute(
-        GEN_AI_REQUEST_MAX_TOKENS, llm_request.config.max_output_tokens
+  if (config := llm_request.config) is not None:
+    request_attributes: tuple[tuple[str, AttributeValue | None], ...] = (
+        (GEN_AI_REQUEST_TEMPERATURE, config.temperature),
+        (GEN_AI_REQUEST_TOP_P, config.top_p),
+        (GEN_AI_REQUEST_TOP_K, config.top_k),
+        (GEN_AI_REQUEST_MAX_TOKENS, config.max_output_tokens),
+        (GEN_AI_REQUEST_SEED, config.seed),
+        (GEN_AI_REQUEST_STOP_SEQUENCES, config.stop_sequences),
+        (GEN_AI_REQUEST_PRESENCE_PENALTY, config.presence_penalty),
+        (GEN_AI_REQUEST_FREQUENCY_PENALTY, config.frequency_penalty),
     )
+    for attr_name, value in request_attributes:
+      if value is not None:
+        span.set_attribute(attr_name, value)
   span.set_attributes(common_attributes)
 
 

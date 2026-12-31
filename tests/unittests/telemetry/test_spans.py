@@ -78,7 +78,15 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_A
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OPERATION_NAME
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OUTPUT_MESSAGES
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_PROVIDER_NAME
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_FREQUENCY_PENALTY
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_MAX_TOKENS
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_MODEL
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_PRESENCE_PENALTY
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_SEED
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_STOP_SEQUENCES
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_TEMPERATURE
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_TOP_K
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_TOP_P
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_RESPONSE_FINISH_REASONS
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_RESPONSE_MODEL
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_SYSTEM
@@ -4183,3 +4191,145 @@ def test_trace_generate_content_result_sets_response_model(
   mock_span_fixture.set_attribute.assert_any_call(
       GEN_AI_RESPONSE_MODEL, 'gemini-2.5-flash-001'
   )
+
+
+@pytest.mark.asyncio
+@mock.patch('google.adk.telemetry.tracing.otel_logger')
+@mock.patch('google.adk.telemetry.tracing.tracer')
+@pytest.mark.parametrize('experimental_semconv', [False, True])
+@pytest.mark.parametrize(
+    'config_kwargs,expected_attrs',
+    [
+        (
+            {
+                'temperature': 0.2,
+                'top_p': 0.9,
+                'top_k': 40.0,
+                'max_output_tokens': 100,
+                'seed': 7,
+                'stop_sequences': ['END'],
+                'presence_penalty': 0.1,
+                'frequency_penalty': 0.3,
+            },
+            [
+                (GEN_AI_REQUEST_TEMPERATURE, 0.2),
+                (GEN_AI_REQUEST_TOP_P, 0.9),
+                (GEN_AI_REQUEST_TOP_K, 40.0),
+                (GEN_AI_REQUEST_MAX_TOKENS, 100),
+                (GEN_AI_REQUEST_SEED, 7),
+                (GEN_AI_REQUEST_STOP_SEQUENCES, ['END']),
+                (GEN_AI_REQUEST_PRESENCE_PENALTY, 0.1),
+                (GEN_AI_REQUEST_FREQUENCY_PENALTY, 0.3),
+            ],
+        ),
+        (
+            {
+                'temperature': 0.0,
+                'top_p': 0.0,
+                'top_k': 0.0,
+                'max_output_tokens': 0,
+                'seed': 0,
+                'presence_penalty': 0.0,
+                'frequency_penalty': 0.0,
+            },
+            [
+                (GEN_AI_REQUEST_TEMPERATURE, 0.0),
+                (GEN_AI_REQUEST_TOP_P, 0.0),
+                (GEN_AI_REQUEST_TOP_K, 0.0),
+                (GEN_AI_REQUEST_MAX_TOKENS, 0),
+                (GEN_AI_REQUEST_SEED, 0),
+                (GEN_AI_REQUEST_PRESENCE_PENALTY, 0.0),
+                (GEN_AI_REQUEST_FREQUENCY_PENALTY, 0.0),
+            ],
+        ),
+    ],
+)
+async def test_use_inference_span_records_sampling_request_attributes(
+    mock_tracer,
+    mock_otel_logger,
+    monkeypatch,
+    experimental_semconv,
+    config_kwargs,
+    expected_attrs,
+):
+  """generate_content span records all configured sampling request attributes."""
+  del mock_otel_logger
+  monkeypatch.setattr(
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
+      lambda: False,
+  )
+  if experimental_semconv:
+    monkeypatch.setenv(
+        'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
+    )
+  else:
+    monkeypatch.delenv('OTEL_SEMCONV_STABILITY_OPT_IN', raising=False)
+
+  agent = LlmAgent(name='test_agent', model='not-a-gemini-model')
+  invocation_context = await _create_invocation_context(agent)
+  llm_request = LlmRequest(
+      model='some-model',
+      contents=[types.Content(role='user', parts=[types.Part(text='Hello')])],
+      config=types.GenerateContentConfig(**config_kwargs),
+  )
+  model_response_event = mock.MagicMock()
+  model_response_event.id = 'event-123'
+  mock_span = (
+      mock_tracer.start_as_current_span.return_value.__enter__.return_value
+  )
+
+  async with use_inference_span(
+      llm_request, invocation_context, model_response_event
+  ):
+    pass
+
+  for attr_name, attr_value in expected_attrs:
+    mock_span.set_attribute.assert_any_call(attr_name, attr_value)
+
+
+@pytest.mark.asyncio
+@mock.patch('google.adk.telemetry.tracing.otel_logger')
+@mock.patch('google.adk.telemetry.tracing.tracer')
+async def test_use_inference_span_omits_unset_sampling_request_attributes(
+    mock_tracer, mock_otel_logger, monkeypatch
+):
+  """Unset sampling config fields are not emitted on generate_content spans."""
+  del mock_otel_logger
+  monkeypatch.setattr(
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
+      lambda: False,
+  )
+  monkeypatch.delenv('OTEL_SEMCONV_STABILITY_OPT_IN', raising=False)
+
+  agent = LlmAgent(name='test_agent', model='not-a-gemini-model')
+  invocation_context = await _create_invocation_context(agent)
+  llm_request = LlmRequest(
+      model='some-model',
+      contents=[types.Content(role='user', parts=[types.Part(text='Hello')])],
+      config=types.GenerateContentConfig(),
+  )
+  model_response_event = mock.MagicMock()
+  model_response_event.id = 'event-123'
+  mock_span = (
+      mock_tracer.start_as_current_span.return_value.__enter__.return_value
+  )
+
+  async with use_inference_span(
+      llm_request, invocation_context, model_response_event
+  ):
+    pass
+
+  recorded_keys = {
+      call.args[0] for call in mock_span.set_attribute.call_args_list
+  }
+  for attr_name in (
+      GEN_AI_REQUEST_TEMPERATURE,
+      GEN_AI_REQUEST_TOP_P,
+      GEN_AI_REQUEST_TOP_K,
+      GEN_AI_REQUEST_MAX_TOKENS,
+      GEN_AI_REQUEST_SEED,
+      GEN_AI_REQUEST_STOP_SEQUENCES,
+      GEN_AI_REQUEST_PRESENCE_PENALTY,
+      GEN_AI_REQUEST_FREQUENCY_PENALTY,
+  ):
+    assert attr_name not in recorded_keys
