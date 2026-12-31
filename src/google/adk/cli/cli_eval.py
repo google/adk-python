@@ -23,7 +23,6 @@ import textwrap
 from types import ModuleType
 from typing import Any
 from typing import cast
-from typing import Optional
 
 import click
 from google.genai import types as genai_types
@@ -56,6 +55,7 @@ from ..evaluation.eval_result import EvalCaseResult
 from ..evaluation.eval_result import MethodResult
 from ..evaluation.eval_sets_manager import EvalSetsManager
 from ..evaluation.evaluator import EvalStatus
+from ..utils.content_utils import extract_text_from_content
 from ..utils.context_utils import Aclosing
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -102,7 +102,7 @@ def _get_agent_module(agent_module_file_path: str) -> ModuleType:
 
 async def get_app_or_root_agent(
     agent_module_file_path: str,
-) -> tuple[Optional[App], BaseAgent]:
+) -> tuple[App | None, BaseAgent]:
   """Returns the (app, root_agent) pair for the given agent module.
 
   If the module exposes an `App` instance via `app`, that App and its
@@ -212,7 +212,7 @@ async def _collect_eval_results(
     eval_metrics: list[EvalMetric],
     *,
     parallelism: int | None = None,
-    multi_run_config: Optional[MultiRunConfig] = None,
+    multi_run_config: MultiRunConfig | None = None,
 ) -> list[EvalCaseResult]:
   """Simple utility methods to collect eval results from an eval service.
 
@@ -239,11 +239,10 @@ async def _collect_eval_results(
 
 
 def _convert_content_to_text(
-    content: Optional[genai_types.Content],
+    content: genai_types.Content | None,
 ) -> str:
-  if content and content.parts:
-    return "\n".join([p.text for p in content.parts if p.text])
-  return ""
+  """Returns the non-thought text of `content`, as the metrics score it."""
+  return extract_text_from_content(content, splitter="\n")
 
 
 def _format_tool_call(tool_call: genai_types.FunctionCall) -> str:
@@ -260,13 +259,13 @@ def _format_tool_call(tool_call: genai_types.FunctionCall) -> str:
 
 
 def _convert_tool_calls_to_text(
-    intermediate_data: Optional[IntermediateDataType],
+    intermediate_data: IntermediateDataType | None,
 ) -> str:
   tool_calls = get_all_tool_calls(intermediate_data)
   return "\n".join([_format_tool_call(t) for t in tool_calls])
 
 
-def _format_token_count(value: Optional[float]) -> str:
+def _format_token_count(value: float | None) -> str:
   """Formats a token count, showing unavailable counts as n/a rather than 0."""
   return "n/a" if value is None else f"{value:g}"
 
@@ -313,7 +312,7 @@ _DURATION_BREAKDOWN_ROWS = (
 )
 
 
-def _format_seconds(value: Optional[float]) -> str:
+def _format_seconds(value: float | None) -> str:
   """Formats a duration, showing an unmeasured one as n/a rather than 0."""
   return "n/a" if value is None else f"{value:g}s"
 
@@ -359,6 +358,11 @@ def _format_metric_cell(metric_result: EvalMetricResult) -> str:
           f" tool {_format_seconds(duration_details.tool_seconds)},"
           f" framework {_format_seconds(duration_details.framework_seconds)})"
       )
+    return f"{score:.2f}s"
+  if (
+      metric_result.metric_name
+      == PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+  ):
     return f"{score:.2f}s"
   token_details = (
       metric_result.details.token_usage_details
@@ -436,7 +440,7 @@ def _format_run_symbol(run: EvalCaseResult) -> str:
 
 def _get_run_metric_score(
     run: EvalCaseResult, metric_name: str
-) -> Optional[float]:
+) -> float | None:
   """Returns a single run's score for `metric_name`, or None if unavailable."""
   for metric_result in run.overall_eval_metric_results:
     if (
@@ -705,6 +709,8 @@ def _invocation_fields(
     fields.append(
         (metric_result.metric_name, _format_metric_cell(metric_result))
     )
+    if metric_result.details and metric_result.details.rationale:
+      fields.append(("rationale", metric_result.details.rationale))
     if metric_result.details and metric_result.details.rubric_scores:
       rubrics = (
           metric_result.criterion.rubrics
@@ -754,7 +760,7 @@ def _echo_field(label: str, value: str) -> None:
 
 
 def get_eval_sets_manager(
-    eval_storage_uri: Optional[str], agents_dir: str
+    eval_storage_uri: str | None, agents_dir: str
 ) -> EvalSetsManager:
   """Returns an instance of EvalSetsManager."""
   try:

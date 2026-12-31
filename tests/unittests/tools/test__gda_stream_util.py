@@ -15,6 +15,9 @@ import unittest
 from unittest import mock
 
 from google.adk.tools import _gda_stream_util
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2 import credentials as oauth2_credentials
+import pytest
 
 
 class MockResponse:
@@ -284,6 +287,11 @@ class GdaStreamUtilTest(unittest.TestCase):
         "https://geminidataanalytics.googleapis.com",
     )
 
+  def test_get_gda_endpoint_refuses_location_that_hijacks_the_host(self):
+    """The location reaches the hostname, so it must stay a plain token."""
+    with self.assertRaises(ValueError):
+      _gda_stream_util.get_gda_endpoint(location="x.attacker.example#")
+
   @mock.patch.object(
       _gda_stream_util._mtls_utils,
       "effective_googleapis_endpoint",
@@ -299,6 +307,113 @@ class GdaStreamUtilTest(unittest.TestCase):
         _gda_stream_util.get_gda_endpoint(api_endpoint="https://foo.bar.com"),
         "https://foo.bar.com",
     )
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    [
+        "list_accessible_data_agents",
+        "get_data_agent_info",
+        "ask_data_agent",
+        "create_data_agent",
+        "update_data_agent",
+        "delete_data_agent",
+        "ask_data_insights",
+        "custom-tool-1",
+        "a" * 64,
+    ],
+)
+def test_gda_headers_valid(tool_name):
+  """Valid tool names are appended to GOOGLE_ADK as a gda-tool/ token."""
+  assert _gda_stream_util.gda_headers(tool_name) == {
+      "Content-Type": "application/json",
+      "x-goog-api-client": f"GOOGLE_ADK gda-tool/{tool_name}",
+  }
+
+
+@pytest.mark.parametrize(
+    "bad_tool_name",
+    [
+        "",
+        None,
+        "bad/name",
+        "has space",
+        "user@example.com",
+        "a" * 65,
+        "ask_data_agent\n",
+        "ask_data_insights\n",
+        "ask_data_agent\r\nX-Injected: 1",
+    ],
+)
+def test_gda_headers_invalid(bad_tool_name):
+  """Malformed or header-injecting tool names raise ValueError."""
+  with pytest.raises(ValueError, match="Invalid GDA client tool name"):
+    _gda_stream_util.gda_headers(bad_tool_name)
+
+
+@pytest.mark.parametrize(
+    ("method", "tool_name"),
+    [("GET", "ask_data_agent"), ("POST", "ask_data_insights")],
+)
+def test_gda_headers_preserved_by_authorized_session(method, tool_name):
+  """AuthorizedSession keeps the ADK tokens when it appends cred-type/*."""
+  captured = []
+
+  def _fake_send(prepared, **kwargs):
+    del kwargs
+    captured.append(prepared)
+    return mock.Mock(status_code=200, ok=True)
+
+  with AuthorizedSession(
+      credentials=oauth2_credentials.Credentials(token="fake-token")
+  ) as session:
+    with mock.patch.object(session, "send", side_effect=_fake_send):
+      session.request(
+          method,
+          "https://geminidataanalytics.googleapis.com/v1/test",
+          headers=_gda_stream_util.gda_headers(tool_name),
+      )
+
+  tokens = captured[0].headers["x-goog-api-client"].split()
+  assert "GOOGLE_ADK" in tokens
+  assert f"gda-tool/{tool_name}" in tokens
+  assert any(t.startswith("cred-type/") for t in tokens)
+
+
+@pytest.mark.parametrize(
+    "project_id",
+    [
+        "my-project",
+        "example.com:my-project",
+        "google.com:my-project",
+    ],
+)
+def test_validate_project_id_valid(project_id):
+  """Plain and legacy domain-scoped project IDs are accepted."""
+  _gda_stream_util.validate_project_id(project_id)
+
+
+@pytest.mark.parametrize(
+    "bad_project_id",
+    [
+        "",
+        "..",
+        "p/locations/global",
+        "proj:chat",
+        "example.com:",
+        ":my-project",
+        "example..com:p",
+        "example.com:a:b",
+        "example.com:..",
+        "test-project\n",
+        None,
+        123,
+    ],
+)
+def test_validate_project_id_invalid(bad_project_id):
+  """Malformed or non-string project IDs raise ValueError."""
+  with pytest.raises(ValueError, match="Invalid project_id format"):
+    _gda_stream_util.validate_project_id(bad_project_id)
 
 
 if __name__ == "__main__":

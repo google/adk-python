@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
 
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_schemes import AuthScheme
@@ -48,7 +47,7 @@ class OAuth2CredentialRefresher(BaseCredentialRefresher):
   async def is_refresh_needed(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> bool:
     """Check if the OAuth2 credential needs to be refreshed.
 
@@ -78,7 +77,7 @@ class OAuth2CredentialRefresher(BaseCredentialRefresher):
   async def refresh(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> AuthCredential:
     """Refresh the OAuth2 credential.
 

@@ -33,7 +33,7 @@ agent = Workflow(name='story_pipeline', edges=[('START', writer, reviewer)])
 | Agent config | `node_input` for the next node |
 |---|---|
 | no `output_schema` | `str` — the model's text parts, concatenated, thoughts excluded |
-| `output_schema=MyModel` | `dict` — the validated model, `model_dump(exclude_none=True)` |
+| `output_schema=MyModel` | `dict` — the validated model; a `None` is left out only where it is a model field's default (one inside a dataclass or `TypedDict` value is still left out) |
 
 ```python
 class CodeOutput(BaseModel):

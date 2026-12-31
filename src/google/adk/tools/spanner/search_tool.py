@@ -21,9 +21,6 @@ import json
 import re
 from typing import Any
 from typing import cast
-from typing import Dict
-from typing import List
-from typing import Optional
 
 from google.auth.credentials import Credentials
 from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
@@ -105,7 +102,7 @@ def _validate_identifier(value: str, param_name: str) -> str:
   return value.strip()
 
 
-def _validate_column_list(columns: List[str], param_name: str) -> List[str]:
+def _validate_column_list(columns: list[str], param_name: str) -> list[str]:
   """Validate that each column name in a list is a safe SQL identifier."""
   validated = []
   for col in columns:
@@ -115,8 +112,8 @@ def _validate_column_list(columns: List[str], param_name: str) -> List[str]:
 
 
 def _validate_additional_filter(
-    filter_value: Optional[str],
-) -> Optional[str]:
+    filter_value: str | None,
+) -> str | None:
   """Validate that an additional_filter does not contain injection patterns.
 
   This is a defense-in-depth measure. The additional_filter field is
@@ -159,6 +156,13 @@ _SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT = (
 _VERTEX_AI_EMBEDDING_MODEL_NAME = "vertex_ai_embedding_model_name"
 _OUTPUT_DIMENSIONALITY = "output_dimensionality"
 
+_VERTEX_AI_MODEL_ID = r"[A-Za-z0-9][A-Za-z0-9._@-]*"
+_VERTEX_AI_MODEL_ID_RE = re.compile(_VERTEX_AI_MODEL_ID)
+_PG_VERTEX_AI_ENDPOINT_RE = re.compile(
+    r"projects/[A-Za-z0-9_-]+/locations/[A-Za-z0-9_-]+"
+    rf"/publishers/google/models/{_VERTEX_AI_MODEL_ID}"
+)
+
 # Search options
 _TOP_K = "top_k"
 _DISTANCE_TYPE = "distance_type"
@@ -177,8 +181,8 @@ _POSTGRESQL_PARAMETER_QUERY_EMBEDDING = "1"
 # parsed rather than trusted: they end up in the generated SQL, and pydantic
 # accepts the numeric strings a model tends to emit while rejecting anything
 # that is not a number.
-_OPTIONAL_STR: TypeAdapter[Optional[str]] = TypeAdapter(Optional[str])
-_OPTIONAL_INT: TypeAdapter[Optional[int]] = TypeAdapter(Optional[int])
+_OPTIONAL_STR: TypeAdapter[str | None] = TypeAdapter(str | None)
+_OPTIONAL_INT: TypeAdapter[int | None] = TypeAdapter(int | None)
 
 
 def _optional_str_option(options: Mapping[str, object], key: str) -> str | None:
@@ -393,12 +397,12 @@ async def similarity_search(
     table_name: str,
     query: str,
     embedding_column_to_search: str,
-    columns: List[str],
-    embedding_options: Dict[str, str],
+    columns: list[str],
+    embedding_options: dict[str, str],
     credentials: Credentials,
-    additional_filter: Optional[str] = None,
-    search_options: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    additional_filter: str | None = None,
+    search_options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
   # fmt: off
   """Similarity search in Spanner using a text query.
 
@@ -427,8 +431,9 @@ async def similarity_search(
         `vertex_ai_embedding_model_name`, `spanner_googlesql_embedding_model_name`,
         or `spanner_postgresql_vertex_ai_embedding_model_endpoint`.
         - vertex_ai_embedding_model_name (str): (Supported both **GoogleSQL and
-            PostgreSQL** dialects Spanner database) The name of a
-            public Vertex AI embedding model (e.g., `'text-embedding-005'`).
+            PostgreSQL** dialects Spanner database) The ID of a
+            public Vertex AI embedding model (e.g., `'text-embedding-005'`),
+            without a `projects/`, `publishers/` or `models/` prefix.
             If specified, the tool generates embeddings client-side using the
             Vertex AI embedding model.
         - spanner_googlesql_embedding_model_name (str): (For GoogleSQL dialect) The
@@ -534,20 +539,29 @@ async def similarity_search(
       _validate_additional_filter(additional_filter)
 
     opts = embedding_options or {}
-    gsql_model = opts.get(_SPANNER_GSQL_EMBEDDING_MODEL_NAME)
-    if gsql_model:
+    gsql_model = _optional_str_option(opts, _SPANNER_GSQL_EMBEDDING_MODEL_NAME)
+    if gsql_model is not None:
       _validate_identifier(gsql_model, _SPANNER_GSQL_EMBEDDING_MODEL_NAME)
 
-    pg_endpoint = opts.get(_SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT)
-    if pg_endpoint:
-      if not re.match(
-          r"^projects/[\w-]+/locations/[\w-]+/publishers/[\w-]+/models/[\w.-]+$",
-          pg_endpoint,
-      ):
+    pg_endpoint = _optional_str_option(
+        opts, _SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT
+    )
+    if pg_endpoint is not None:
+      if not _PG_VERTEX_AI_ENDPOINT_RE.fullmatch(pg_endpoint):
         raise ValueError(
             "Invalid Vertex AI endpoint format: "
             f"{pg_endpoint!r}. Expected format: "
             "projects/$project/locations/$location/publishers/google/models/$model"
+        )
+
+    vertex_ai_model = _optional_str_option(
+        opts, _VERTEX_AI_EMBEDDING_MODEL_NAME
+    )
+    if vertex_ai_model is not None:
+      if not _VERTEX_AI_MODEL_ID_RE.fullmatch(vertex_ai_model):
+        raise ValueError(
+            f"Invalid {_VERTEX_AI_EMBEDDING_MODEL_NAME}: {vertex_ai_model!r}."
+            " Expected a bare model ID such as 'text-embedding-005'."
         )
 
     return await _similarity_search_internal(
@@ -577,12 +591,12 @@ async def _similarity_search_internal(
     table_name: str,
     query: str,
     embedding_column_to_search: str,
-    columns: List[str],
-    embedding_options: Dict[str, str],
+    columns: list[str],
+    embedding_options: dict[str, str],
     credentials: Credentials,
-    additional_filter: Optional[str] = None,
-    search_options: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    additional_filter: str | None = None,
+    search_options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
   spanner_client: client._SpannerClient | None = None
   database: client._SpannerDatabase | None = None
   try:
@@ -771,7 +785,7 @@ async def vector_store_similarity_search(
     query: str,
     credentials: Credentials,
     settings: SpannerToolSettings,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
   """Performs a semantic similarity search to retrieve relevant context from the Spanner vector store.
 
   This function performs vector similarity search directly on a vector store
@@ -821,7 +835,7 @@ async def vector_store_similarity_search(
     # Get the embedding model settings. The output dimensionality is an
     # integer, so this is wider than the string values `similarity_search`
     # declares; it is passed as declared rather than reshaped.
-    embedding_options: Dict[str, Any] = {
+    embedding_options: dict[str, Any] = {
         _VERTEX_AI_EMBEDDING_MODEL_NAME: (
             settings.vector_store_settings.vertex_ai_embedding_model_name
         ),
@@ -829,7 +843,7 @@ async def vector_store_similarity_search(
     }
 
     # Get the search settings.
-    search_options: Dict[str, Any] = {
+    search_options: dict[str, Any] = {
         _TOP_K: settings.vector_store_settings.top_k,
         _DISTANCE_TYPE: settings.vector_store_settings.distance_type,
         _NEAREST_NEIGHBORS_ALGORITHM: (

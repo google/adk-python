@@ -19,7 +19,6 @@ import concurrent.futures
 from pathlib import Path
 import types
 from typing import Any
-from typing import Optional
 import weakref
 
 from google.adk.environment._base_environment import BaseEnvironment
@@ -65,7 +64,7 @@ class _CountingEnvironment(BaseEnvironment):
       self,
       command: str,
       *,
-      timeout: Optional[float] = None,
+      timeout: float | None = None,
       ctx: Any = None,
   ) -> ExecutionResult:
     raise NotImplementedError
@@ -211,7 +210,7 @@ class _SandboxEnvironment(_CountingEnvironment):
   def __init__(self) -> None:
     super().__init__()
     self.sandboxes_created = 0
-    self._sandbox: Optional[object] = None
+    self._sandbox: object | None = None
 
   async def initialize(self, *, ctx: Any = None) -> None:
     if self._sandbox is not None:

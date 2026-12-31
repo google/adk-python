@@ -14,15 +14,8 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
-import functools
-import inspect
 from typing import Any
-from typing import get_type_hints
-from typing import List
-from typing import Optional
-from typing import Union
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from typing_extensions import override
@@ -34,25 +27,10 @@ from . import search_tool
 from ...tools.base_tool import BaseTool
 from ...tools.base_toolset import BaseToolset
 from ...tools.base_toolset import ToolPredicate
+from ...utils._sync_runner import wrap_async as _wrap_async
 from ._bigquery_tool import BigQueryTool
 from .bigquery_credentials import BigQueryCredentialsConfig
 from .config import BigQueryToolConfig
-
-
-@functools.lru_cache(maxsize=None)
-def _wrap_async(func: Callable[..., Any]) -> Callable[..., Any]:
-  """Wraps a sync tool function in an async adapter running it in a thread."""
-  if inspect.iscoroutinefunction(func):
-    return func
-
-  @functools.wraps(func)
-  async def async_adapter(*args: Any, **kwargs: Any) -> Any:
-    return await asyncio.to_thread(func, *args, **kwargs)
-
-  # Resolve string annotations in func's globals before FunctionType copies
-  # drop __wrapped__.
-  async_adapter.__annotations__ = get_type_hints(func)
-  return async_adapter
 
 
 class BigQueryToolset(BaseToolset):
@@ -80,9 +58,9 @@ class BigQueryToolset(BaseToolset):
   def __init__(
       self,
       *,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      credentials_config: Optional[BigQueryCredentialsConfig] = None,
-      bigquery_tool_config: Optional[BigQueryToolConfig] = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      credentials_config: BigQueryCredentialsConfig | None = None,
+      bigquery_tool_config: BigQueryToolConfig | None = None,
   ):
     super().__init__(tool_filter=tool_filter)
     self._credentials_config = credentials_config
@@ -91,7 +69,7 @@ class BigQueryToolset(BaseToolset):
     )
 
   def _is_tool_selected(
-      self, tool: BaseTool, readonly_context: Optional[ReadonlyContext]
+      self, tool: BaseTool, readonly_context: ReadonlyContext | None
   ) -> bool:
     if self.tool_filter is None:
       return True
@@ -106,8 +84,8 @@ class BigQueryToolset(BaseToolset):
 
   @override
   async def get_tools(
-      self, readonly_context: Optional[ReadonlyContext] = None
-  ) -> List[BaseTool]:
+      self, readonly_context: ReadonlyContext | None = None
+  ) -> list[BaseTool]:
     """Get tools from the toolset."""
     funcs: list[Callable[..., Any]] = [
         metadata_tool.get_dataset_info,

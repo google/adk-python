@@ -22,7 +22,6 @@ import contextlib
 import logging
 import os
 from pathlib import Path
-from pathlib import PurePosixPath
 from typing import cast
 from typing import Protocol
 from typing import TYPE_CHECKING
@@ -31,6 +30,7 @@ from typing_extensions import override
 
 from ...environment._base_environment import BaseEnvironment
 from ...environment._base_environment import ExecutionResult
+from ...environment._base_environment import resolve_sandbox_path
 
 if TYPE_CHECKING:
   from e2b import AsyncSandbox
@@ -158,8 +158,8 @@ class E2BEnvironment(BaseEnvironment):
   ) -> bytes:
     from e2b import FileNotFoundException
 
-    sandbox = await self._ensure_sandbox()
     resolved = self._resolve_path(path)
+    sandbox = await self._ensure_sandbox()
     try:
       content = await sandbox.files.read(resolved, format="bytes")
     except FileNotFoundException as e:
@@ -175,8 +175,8 @@ class E2BEnvironment(BaseEnvironment):
   ) -> AsyncGenerator[bytes, None]:
     from e2b import FileNotFoundException
 
-    sandbox = await self._ensure_sandbox()
     resolved = self._resolve_path(path)
+    sandbox = await self._ensure_sandbox()
     try:
       # SDK stub types the stream as AsyncIterator, omitting aclose().
       chunks = cast(
@@ -197,8 +197,8 @@ class E2BEnvironment(BaseEnvironment):
       *,
       ctx: Context | None = None,
   ) -> None:
-    sandbox = await self._ensure_sandbox()
     resolved = self._resolve_path(path)
+    sandbox = await self._ensure_sandbox()
     await sandbox.files.write(resolved, content)
 
   async def _create_sandbox(self) -> AsyncSandbox:
@@ -234,7 +234,4 @@ class E2BEnvironment(BaseEnvironment):
 
   def _resolve_path(self, path: str | os.PathLike[str]) -> str:
     """Resolve a relative path against the sandbox working directory."""
-    pure = PurePosixPath(os.fspath(path))
-    if pure.is_absolute():
-      return str(pure)
-    return str(PurePosixPath(_SANDBOX_HOME) / pure)
+    return resolve_sandbox_path(path, workspace_root=_SANDBOX_HOME)

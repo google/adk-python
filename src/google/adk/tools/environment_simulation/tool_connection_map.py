@@ -14,8 +14,6 @@
 
 from __future__ import annotations
 
-from typing import List
-
 from pydantic import BaseModel
 
 
@@ -25,15 +23,15 @@ class StatefulParameter(BaseModel):
   parameter_name: str
   """The name of the shared parameter (e.g., "ticket_id")."""
 
-  creating_tools: List[str]
+  creating_tools: list[str]
   """A list of tools that generate this parameter."""
 
-  consuming_tools: List[str]
+  consuming_tools: list[str]
   """A list of tools that use this parameter as input."""
 
 
 class ToolConnectionMap(BaseModel):
   """Represents the map of tool connections."""
 
-  stateful_parameters: List[StatefulParameter]
+  stateful_parameters: list[StatefulParameter]
   """A list of stateful parameters and their connections."""

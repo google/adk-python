@@ -26,8 +26,9 @@ from typing_extensions import override
 
 from ....agents.invocation_context import InvocationContext
 from ....events._branch_path import _BranchPath
-from ....events._node_path_builder import _NodePathBuilder
-from ....events._rewind_events import _apply_rewinds
+from ....events._isolation_scope import find_finished_scope_runs
+from ....events._node_path_builder import NodePathBuilder
+from ....events._rewind_events import get_active_events
 from ....events.event import Event
 from ....models.base_llm import BaseLlm
 from ....models.llm_request import LlmRequest
@@ -37,15 +38,18 @@ from ....utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NA
 from ....utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..core._utils import as_llm_agent
-from ..tools._functions import _collect_function_call_ids
-from ..tools._rearranger import _drop_orphaned_function_responses
-from ..tools._rearranger import _rearrange_events_for_async_function_responses_in_history
-from ..tools._rearranger import _rearrange_events_for_latest_function_response
+from ..core._utils import resolve_model_async
+from ..core._utils import supplies_model
+from ..tools._functions import collect_function_call_ids
 from ..tools._rearranger import drop_orphaned_function_calls
+from ..tools._rearranger import drop_orphaned_function_responses
+from ..tools._rearranger import rearrange_events_for_async_function_responses_in_history
+from ..tools._rearranger import rearrange_events_for_latest_function_response
 from ._compaction import _process_compaction_events
-from ._compaction import _recover_compacted_function_calls
-from ._fencing import _is_other_agent_reply
+from ._compaction import recover_compacted_function_calls
 from ._fencing import _present_other_agent_message
+from ._fencing import has_relayable_other_agent_parts
+from ._fencing import is_other_agent_reply
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -126,8 +130,10 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
 
     agent = as_llm_agent(invocation_context)
     preserve_function_call_ids = False
-    if hasattr(agent, 'canonical_model'):
-      canonical_model = agent.canonical_model
+    if supplies_model(agent):
+      canonical_model = await resolve_model_async(
+          agent, invocation_context, llm_request=llm_request
+      )
       if (
           isinstance(canonical_model, Gemini)
           and canonical_model.use_interactions_api
@@ -180,6 +186,7 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
           is_single_turn=is_single_turn,
           user_content=invocation_context.user_content,
           include_thoughts_from_other_agents=False,
+          invocation_id=invocation_context.invocation_id,
       )
 
     if run_config is not None and run_config.model_input_context:
@@ -190,7 +197,7 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
       )
 
     # Add instruction-related contents to proper position in conversation
-    await _add_instructions_to_user_content(
+    await add_instructions_to_user_content(
         invocation_context, llm_request, instruction_related_contents
     )
 
@@ -336,8 +343,15 @@ def _build_task_input_user_content(
         return types.Content(role='user', parts=parts)
 
   # Fallback: workflow-node task with no originating FC.  Use the
-  # node_input that the wrapper stamped onto ``ic.user_content``.
-  if not is_single_turn and user_content and user_content.parts:
+  # node_input that the wrapper stamped onto ``ic.user_content``. A tool
+  # result that resumed the task is not its input, and would sit ahead of
+  # the call it answers.
+  if (
+      not is_single_turn
+      and user_content
+      and user_content.parts
+      and not any(part.function_response for part in user_content.parts)
+  ):
     return types.Content(role='user', parts=list(user_content.parts))
   return None
 
@@ -387,7 +401,7 @@ def _should_include_event_in_context(
       _contains_empty_content(event, include_thoughts=include_thoughts)
       or not _is_event_belongs_to_branch(current_branch, event)
       or _is_adk_framework_event(event)
-      or _is_auth_event(event)
+      or is_auth_event(event)
       or _is_request_confirmation_event(event)
   )
 
@@ -454,14 +468,14 @@ def _filter_single_turn_node_events(
   ]
   if not node_path:
     return filtered
-  self_path = _NodePathBuilder.from_string(node_path)
+  self_path = NodePathBuilder.from_string(node_path)
   if allow_ancestor_node_paths:
     return [
         e
         for e in filtered
         if self_path.includes_node_path(e.node_info.path)
         or self_path.is_descendant_of(
-            _NodePathBuilder.from_string(e.node_info.path)
+            NodePathBuilder.from_string(e.node_info.path)
         )
     ]
   return [e for e in filtered if self_path.includes_node_path(e.node_info.path)]
@@ -478,6 +492,7 @@ def _get_contents(
     is_single_turn: bool = False,
     user_content: types.Content | None = None,
     include_thoughts_from_other_agents: bool = False,
+    task_input_events: list[Event] | None = None,
 ) -> list[types.Content]:
   """Get the contents for the LLM request.
 
@@ -496,6 +511,9 @@ def _get_contents(
       task case).
     include_thoughts_from_other_agents: Whether to include thought parts from
       other agents when presenting their messages as user context.
+    task_input_events: Events searched for the originating task-delegation
+      call; defaults to the live (non-rewound) ``events``. Pass the full
+      session history when ``events`` is a slice of it.
 
   Returns:
     A list of processed contents.
@@ -506,14 +524,15 @@ def _get_contents(
   # Filter out events that are annulled by a rewind, so the rewound history is
   # never sent to the LLM. This is the same rewind logic the context compactor
   # applies, keeping the two consistent (see google.adk.events._rewind_events).
+  active_events = get_active_events(events)
   rewind_filtered_events = _filter_single_turn_node_events(
       current_branch,
-      _apply_rewinds(events),
+      active_events,
       is_single_turn=is_single_turn,
       node_path=node_path,
       allow_ancestor_node_paths=True,
   )
-  tool_call_ids = _collect_function_call_ids(rewind_filtered_events)
+  tool_call_ids = collect_function_call_ids(rewind_filtered_events)
 
   # Parse the events, leaving the contents and the function calls and
   # responses from the current agent.
@@ -527,10 +546,10 @@ def _get_contents(
           node_path=node_path,
           include_thoughts=(
               include_thoughts_from_other_agents
-              and _is_other_agent_reply(agent_name, e)
+              and is_other_agent_reply(agent_name, e)
           ),
       )
-      and not _is_tool_sub_branch_event(
+      and not is_tool_sub_branch_event(
           current_branch, e, agent_name, tool_call_ids
       )
   ]
@@ -546,7 +565,7 @@ def _get_contents(
     # Compaction may have removed a function_call whose response survives
     # (e.g. a long-running call resumed after it was compacted); restore it so
     # the call/response pairing is intact.
-    events_to_process = _recover_compacted_function_calls(
+    events_to_process = recover_compacted_function_calls(
         events_to_process, raw_filtered_events
     )
   else:
@@ -563,6 +582,8 @@ def _get_contents(
             fc_author_by_id[function_call_id] = e.author
 
   filtered_events = []
+  # Presented messages are built for this request and need no second copy.
+  presented_events: dict[int, Event] = {}
   # aggregate transcription events
   for i in range(len(events_to_process)):
     event = events_to_process[i]
@@ -601,7 +622,7 @@ def _get_contents(
         )
         accumulated_output_transcription = ''
 
-    is_other_reply = _is_other_agent_reply(agent_name, event)
+    is_other_reply = is_other_agent_reply(agent_name, event)
 
     # Check if it's a FunctionResponse for another agent
     if not is_other_reply and event.content:
@@ -622,15 +643,15 @@ def _get_contents(
           event, include_thoughts=include_thoughts_from_other_agents
       ):
         filtered_events.append(converted_event)
+        if converted_event is not event:
+          presented_events[id(converted_event)] = converted_event
     else:
       filtered_events.append(event)
 
   # Rearrange events for proper function call/response pairing
-  filtered_events = _drop_orphaned_function_responses(filtered_events)
-  result_events = _rearrange_events_for_latest_function_response(
-      filtered_events
-  )
-  result_events = _rearrange_events_for_async_function_responses_in_history(
+  filtered_events = drop_orphaned_function_responses(filtered_events)
+  result_events = rearrange_events_for_latest_function_response(filtered_events)
+  result_events = rearrange_events_for_async_function_responses_in_history(
       result_events
   )
   result_events = drop_orphaned_function_calls(result_events)
@@ -638,7 +659,11 @@ def _get_contents(
   # Convert events to contents
   contents = []
   for event in result_events:
-    if event.content:
+    if not event.content:
+      continue
+    if presented_events.get(id(event)) is event:
+      contents.append(event.content)
+    else:
       contents.append(
           _copy_content_for_request(
               event.content,
@@ -655,7 +680,7 @@ def _get_contents(
   # X" instead of starting cold from system instruction only.
   if isolation_scope is not None:
     leading = _build_task_input_user_content(
-        events,
+        active_events if task_input_events is None else task_input_events,
         isolation_scope,
         is_single_turn=is_single_turn,
         user_content=user_content,
@@ -664,6 +689,30 @@ def _get_contents(
       contents.insert(0, leading)
 
   return contents
+
+
+def _has_relayable_other_agent_content(
+    event: Event, *, include_thoughts: bool = False
+) -> bool:
+  """Whether another agent's event contributes content after hydration and fencing."""
+  if event.actions and event.actions.compaction:
+    return True
+  if not event.content or not event.content.parts:
+    return bool(
+        (
+            event.output_transcription
+            and event.output_transcription.text
+            and event.output_transcription.text.strip()
+        )
+        or (
+            event.input_transcription
+            and event.input_transcription.text
+            and event.input_transcription.text.strip()
+        )
+    )
+  return has_relayable_other_agent_parts(
+      event.content.parts, include_thoughts=include_thoughts
+  )
 
 
 def _get_current_turn_contents(
@@ -677,6 +726,7 @@ def _get_current_turn_contents(
     node_path: str | None = None,
     user_content: types.Content | None = None,
     include_thoughts_from_other_agents: bool = False,
+    invocation_id: str | None = None,
 ) -> list[types.Content]:
   """Get contents for the current turn only (no conversation history).
 
@@ -695,6 +745,8 @@ def _get_current_turn_contents(
     preserve_function_call_ids: Whether to preserve function call ids.
     include_thoughts_from_other_agents: Whether to include thought parts from
       other agents when presenting their messages as user context.
+    invocation_id: The current invocation id; its scoped run is never dropped
+      as finished.
 
   Returns:
     A list of contents for the current turn only, preserving context needed
@@ -705,15 +757,32 @@ def _get_current_turn_contents(
   # back far enough to include the call it answers: the conversation can carry
   # on while a long-running tool is pending, so an ordinary user turn can sit
   # between the two, and anchoring there would leave the result orphaned.
+  # Rewound events are dropped first, as in `_get_contents`, so a rewound user
+  # message can never become the anchor or supply the task input.
+  active_events = get_active_events(events)
+  turn_events = active_events
+  if isolation_scope is not None:
+    # Earlier finished runs of a reused scope are not part of this turn. The
+    # current invocation's run is kept even if it looks finished, so a retry
+    # still sees its own tool calls.
+    finished_runs = find_finished_scope_runs(active_events)
+    turn_events = [
+        event
+        for event in active_events
+        if event.isolation_scope != isolation_scope
+        or event.invocation_id == invocation_id
+        or (event.isolation_scope, event.invocation_id) not in finished_runs
+    ]
   scoped_events = _filter_single_turn_node_events(
       current_branch,
-      events,
+      turn_events,
       is_single_turn=is_single_turn,
       node_path=node_path,
   )
 
+  turn_start: int | None = None
   unmatched_response_ids: set[str] = set()
-  tool_call_ids = _collect_function_call_ids(scoped_events)
+  tool_call_ids = collect_function_call_ids(scoped_events)
   for i in range(len(scoped_events) - 1, -1, -1):
     event = scoped_events[i]
     unmatched_response_ids -= {
@@ -728,6 +797,7 @@ def _get_current_turn_contents(
           for function_response in event.get_function_responses()
           if function_response.id and function_response.id in tool_call_ids
       )
+    is_other_reply = is_other_agent_reply(agent_name, event)
     if (
         not unmatched_response_ids
         and _should_include_event_in_context(
@@ -736,30 +806,54 @@ def _get_current_turn_contents(
             isolation_scope=isolation_scope,
             node_path=node_path,
             include_thoughts=(
-                include_thoughts_from_other_agents
-                and _is_other_agent_reply(agent_name, event)
+                include_thoughts_from_other_agents and is_other_reply
             ),
         )
-        and (event.author == 'user' or _is_other_agent_reply(agent_name, event))
+        and (event.author == 'user' or is_other_reply)
         and not _is_direct_transfer(event)
         and not is_submitted_result
-        and not _is_tool_sub_branch_event(
+        and not is_tool_sub_branch_event(
             current_branch, event, agent_name, tool_call_ids
         )
     ):
-      return _get_contents(
-          current_branch,
-          scoped_events[i:],
-          agent_name,
-          preserve_function_call_ids=preserve_function_call_ids,
-          isolation_scope=isolation_scope,
-          node_path=node_path,
-          is_single_turn=is_single_turn,
-          user_content=user_content,
-          include_thoughts_from_other_agents=include_thoughts_from_other_agents,
-      )
+      if not is_other_reply or _has_relayable_other_agent_content(
+          event, include_thoughts=include_thoughts_from_other_agents
+      ):
+        turn_start = i
+        break
 
-  return []
+  # A single-turn agent shares its caller's scope and gets its input as an
+  # in-scope event; the caller's delegating call is not its task.
+  task_input_events = [] if is_single_turn else turn_events
+  if turn_start is None:
+    if isolation_scope is None:
+      return []
+    # A scoped task's input lives outside its scope (the delegating call or
+    # `user_content`), so its first turn has no in-scope anchor. Everything in
+    # this run's scope belongs to that turn; `_get_contents` prepends the task
+    # input.
+    turn_start = 0
+  elif (
+      user_content
+      and scoped_events[turn_start].author == 'user'
+      and (start_content := scoped_events[turn_start].content)
+      and start_content.parts == user_content.parts
+  ):
+    # A reply that resumes a paused task is also the invocation's
+    # `user_content`; falling back to it would send the reply twice.
+    user_content = None
+  return _get_contents(
+      current_branch,
+      scoped_events[turn_start:],
+      agent_name,
+      preserve_function_call_ids=preserve_function_call_ids,
+      isolation_scope=isolation_scope,
+      node_path=node_path,
+      is_single_turn=is_single_turn,
+      user_content=user_content,
+      include_thoughts_from_other_agents=include_thoughts_from_other_agents,
+      task_input_events=task_input_events,
+  )
 
 
 def _is_event_belongs_to_branch(
@@ -776,7 +870,7 @@ def _is_event_belongs_to_branch(
   return _BranchPath.is_same_or_below(invocation_branch, event_branch)
 
 
-def _is_tool_sub_branch_event(
+def is_tool_sub_branch_event(
     current_branch: str | None,
     event: Event,
     agent_name: str,
@@ -803,6 +897,10 @@ def _is_tool_sub_branch_event(
   )
 
 
+# TODO: remove once callers of the old private name have moved to the new one.
+_is_tool_sub_branch_event = is_tool_sub_branch_event
+
+
 def _is_function_call_event(event: Event, function_name: str) -> bool:
   """Checks if an event is a function call/response for a given function name."""
   if not event.content or not event.content.parts:
@@ -815,7 +913,7 @@ def _is_function_call_event(event: Event, function_name: str) -> bool:
   return False
 
 
-def _is_auth_event(event: Event) -> bool:
+def is_auth_event(event: Event) -> bool:
   """Checks if the event is an authentication event."""
   return _is_function_call_event(event, REQUEST_EUC_FUNCTION_CALL_NAME)
 
@@ -929,7 +1027,7 @@ def _add_model_input_context_to_user_content(
   llm_request.contents[insert_index:insert_index] = model_input_context
 
 
-async def _add_instructions_to_user_content(
+async def add_instructions_to_user_content(
     invocation_context: InvocationContext,
     llm_request: LlmRequest,
     instruction_contents: list[types.Content],
@@ -954,6 +1052,11 @@ async def _add_instructions_to_user_content(
   )
 
 
+# Temporary backward-compatibility aliases; remove once callers migrate.
+_add_instructions_to_user_content = add_instructions_to_user_content
+_is_auth_event = is_auth_event
+
+
 __all__ = [
     '_ContentLlmRequestProcessor',
     '_SINGLE_TURN_NUDGE',
@@ -975,5 +1078,7 @@ __all__ = [
     '_is_request_confirmation_event',
     '_is_submitted_tool_result',
     '_should_include_event_in_context',
+    'add_instructions_to_user_content',
+    'is_auth_event',
     'request_processor',
 ]

@@ -153,6 +153,12 @@ Formulate a new plan based on your analysis and try a corrected or different app
       llm_response: LlmResponse,
   ) -> LlmResponse | None:
     """Checks for model errors or reserved tool calls and triggers retry logic."""
+    # Streamed chunks repeat what the final aggregated response reports, and
+    # intermediate chunks must not reset or increment consecutive failure counts
+    # before the turn finishes.
+    if llm_response.partial:
+      return None
+
     if self._has_reserved_tool_call(llm_response):
       return await self._handle_reserved_tool_call(
           callback_context=callback_context, llm_response=llm_response

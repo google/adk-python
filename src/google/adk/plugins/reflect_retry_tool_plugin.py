@@ -21,7 +21,6 @@ from dataclasses import dataclass
 import inspect
 import json
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
@@ -206,7 +205,7 @@ class ReflectAndRetryToolPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: Any,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Handles successful tool calls or extracts and processes errors.
 
     Args:
@@ -256,7 +255,7 @@ class ReflectAndRetryToolPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: Any,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Extracts an error from a successful tool result and triggers retry logic.
 
     This is useful when tool call finishes successfully but the result contains
@@ -283,7 +282,7 @@ class ReflectAndRetryToolPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       error: Exception,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Handles tool exceptions by providing reflection guidance.
 
     Args:
@@ -361,7 +360,7 @@ class ReflectAndRetryToolPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       error: Any,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Central logic for processing tool errors.
 
     Failure counts are updated under an asyncio lock, which serializes

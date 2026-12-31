@@ -14,10 +14,6 @@
 
 from __future__ import annotations
 
-from typing import Dict
-from typing import Optional
-from typing import Type
-
 from .....auth.auth_credential import AuthCredential
 from .....auth.auth_credential import AuthCredentialTypes
 from .....auth.auth_schemes import AuthScheme
@@ -57,9 +53,9 @@ class AutoAuthCredentialExchanger(BaseAuthCredentialExchanger):
 
   def __init__(
       self,
-      custom_exchangers: Optional[
-          Dict[str, Type[BaseAuthCredentialExchanger]]
-      ] = None,
+      custom_exchangers: (
+          dict[str, type[BaseAuthCredentialExchanger]] | None
+      ) = None,
   ):
     """Initializes the AutoAuthCredentialExchanger.
 
@@ -68,7 +64,7 @@ class AutoAuthCredentialExchanger(BaseAuthCredentialExchanger):
         exchangers. The key is the auth scheme, and the value is the credential
         exchanger class.
     """
-    self.exchangers = {
+    self.exchangers: dict[str, type[BaseAuthCredentialExchanger]] = {
         AuthCredentialTypes.OAUTH2: OAuth2CredentialExchanger,
         AuthCredentialTypes.OPEN_ID_CONNECT: OAuth2CredentialExchanger,
         AuthCredentialTypes.SERVICE_ACCOUNT: ServiceAccountCredentialExchanger,
@@ -80,8 +76,8 @@ class AutoAuthCredentialExchanger(BaseAuthCredentialExchanger):
   def exchange_credential(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
-  ) -> Optional[AuthCredential]:
+      auth_credential: AuthCredential | None = None,
+  ) -> AuthCredential | None:
     """Automatically exchanges for the credential uses the appropriate credential exchanger.
 
     Args:
@@ -96,9 +92,7 @@ class AutoAuthCredentialExchanger(BaseAuthCredentialExchanger):
     if not auth_credential:
       return None
 
-    exchanger_class = self.exchangers.get(
-        auth_credential.auth_type if auth_credential else None
-    )
+    exchanger_class = self.exchangers.get(auth_credential.auth_type)
 
     if not exchanger_class:
       return auth_credential

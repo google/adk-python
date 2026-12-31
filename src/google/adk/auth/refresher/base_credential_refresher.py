@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import abc
-from typing import Optional
 
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_schemes import AuthScheme
@@ -46,7 +45,7 @@ class BaseCredentialRefresher(abc.ABC):
   async def is_refresh_needed(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> bool:
     """Checks if a credential needs to be refreshed.
 
@@ -63,7 +62,7 @@ class BaseCredentialRefresher(abc.ABC):
   async def refresh(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> AuthCredential:
     """Refreshes a credential if needed.
 

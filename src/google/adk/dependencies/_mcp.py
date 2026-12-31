@@ -57,6 +57,7 @@ from mcp.server.session import ServerSession as ServerSession
 from mcp.shared._httpx_utils import create_mcp_http_client as create_mcp_http_client
 from mcp.types import ListResourcesResult as ListResourcesResult
 from mcp.types import ListToolsResult as ListToolsResult
+from mcp.types import PaginatedRequestParams as PaginatedRequestParams
 from mcp.types import Tool as Tool
 
 # A type checker takes the 2.x names only: following the 1.x fallback too would
@@ -114,6 +115,7 @@ __all__ = [
     "ListToolsResult",
     "McpError",
     "MessageHandlerFnT",
+    "PaginatedRequestParams",
     "SamplingCapability",
     "SamplingFnT",
     "ServerSession",

@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import logging
 from typing import Callable
-from typing import Dict
-from typing import List
 
 import httpx
 from typing_extensions import override
@@ -27,6 +25,7 @@ from ...auth.auth_credential import ServiceAccount
 from ...auth.auth_schemes import OpenIdConnectWithConfig
 from ...tools.base_toolset import BaseToolset
 from ...tools.base_toolset import ToolPredicate
+from ...utils import _mtls_utils
 from ...utils._mtls_utils import MtlsClientCerts
 from ...utils._mtls_utils import use_client_cert_effective
 from ..openapi_tool import OpenAPIToolset
@@ -63,12 +62,12 @@ class GoogleApiToolset(BaseToolset):
       api_version: str,
       client_id: str | None = None,
       client_secret: str | None = None,
-      tool_filter: ToolPredicate | List[str] | None = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
       service_account: ServiceAccount | None = None,
       tool_name_prefix: str | None = None,
       *,
-      additional_headers: Dict[str, str] | None = None,
-      additional_scopes: List[str] | None = None,
+      additional_headers: dict[str, str] | None = None,
+      additional_scopes: list[str] | None = None,
       discovery_url: str | None = None,
   ):
     super().__init__(tool_filter=tool_filter, tool_name_prefix=tool_name_prefix)
@@ -83,9 +82,16 @@ class GoogleApiToolset(BaseToolset):
 
     self._httpx_client_factory: Callable[[], httpx.AsyncClient] | None = None
     self._mtls_certs: MtlsClientCerts | None = None
-    use_client_cert = use_client_cert_effective()
 
-    if use_client_cert:
+    if (
+        not _mtls_utils.has_default_client_cert_loader()
+        and use_client_cert_effective()
+    ):
+      # RestApiTool._request() reloads the default client cert for
+      # *.googleapis.com URLs via client_cert_httpx_kwargs(), which requires
+      # mtls.load_default_client_cert (added in google-auth 2.56.0). Keep the
+      # startup file snapshot only for older google-auth releases so they do
+      # not silently fall back to plain TLS.
       self._mtls_certs = MtlsClientCerts()
       cert_path, key_path, passphrase = self._mtls_certs.get_certs()
       if cert_path and key_path:
@@ -106,7 +112,7 @@ class GoogleApiToolset(BaseToolset):
   # override; widening it to BaseTool would change this public signature.
   async def get_tools(  # type: ignore[override]
       self, readonly_context: ReadonlyContext | None = None
-  ) -> List[GoogleApiTool]:
+  ) -> list[GoogleApiTool]:
     """Get all tools in the toolset."""
     return [
         GoogleApiTool(
@@ -120,7 +126,7 @@ class GoogleApiToolset(BaseToolset):
         if self._is_tool_selected(tool, readonly_context)
     ]
 
-  def set_tool_filter(self, tool_filter: ToolPredicate | List[str]) -> None:
+  def set_tool_filter(self, tool_filter: ToolPredicate | list[str]) -> None:
     self.tool_filter = tool_filter
 
   def _load_toolset_with_oidc_auth(self) -> OpenAPIToolset:

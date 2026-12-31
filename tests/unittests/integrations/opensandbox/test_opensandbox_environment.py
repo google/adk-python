@@ -621,3 +621,34 @@ async def test_initialize_explains_missing_optional_dependency():
   with mock.patch.dict("sys.modules", {"opensandbox": None}):
     with pytest.raises(ImportError, match=r"google-adk\[opensandbox\]"):
       await env.initialize()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../../etc/passwd",
+        "/workspace/../../etc/passwd",
+        "//workspace/../../etc/passwd",
+    ],
+)
+async def test_read_file_rejects_path_escape(create_patch, sandbox, path):
+  """Model-supplied '..' paths cannot resolve outside the sandbox workspace."""
+  env = OpenSandboxEnvironment()
+  await env.initialize()
+
+  with pytest.raises(ValueError, match="escapes working directory"):
+    await env.read_file(path)
+
+  sandbox.files.read_bytes.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_read_file_normalizes_relative_path(create_patch, sandbox):
+  sandbox.files.read_bytes.return_value = b"x"
+  env = OpenSandboxEnvironment()
+  await env.initialize()
+
+  await env.read_file("sub/../notes.txt")
+
+  sandbox.files.read_bytes.assert_awaited_once_with("/workspace/notes.txt")

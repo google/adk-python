@@ -15,9 +15,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from typing import ClassVar
-from typing import Optional
 
 from google.genai import types as genai_types
 from pydantic import ValidationError
@@ -27,8 +27,10 @@ from ...models.base_llm import BaseLlm
 from ...models.llm_request import LlmRequest
 from ...models.llm_response import LlmResponse
 from ...models.registry import LLMRegistry
-from ...utils.context_utils import Aclosing
+from .._judge_model_utils import coerce_criterion as _coerce_criterion
+from .._judge_model_utils import get_judge_model_name as _get_judge_model_name
 from .._retry_options_utils import add_default_retry_options_if_not_present
+from .._retry_options_utils import generate_content_with_timeout_retry
 from ..eval_case import ConversationScenario
 from ..eval_case import Invocation
 from ..eval_metrics import EvalMetric
@@ -44,6 +46,8 @@ from ..llm_as_judge_utils import get_eval_status
 from ..llm_as_judge_utils import get_text_from_content
 from ..llm_as_judge_utils import Label
 from .per_turn_user_simulator_quality_prompts import get_per_turn_user_simulator_quality_prompt
+
+logger = logging.getLogger("google_adk." + __name__)
 
 
 def _parse_llm_response(response: str) -> Label:
@@ -80,20 +84,37 @@ def _parse_llm_response(response: str) -> Label:
     return Label.NOT_FOUND
 
 
+def _get_non_thought_text(content: genai_types.Content | None) -> str | None:
+  """Returns joined non-thought text, or None if no such part exists."""
+  # Keep explicit Part(text="") as ""; treat audio-only/thought-only as None.
+  if (
+      not content
+      or not content.parts
+      or not any(
+          part.text is not None and not part.thought for part in content.parts
+      )
+  ):
+    return None
+  return get_text_from_content(content)
+
+
 def _format_conversation_history(invocations: list[Invocation]) -> str:
   conversation_history = []
   for invocation in invocations:
-    if invocation.user_content is not None and invocation.user_content.parts:
-      conversation_history.append(
-          f"user: {get_text_from_content(invocation.user_content)}"
-      )
+    user_text = _get_non_thought_text(invocation.user_content)
+    if user_text is not None:
+      conversation_history.append(f"user: {user_text}")
 
     final_response = invocation.final_response
-    if final_response is not None:
-      conversation_history.append(
-          f"{final_response.role}: {get_text_from_content(final_response)}"
-      )
+    final_response_text = _get_non_thought_text(final_response)
+    if final_response is not None and final_response_text is not None:
+      role = final_response.role or "model"
+      conversation_history.append(f"{role}: {final_response_text}")
   return "\n\n".join(conversation_history)
+
+
+def _is_unevaluated(result: PerInvocationResult) -> bool:
+  return result.score is None or result.eval_status == EvalStatus.NOT_EVALUATED
 
 
 def _get_stop_signal_invocation(stop_signal: str) -> Invocation:
@@ -118,8 +139,9 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     appropriately.
   This evaluator uses an LLM to verify all turns except the first one. It
   aggregates repeated invocation samples by taking majority vote. The overall
-  score is the fraction of turns of the conversation before the verifier
-  detects an issue with the user simulator.
+  score is the fraction of evaluated turns that passed. Unevaluated turns are
+  excluded, and if no turns are evaluated or all judge checks are unevaluated
+  while the first turn did not fail, the overall status is `NOT_EVALUATED`.
   """
 
   criterion_type: ClassVar[type[LlmBackedUserSimulatorCriterion]] = (
@@ -154,9 +176,7 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
       if self._eval_metric.criterion is None:
         raise expected_criterion_type_error
 
-      return self.criterion_type.model_validate(
-          self._eval_metric.criterion.model_dump()
-      )
+      return _coerce_criterion(self._eval_metric.criterion, self.criterion_type)
     except ValidationError as e:
       raise expected_criterion_type_error from e
 
@@ -164,8 +184,8 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
   async def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     del expected_invocations  # not used by this metric.
     if conversation_scenario is None:
@@ -200,24 +220,54 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     results.extend(gathered_results[:-1])
     stop_signal_evaluation = gathered_results[-1]
 
+    final_turn_has_text = (
+        _get_non_thought_text(actual_invocations[-1].user_content) is not None
+    )
     # If the conversation did not end correctly, indicate so by marking the
     # last user turn as failed.
     if stop_signal_evaluation.eval_status == EvalStatus.FAILED:
       results[-1] = stop_signal_evaluation
+    elif final_turn_has_text and _is_unevaluated(stop_signal_evaluation):
+      logger.warning(
+          "Stop-signal evaluation for metric `%s` could not be evaluated"
+          " and was skipped.",
+          self._eval_metric.metric_name,
+      )
+
+    # Prevent a complete judge outage from silently reporting 1.0 PASSED based
+    # solely on the deterministic turn-0 starting-prompt check (including in
+    # AgentEvaluator, which averages scored per_invocation_results directly).
+    any_judge_turn_has_text = final_turn_has_text or any(
+        _get_non_thought_text(inv.user_content) is not None
+        for inv in actual_invocations[1:]
+    )
+    if (
+        any_judge_turn_has_text
+        and all(
+            _is_unevaluated(judge_result) for judge_result in gathered_results
+        )
+        and results[0].eval_status != EvalStatus.FAILED
+    ):
+      results[0] = PerInvocationResult(
+          actual_invocation=results[0].actual_invocation,
+          eval_status=EvalStatus.NOT_EVALUATED,
+      )
 
     return self._aggregate_conversation_results(results)
 
   def _setup_llm(self) -> BaseLlm:
-    model_id = self._llm_options.judge_model
+    judge_model = self._llm_options.judge_model
+    if isinstance(judge_model, BaseLlm):
+      return judge_model
     llm_registry = LLMRegistry()
-    llm_class = llm_registry.resolve(model_id)
-    return llm_class(model=model_id)
+    llm_class = llm_registry.resolve(judge_model)
+    return llm_class(model=judge_model)
 
   def _format_llm_prompt(
       self,
       invocation: Invocation,
       conversation_scenario: ConversationScenario,
-      previous_invocations: Optional[list[Invocation]],
+      previous_invocations: list[Invocation] | None,
   ) -> str:
     if previous_invocations is None:
       raise ValueError(
@@ -279,18 +329,33 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
   def _aggregate_conversation_results(
       self, per_invocation_results: list[PerInvocationResult]
   ) -> EvaluationResult:
-    """Computes the fraction of results that resulted in a pass status."""
+    """Returns the pass fraction over evaluated turns only."""
     num_valid = 0.0
     num_evaluated = 0
+    num_skipped = 0
     for result in per_invocation_results:
+      if _is_unevaluated(result):
+        num_skipped += 1
+        continue
+
       if result.eval_status == EvalStatus.PASSED and result.score is not None:
         num_valid += result.score
 
       num_evaluated += 1
 
-    # If no invocation was evaluated, we mark the score as None.
+    if num_skipped:
+      logger.warning(
+          "Skipped %d of %d unevaluated user turns for metric `%s`.",
+          num_skipped,
+          len(per_invocation_results),
+          self._eval_metric.metric_name,
+      )
+
+    # If no invocation was evaluated, leave overall_score as None.
     if num_evaluated == 0:
       return EvaluationResult(
+          overall_score=None,
+          overall_eval_status=EvalStatus.NOT_EVALUATED,
           per_invocation_results=per_invocation_results,
       )
 
@@ -308,13 +373,7 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
       first_invocation: Invocation,
       conversation_scenario: ConversationScenario,
   ) -> PerInvocationResult:
-    if first_invocation.user_content is None:
-      return PerInvocationResult(
-          actual_invocation=first_invocation,
-          eval_status=EvalStatus.NOT_EVALUATED,
-      )
-
-    user_text = get_text_from_content(first_invocation.user_content)
+    user_text = _get_non_thought_text(first_invocation.user_content)
     if user_text is None:
       return PerInvocationResult(
           actual_invocation=first_invocation,
@@ -337,6 +396,11 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
       conversation_scenario: ConversationScenario,
       semaphore: asyncio.Semaphore | None = None,
   ) -> PerInvocationResult:
+    if _get_non_thought_text(invocation_at_step.user_content) is None:
+      return PerInvocationResult(
+          actual_invocation=invocation_at_step,
+          eval_status=EvalStatus.NOT_EVALUATED,
+      )
 
     auto_rater_prompt = self._format_llm_prompt(
         invocation=invocation_at_step,
@@ -345,7 +409,7 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     )
 
     llm_request = LlmRequest(
-        model=self._llm_options.judge_model,
+        model=_get_judge_model_name(self._llm_options.judge_model),
         contents=[
             genai_types.Content(
                 parts=[genai_types.Part(text=auto_rater_prompt)],
@@ -390,16 +454,26 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
       conversation_scenario: ConversationScenario,
       semaphore: asyncio.Semaphore | None = None,
   ) -> PerInvocationResult:
+    stop_signal_invocation = _get_stop_signal_invocation(self._stop_signal)
+    if (
+        not invocation_history
+        or _get_non_thought_text(invocation_history[-1].user_content) is None
+    ):
+      return PerInvocationResult(
+          actual_invocation=stop_signal_invocation,
+          eval_status=EvalStatus.NOT_EVALUATED,
+      )
     return await self._evaluate_intermediate_turn(
-        invocation_at_step=_get_stop_signal_invocation(self._stop_signal),
+        invocation_at_step=stop_signal_invocation,
         invocation_history=invocation_history,
         conversation_scenario=conversation_scenario,
         semaphore=semaphore,
     )
 
   async def _sample_llm(self, llm_request: LlmRequest) -> AutoRaterScore:
-    async with Aclosing(self._llm.generate_content_async(llm_request)) as agen:
-      async for llm_response in agen:
-        # Non-streaming call, so there is only one response content.
-        return self._convert_llm_response_to_score(llm_response)
-    return AutoRaterScore()
+    llm_response = await generate_content_with_timeout_retry(
+        model=self._llm, llm_request=llm_request
+    )
+    if llm_response is None:
+      return AutoRaterScore()
+    return self._convert_llm_response_to_score(llm_response)

@@ -47,7 +47,8 @@ class BaseClassifier(BaseModel, abc.ABC):
   Unlike a ``BaseLlm``, a classifier does not generate text, stream, or call
   tools. It takes an input and a set of :class:`Choice`, :class:`Binary` and
   :class:`Score` questions, and returns a distribution over the possible
-  answers to each. Dedicated decision models implement it directly;
+  answers to each. Dedicated decision models such as
+  :class:`GeminiDecisionsClassifier` implement it directly;
   :class:`LlmClassifier` implements it on top of any ``BaseLlm``.
 
   Classifiers are stateless. Context from earlier turns has to be included in

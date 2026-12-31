@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import collections
 import logging
 from typing import Any
 from typing import Awaitable
@@ -50,6 +51,53 @@ def _is_session_scoped_key(key: str) -> bool:
   return not key.startswith(_NON_SESSION_STATE_PREFIXES)
 
 
+def _state_values_equal(current: Any, target: Any) -> bool:
+  """Compares state values, requiring the same Python type at every level.
+
+  Plain equality treats `True == 1`, `False == 0` and `1 == 1.0` as equal, so
+  a value whose type changed after the rewind point would look unchanged and
+  the rewind would leave the newer type in place. Dict keys and values, set
+  elements and list, tuple and `OrderedDict` items are compared with the same
+  rule so a type change nested inside a container is detected too.
+  `OrderedDict` items are compared in order. Other subclasses keep their own
+  `==`.
+
+  Args:
+    current: The value in the session's current state.
+    target: The value recorded at the rewind point.
+
+  Returns:
+    Whether both values have the same type and equal contents.
+  """
+  if current is target:
+    return True
+  if type(current) is not type(target):
+    return False
+  if type(current) is collections.OrderedDict:
+    return _state_values_equal(list(current.items()), list(target.items()))
+  if type(current) in (dict, set, frozenset):
+    if len(current) != len(target):
+      return False
+    # Lookups match keys by `==` alone, so pair each key with the equal key
+    # stored in `target` and compare their types too.
+    target_keys = {key: key for key in target}
+    for key in current:
+      if key not in target_keys or not _state_values_equal(
+          key, target_keys[key]
+      ):
+        return False
+      if type(current) is dict and not _state_values_equal(
+          current[key], target[key]
+      ):
+        return False
+    return True
+  if type(current) in (list, tuple):
+    return len(current) == len(target) and all(
+        _state_values_equal(a, b) for a, b in zip(current, target)
+    )
+  return bool(current == target)
+
+
 async def compute_state_delta_for_rewind(
     session: Session, rewind_event_index: int
 ) -> dict[str, Any]:
@@ -64,8 +112,8 @@ async def compute_state_delta_for_rewind(
 
   Returns:
     A state delta that restores keys from `state_at_rewind_point` that differ
-    from `session.state` and sets keys written only at or after the rewind point
-    to None.
+    from `session.state`, including by Python type, and sets keys written only
+    at or after the rewind point to None.
   """
   state_at_rewind_point: dict[str, Any] = {}
   for event in session.events[:rewind_event_index]:
@@ -82,7 +130,9 @@ async def compute_state_delta_for_rewind(
 
   # 1. Add/update keys in rewind_state_delta to match state_at_rewind_point.
   for key, value_at_rewind in state_at_rewind_point.items():
-    if key not in current_state or current_state[key] != value_at_rewind:
+    if key not in current_state or not _state_values_equal(
+        current_state[key], value_at_rewind
+    ):
       rewind_state_delta[key] = value_at_rewind
 
   # 2. Clear session-scoped keys that an undone event wrote and that had no
@@ -138,6 +188,7 @@ async def compute_artifact_delta_for_rewind(
       raise InputValidationError("app_name must not be empty.")
 
     artifact: types.Part
+    custom_metadata: dict[str, Any] | None = None
     if vt is None:
       # Artifact did not exist at rewind point. Mark it as inaccessible.
       artifact = artifact_util._new_rewind_tombstone()
@@ -162,12 +213,29 @@ async def compute_artifact_delta_for_rewind(
         artifact = artifact_util._new_rewind_tombstone()
       else:
         artifact = loaded_artifact
+        # load_artifact returns only the payload; the version's custom metadata
+        # has to be read separately so the restored version keeps it.
+        try:
+          artifact_version = await artifact_service.get_artifact_version(
+              app_name=effective_app_name,
+              user_id=session.user_id,
+              session_id=session.id,
+              filename=filename,
+              version=vt,
+          )
+        except NotImplementedError:
+          # The service does not expose version metadata; restore the data
+          # alone.
+          artifact_version = None
+        if artifact_version is not None:
+          custom_metadata = artifact_version.custom_metadata or None
     rewind_artifact_delta[filename] = await artifact_service.save_artifact(
         app_name=effective_app_name,
         user_id=session.user_id,
         session_id=session.id,
         filename=filename,
         artifact=artifact,
+        custom_metadata=custom_metadata,
     )
 
   return rewind_artifact_delta

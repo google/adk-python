@@ -19,10 +19,10 @@ from google.adk import Workflow
 from google.adk.labs.classifiers import Binary
 from google.adk.labs.classifiers import Choice
 from google.adk.labs.classifiers import ClassifierNode
-from google.adk.labs.classifiers import LlmClassifier
+from google.adk.labs.classifiers import GeminiDecisionsClassifier
 
-# Any BaseClassifier works here, such as a dedicated decision model.
-classifier = LlmClassifier(model="gemini-3.5-flash")
+# Any BaseClassifier works here, such as LlmClassifier.
+classifier = GeminiDecisionsClassifier()
 
 
 def process_input(node_input: str):

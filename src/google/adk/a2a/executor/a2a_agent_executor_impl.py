@@ -30,11 +30,14 @@ from a2a.types import TaskStatusUpdateEvent
 from typing_extensions import override
 
 from .. import _compat
+from ...agents.llm.task._finish_task_tool import without_nested_finish_task
 from ...events.event import Event
 from ...runners import Runner
 from ...sessions import base_session_service
 from ...utils._error_reporting import report_error
 from ..agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
+from ..converters._file_uri_policy import DisallowedFileUriError
+from ..converters._user_parts import DisallowedUserPartError
 from ..converters.from_adk_event import create_error_status_event
 from ..converters.long_running_functions import handle_user_input
 from ..converters.long_running_functions import LongRunningFunctions
@@ -82,6 +85,43 @@ class _A2aAgentExecutor(AgentExecutor):
     """Cancel the execution."""
     await self._active_tasks.cancel(context, event_queue)
 
+  async def _publish_failure(
+      self,
+      task_id: str,
+      context_id: str,
+      event_queue: EventQueue,
+      error: Exception,
+  ) -> None:
+    # The peer that sent this request is not trusted with the exception text:
+    # it names absolute paths, installed modules and echoed payloads. The
+    # traceback is logged here, the peer gets the correlation id for it.
+    failure_text = report_error(
+        logger,
+        error,
+        summary='Agent execution failed.',
+        log_message='Error handling A2A request',
+    )
+    try:
+      await event_queue.enqueue_event(
+          _compat.make_task_status_update_event(
+              task_id=task_id,
+              context_id=context_id,
+              status=_compat.make_task_status(
+                  _compat.TS_FAILED,
+                  message=Message(
+                      message_id=str(uuid.uuid4()),
+                      role=_compat.ROLE_AGENT,
+                      parts=[_compat.make_text_part(failure_text)],
+                  ),
+              ),
+              final=True,
+          )
+      )
+    except Exception as enqueue_error:
+      logger.error(
+          'Failed to publish failure event: %s', enqueue_error, exc_info=True
+      )
+
   @override
   async def execute(
       self,
@@ -104,13 +144,17 @@ class _A2aAgentExecutor(AgentExecutor):
     )
     message, task_id, context_id = _require_request_context(context)
 
+    try:
+      run_request = self._config._convert_request(context)
+    except (DisallowedFileUriError, DisallowedUserPartError) as e:
+      raise _compat.make_invalid_params_error(str(e)) from e
+    except Exception as e:
+      await self._publish_failure(task_id, context_id, event_queue, e)
+      return
+
     runner = await self._resolve_runner()
     active_run = self._active_tasks.start(task_id, event_queue)
     try:
-      run_request = self._config.request_converter(
-          context,
-          self._config.a2a_part_converter,
-      )
       session_id = await self._resolve_session(run_request, runner)
 
       executor_context = ExecutorContext(
@@ -162,36 +206,7 @@ class _A2aAgentExecutor(AgentExecutor):
           run_request,
       )
     except Exception as e:
-      # The peer that sent this request is not trusted with the exception text:
-      # it names absolute paths, installed modules and echoed payloads. The
-      # traceback is logged here, the peer gets the correlation id for it.
-      failure_text = report_error(
-          logger,
-          e,
-          summary='Agent execution failed.',
-          log_message='Error handling A2A request',
-      )
-      # Publish failure event
-      try:
-        await event_queue.enqueue_event(
-            _compat.make_task_status_update_event(
-                task_id=task_id,
-                context_id=context_id,
-                status=_compat.make_task_status(
-                    _compat.TS_FAILED,
-                    message=Message(
-                        message_id=str(uuid.uuid4()),
-                        role=_compat.ROLE_AGENT,
-                        parts=[_compat.make_text_part(failure_text)],
-                    ),
-                ),
-                final=True,
-            )
-        )
-      except Exception as enqueue_error:
-        logger.error(
-            'Failed to publish failure event: %s', enqueue_error, exc_info=True
-        )
+      await self._publish_failure(task_id, context_id, event_queue, e)
     finally:
       self._active_tasks.finish(active_run)
 
@@ -217,7 +232,12 @@ class _A2aAgentExecutor(AgentExecutor):
 
     async def _on_event(adk_event: Event) -> None:
       nonlocal canceled_event
-      if adk_event and _is_abort_adk_event(adk_event):
+      # A nested finish_task is not this task. Other parts in the event stay.
+      forwarded = without_nested_finish_task(adk_event)
+      if forwarded is None:
+        return
+      adk_event = forwarded
+      if _is_abort_adk_event(adk_event):
         canceled_event = create_error_status_event(
             adk_event, task_id, context_id
         )

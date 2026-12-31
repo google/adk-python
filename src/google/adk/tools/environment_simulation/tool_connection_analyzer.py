@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import List
 
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.registry import LLMRegistry
@@ -87,7 +86,7 @@ class ToolConnectionAnalyzer:
     llm_class = llm_registry.resolve(self._llm_name)
     self._llm = llm_class(model=self._llm_name)
 
-  async def analyze(self, tools: List[BaseTool]) -> ToolConnectionMap:
+  async def analyze(self, tools: list[BaseTool]) -> ToolConnectionMap:
     """
     Analyzes a list of tools and returns a map of their connections.
     """

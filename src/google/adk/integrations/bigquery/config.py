@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from enum import Enum
 import re
-from typing import Optional
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -64,7 +63,7 @@ class BigQueryToolConfig(BaseModel):
   change in future versions.
   """
 
-  maximum_bytes_billed: Optional[int] = None
+  maximum_bytes_billed: int | None = None
   """Maximum number of bytes to bill for a query.
 
   In BigQuery on-demand pricing, charges are rounded up to the nearest MB, with
@@ -78,7 +77,7 @@ class BigQueryToolConfig(BaseModel):
   By default, the query result will be limited to 50 rows.
   """
 
-  application_name: Optional[str] = None
+  application_name: str | None = None
   """Name of the application using the BigQuery tools.
 
   By default, no particular application name will be set in the BigQuery
@@ -92,14 +91,14 @@ class BigQueryToolConfig(BaseModel):
   not be used for security-sensitive decisions.
   """
 
-  compute_project_id: Optional[str] = None
+  compute_project_id: str | None = None
   """GCP project ID to use for the BigQuery compute operations.
 
   This can be set as a guardrail to ensure that the tools perform the compute
   operations (such as query execution) in a specific project.
   """
 
-  default_project_id: Optional[str] = None
+  default_project_id: str | None = None
   """GCP project ID the tools should use when the model does not name one.
 
   Set this when the agent always works in one project. The `project_id`
@@ -112,7 +111,7 @@ class BigQueryToolConfig(BaseModel):
   unset to keep the data project up to the model.
   """
 
-  default_dataset_id: Optional[str] = None
+  default_dataset_id: str | None = None
   """BigQuery dataset ID the tools should use when the model does not name one.
 
   Set this when the agent always works in one dataset. The `dataset_id`
@@ -125,7 +124,7 @@ class BigQueryToolConfig(BaseModel):
   the SQL text instead.
   """
 
-  location: Optional[str] = None
+  location: str | None = None
   """BigQuery location to use for the data and compute.
 
   This can be set if the BigQuery tools are expected to process data in a
@@ -134,7 +133,7 @@ class BigQueryToolConfig(BaseModel):
   locations, see https://cloud.google.com/bigquery/docs/locations.
   """
 
-  job_labels: Optional[dict[str, str]] = None
+  job_labels: dict[str, str] | None = None
   """Labels to apply to BigQuery jobs for tracking and monitoring.
 
   These labels will be added to all BigQuery jobs executed by the tools.
@@ -149,7 +148,7 @@ class BigQueryToolConfig(BaseModel):
   "adk-bigquery-" are reserved for internal usage.
   """
 
-  kms_key_name: Optional[str] = None
+  kms_key_name: str | None = None
   """Cloud KMS key to encrypt query results with (CMEK).
 
   Set this when an organization policy such as
@@ -172,7 +171,7 @@ class BigQueryToolConfig(BaseModel):
 
   @field_validator('maximum_bytes_billed')
   @classmethod
-  def validate_maximum_bytes_billed(cls, v: Optional[int]) -> Optional[int]:
+  def validate_maximum_bytes_billed(cls, v: int | None) -> int | None:
     """Validate the maximum bytes billed."""
     if v and v < 10_485_760:
       raise ValueError(
@@ -185,7 +184,7 @@ class BigQueryToolConfig(BaseModel):
 
   @field_validator('application_name')
   @classmethod
-  def validate_application_name(cls, v: Optional[str]) -> Optional[str]:
+  def validate_application_name(cls, v: str | None) -> str | None:
     """Validate the application name."""
     if v and ' ' in v:
       raise ValueError('Application name should not contain spaces.')
@@ -193,7 +192,7 @@ class BigQueryToolConfig(BaseModel):
 
   @field_validator('kms_key_name')
   @classmethod
-  def validate_kms_key_name(cls, v: Optional[str]) -> Optional[str]:
+  def validate_kms_key_name(cls, v: str | None) -> str | None:
     """Validate the Cloud KMS key resource name."""
     if v is not None and not re.fullmatch(
         r'projects/[^/]+/locations/[^/]+/keyRings/[^/]+/cryptoKeys/[^/]+', v
@@ -208,8 +207,8 @@ class BigQueryToolConfig(BaseModel):
   @field_validator('job_labels')
   @classmethod
   def validate_job_labels(
-      cls, v: Optional[dict[str, str]]
-  ) -> Optional[dict[str, str]]:
+      cls, v: dict[str, str] | None
+  ) -> dict[str, str] | None:
     """Validate the job labels."""
     if v is not None:
       if len(v) > 20:

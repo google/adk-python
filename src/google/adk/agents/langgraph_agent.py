@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from typing import Any
 from typing import AsyncGenerator
 
@@ -28,7 +27,9 @@ from langgraph.graph.state import CompiledStateGraph
 from pydantic import ConfigDict
 from typing_extensions import override
 
+from ..events._rewind_events import get_active_events
 from ..events.event import Event
+from ..sessions._session_util import derive_scoped_session_id
 from .base_agent import BaseAgent
 from .invocation_context import InvocationContext
 
@@ -53,11 +54,7 @@ def _get_thread_id(app_name: str, user_id: str, session_id: str) -> str:
   Returns:
     a deterministic thread id for the session
   """
-  key = '|'.join(
-      f'{len(component)}:{component}'
-      for component in (app_name, user_id, session_id)
-  )
-  return hashlib.sha256(key.encode('utf-8')).hexdigest()
+  return derive_scoped_session_id(app_name, user_id, session_id)
 
 
 def _get_last_human_messages(
@@ -93,6 +90,12 @@ class LangGraphAgent(BaseAgent):
   (app name, user id) pair. Checkpoints written by earlier releases, which
   keyed the thread on the session id alone, are not reused: with a persistent
   checkpointer the first turn after upgrading resumes from empty graph state.
+
+  Events undone by a session rewind are left out of the messages sent to the
+  graph. Without a checkpointer that drops the rewound turns entirely. With
+  one, ``self.graph.checkpointer`` still holds the messages of rewound turns,
+  since a rewind does not change checkpointer state, so the graph keeps
+  seeing them.
   """
 
   model_config = ConfigDict(
@@ -136,7 +139,7 @@ class LangGraphAgent(BaseAgent):
         else []
     )
     # Add events to messages (evaluating the memory used; parent agent vs checkpointer)
-    messages += self._get_messages(ctx.session.events)
+    messages += self._get_messages(get_active_events(ctx.session.events))
 
     # Use the Runnable
     final_state = await self.graph.ainvoke({'messages': messages}, config)

@@ -63,8 +63,8 @@ def create_tool_gate_callback(
   call is blocked, or held until the user confirms it.
 
   Args:
-    classifier: Any `BaseClassifier`, such as `LlmClassifier` or a dedicated
-      decision model.
+    classifier: Any `BaseClassifier`, such as `GeminiDecisionsClassifier` or
+      `LlmClassifier`.
     instructions: The yes/no question to ask about each call, where yes means
       the call is risky.
     criteria: Optionally, a description of what counts as risky.

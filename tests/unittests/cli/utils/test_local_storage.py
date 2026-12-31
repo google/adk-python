@@ -402,3 +402,11 @@ async def test_per_agent_artifact_service_rejects_reserved_app_name(
 
   assert not (tmp_path / "__internal").exists()
   assert not (tmp_path / ".adk").exists()
+
+
+def test_create_local_session_service_defaults_to_shared_sqlite(
+    tmp_path: Path,
+) -> None:
+  service = create_local_session_service(base_dir=tmp_path)
+
+  assert isinstance(service, SqliteSessionService)
