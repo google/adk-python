@@ -200,6 +200,26 @@ class TestStateDeltaSerialization:
 
     assert not caplog.records
 
+  def test_frozenset_non_utf8_bytes_are_base64_encoded(self, caplog):
+    """frozenset values containing non-UTF-8 bytes serialize without error."""
+    actions = EventActions(
+        state_delta={
+            'fs': frozenset({b'\xff'}),
+            'nested': [frozenset({b'\x89PNG\r\n\x1a\n'})],
+        },
+        agent_state={'fs': frozenset({b'\xff'})},
+    )
+
+    with caplog.at_level(logging.WARNING):
+      dumped = actions.model_dump(mode='json')
+
+    assert dumped['state_delta'] == {
+        'fs': ['/w=='],
+        'nested': [['iVBORw0KGgo=']],
+    }
+    assert dumped['agent_state'] == {'fs': ['/w==']}
+    assert not caplog.records
+
   def test_exclude_is_respected_in_fallback_path(self):
     # Even when sanitization is required (callable present), caller `exclude`
     # directives must still be applied to the fallback output.

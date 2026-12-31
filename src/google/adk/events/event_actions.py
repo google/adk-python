@@ -95,7 +95,7 @@ def _coerce_non_utf8_bytes(obj: Any) -> Any:
     return [_coerce_non_utf8_bytes(v) for v in obj]
   if isinstance(obj, tuple):
     return tuple(_coerce_non_utf8_bytes(v) for v in obj)
-  if isinstance(obj, set):
+  if isinstance(obj, (set, frozenset)):
     return [_coerce_non_utf8_bytes(v) for v in obj]
   return obj
 
