@@ -30,6 +30,7 @@ from __future__ import annotations
 import abc
 import asyncio
 from collections.abc import Mapping
+import statistics
 from typing import Any
 from typing import ClassVar
 from typing import Literal
@@ -508,7 +509,7 @@ class ToolArgsMatcher(BaseModel):
         result.matched for result in per_arg.values()
     )
     if per_arg:
-      score = sum(result.score for result in per_arg.values()) / len(per_arg)
+      score = statistics.mean(result.score for result in per_arg.values())
     elif not expected:
       score = 1.0
     else:

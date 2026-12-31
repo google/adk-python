@@ -19,6 +19,7 @@ from collections.abc import Sequence
 import logging
 import math
 import os
+import statistics
 
 from google.genai import types as genai_types
 import pandas as pd
@@ -261,8 +262,7 @@ class _SingleTurnVertexAiEvalFacade(_VertexAiEvalFacade):
         else expected_invocations
     )
 
-    total_score = 0.0
-    num_invocations = 0
+    scores = []
     per_invocation_results = []
     for actual, expected in zip(
         actual_invocations, resolved_expected, strict=True
@@ -297,13 +297,10 @@ class _SingleTurnVertexAiEvalFacade(_VertexAiEvalFacade):
       )
 
       if score is not None:
-        total_score += score
-        num_invocations += 1
+        scores.append(score)
 
     if per_invocation_results:
-      overall_score = (
-          total_score / num_invocations if num_invocations > 0 else None
-      )
+      overall_score = statistics.mean(scores) if scores else None
       return EvaluationResult(
           overall_score=overall_score,
           overall_eval_status=self._get_eval_status(overall_score),
