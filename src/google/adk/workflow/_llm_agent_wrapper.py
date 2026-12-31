@@ -512,8 +512,13 @@ def process_llm_agent_output(
     agent: LlmAgent, ctx: Context, event: Event
 ) -> None:
   """Processes the output of LlmAgent run as a node."""
+  # A node with a pending interrupt (for example, a long-running tool whose
+  # initial response let the model speak before pausing) is not finished yet;
+  # its interim message must not be promoted to the node's output.
   if (
-      event.get_function_calls()
+      ctx.interrupt_ids
+      or event.get_function_calls()
+      or event.long_running_tool_ids
       or event.partial
       or not event.content
       or event.content.role != 'model'

@@ -3505,3 +3505,57 @@ async def test_resume_does_not_hold_rerun_a_later_join_consumed(
   assert questions == 1
   assert 'joined' in outputs
   assert join_inputs == [{'x': 'x', 'b': 'b2'}]
+
+
+@pytest.mark.asyncio
+async def test_request_input_then_ctx_output_raises_and_blocks_downstream(
+    request: pytest.FixtureRequest,
+) -> None:
+  """Setting ctx.output after yielding RequestInput raises and emits nothing."""
+  caught_error: list[ValueError] = []
+  output_after_attempt: list[Any] = []
+  downstream_ran = False
+
+  class _InterruptThenOutputNode(BaseNode):
+
+    @override
+    async def _run_impl(
+        self, *, ctx: Context, node_input: Any
+    ) -> AsyncGenerator[Any, None]:
+      yield RequestInput(interrupt_id='human_review', message='Please review')
+      try:
+        ctx.output = {'status': 'done'}
+      except ValueError as err:
+        caught_error.append(err)
+      output_after_attempt.append(ctx.output)
+
+  class _DownstreamNode(BaseNode):
+
+    @override
+    async def _run_impl(
+        self, *, ctx: Context, node_input: Any
+    ) -> AsyncGenerator[Any, None]:
+      nonlocal downstream_ran
+      downstream_ran = True
+      yield 'downstream_done'
+
+  review_node = _InterruptThenOutputNode(name='review')
+  downstream_node = _DownstreamNode(name='downstream')
+  wf = Workflow(
+      name='interrupt_then_output_wf',
+      edges=[(START, review_node), (review_node, downstream_node)],
+  )
+  app = App(
+      name=request.function.__name__,
+      root_agent=wf,
+      resumability_config=ResumabilityConfig(is_resumable=True),
+  )
+  runner = testing_utils.InMemoryRunner(app=app)
+
+  events = await runner.run_async(testing_utils.get_user_content('start'))
+
+  assert len(caught_error) == 1
+  assert 'mutually exclusive' in str(caught_error[0])
+  assert output_after_attempt == [None]
+  assert [e for e in events if e.output is not None] == []
+  assert not downstream_ran
