@@ -56,6 +56,58 @@ def _is_safe_registry_id(name: str) -> bool:
   return len(name) <= 256 and bool(_SAFE_REGISTRY_ID_PATTERN.fullmatch(name))
 
 
+# Revision ids in Agent Registry resource names may contain ASCII letters,
+# digits, and non-consecutive '.', '_', '-' separators.
+_SAFE_REVISION_ID_PATTERN = re.compile(r"[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*")
+
+
+def _validate_default_revision(
+    default_revision: Any,
+    *,
+    project_id: str,
+    location: str,
+    skill_name: str,
+) -> str:
+  """Validates that `default_revision` matches the expected skill revision path."""
+  if not isinstance(default_revision, str):
+    raise ValueError(
+        f"Invalid default revision {default_revision!r} for skill"
+        f" '{skill_name}': expected a resource name string."
+    )
+  expected_prefix = (
+      f"projects/{project_id}/locations/{location}/skills/"
+      f"{skill_name}/revisions/"
+  )
+  if not default_revision.startswith(expected_prefix):
+    raise ValueError(
+        f"Invalid default revision {default_revision!r} for skill"
+        f" '{skill_name}': expected format '{expected_prefix}<revision>'."
+    )
+  revision_id = default_revision[len(expected_prefix) :]
+  if (
+      not revision_id
+      or len(revision_id) > 256
+      or not _SAFE_REVISION_ID_PATTERN.fullmatch(revision_id)
+  ):
+    raise ValueError(
+        f"Invalid default revision {default_revision!r} for skill"
+        f" '{skill_name}': revision id must be a single safe path segment"
+        " of at most 256 characters."
+    )
+  return default_revision
+
+
+def _url_origin(url: httpx.URL) -> tuple[str, str, int | None]:
+  """Returns the normalized (scheme, host, port) origin tuple for a URL."""
+  port = url.port
+  if port is None:
+    if url.scheme == "https":
+      port = 443
+    elif url.scheme == "http":
+      port = 80
+  return (url.scheme, url.host, port)
+
+
 class _RegistryFrontmatter(models.Frontmatter):
   """Frontmatter variant that validates names using registry id rules."""
 
@@ -199,10 +251,10 @@ class GCPSkillRegistry(SkillRegistry):
 
   def _create_httpx_client(self) -> httpx.AsyncClient:
     """Creates a new httpx.AsyncClient with appropriate SSL/mTLS configuration."""
-    base_host = httpx.URL(self.base_url).host
+    base_origin = _url_origin(httpx.URL(self.base_url))
 
     async def _drop_cross_origin_goog_headers(request: httpx.Request) -> None:
-      if request.url.host != base_host:
+      if _url_origin(request.url) != base_origin:
         for header in list(request.headers):
           if header.lower().startswith("x-goog-"):
             del request.headers[header]
@@ -212,7 +264,7 @@ class GCPSkillRegistry(SkillRegistry):
     # drops the Authorization header on cross-origin redirects, but retains
     # custom headers like x-goog-user-project and x-goog-api-client. GCS
     # requires all x-goog-* headers on a signed request to match its signature,
-    # so we drop them when redirected off the base API host.
+    # so we drop them when redirected off the base API origin.
     event_hooks = {"request": [_drop_cross_origin_goog_headers]}
     if self._ssl_context is not None:
       return httpx.AsyncClient(
@@ -264,6 +316,12 @@ class GCPSkillRegistry(SkillRegistry):
       )
       if not default_revision:
         raise ValueError(f"Skill '{name}' does not contain default revision.")
+      default_revision = _validate_default_revision(
+          default_revision,
+          project_id=self.project_id,
+          location=self.location,
+          skill_name=name,
+      )
 
       # 2. Fetch the zipped filesystem via direct media download of default
       # revision
