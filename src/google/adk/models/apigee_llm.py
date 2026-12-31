@@ -36,6 +36,7 @@ import weakref
 from google.adk import version as adk_version
 from google.genai import types
 import httpx
+from pydantic_core import to_jsonable_python
 import tenacity
 from typing_extensions import override
 
@@ -493,6 +494,32 @@ def _without_malformed_tool_calls(
   if not names:
     return message, names
   return {**message, 'tool_calls': kept, 'function_call': None}, names
+
+
+def _serialize_json_payload(payload: Any) -> str:
+  """Serializes a tool payload to JSON, preserving non-ASCII characters.
+
+  Uses pydantic_core so values that bare json.dumps rejects (datetime, Decimal,
+  bytes, UUID, Pydantic models) serialize cleanly instead of raising TypeError.
+  Falls back to ASCII escaping if the payload contains lone surrogates that
+  UTF-8 cannot encode.
+  """
+  try:
+    jsonable = to_jsonable_python(
+        payload,
+        by_alias=False,
+        exclude_none=False,
+        bytes_mode='base64',
+        serialize_unknown=True,
+    )
+  except ValueError:
+    return json.dumps(payload, default=str)
+  text = json.dumps(jsonable, ensure_ascii=False)
+  try:
+    text.encode('utf-8')
+  except UnicodeEncodeError:
+    return json.dumps(jsonable)
+  return text
 
 
 def _function_response_media_content_parts(
@@ -1029,7 +1056,7 @@ class CompletionsHTTPClient:
         function_responses.append({
             'role': 'tool',
             'tool_call_id': part.function_response.id,
-            'content': json.dumps(part.function_response.response),
+            'content': _serialize_json_payload(part.function_response.response),
         })
         response_media_parts.extend(
             _function_response_media_content_parts(part.function_response)
@@ -1092,7 +1119,7 @@ class CompletionsHTTPClient:
           'function': {
               'name': function_name,
               'arguments': (
-                  json.dumps(part.function_call.args)
+                  _serialize_json_payload(part.function_call.args)
                   if part.function_call.args
                   else '{}'
               ),

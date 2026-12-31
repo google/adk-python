@@ -15,6 +15,9 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import decimal
+import json
 import os
 import time
 from typing import Any
@@ -22,6 +25,7 @@ from typing import AsyncGenerator
 from typing import cast
 from unittest import mock
 from unittest.mock import AsyncMock
+import uuid
 
 from google.adk import version
 from google.adk.features._feature_registry import FeatureName
@@ -38,6 +42,7 @@ from google.genai.types import Content
 from google.genai.types import Part
 import httpx
 from jsonschema import Draft202012Validator
+from pydantic import BaseModel
 import pytest
 
 BASE_MODEL_ID = 'gemini-2.5-flash'
@@ -1736,3 +1741,92 @@ async def _sent_tool_description(
     _ = [item async for item in client.generate_content_async(request, False)]
   _, call_kwargs = http_client.post.await_args
   return call_kwargs['json']['tools'][0]['function']['description']
+
+
+def test_content_conversion_serializes_non_json_function_response() -> None:
+  """Non-JSON-native values in tool responses serialize without TypeError."""
+
+  class Record(BaseModel):
+    label: str
+    optional: str | None = None
+
+  sample_id = uuid.UUID('12345678-1234-5678-1234-567812345678')
+  part = types.Part(
+      function_response=types.FunctionResponse(
+          id='call_1',
+          name='fetch_record',
+          response={
+              'when': datetime.datetime(2026, 12, 29, 10, 30, 0),
+              'amount': decimal.Decimal('12.50'),
+              'id': sample_id,
+              'raw': b'hi',
+              'record': Record(label='ok'),
+          },
+      )
+  )
+  client = CompletionsHTTPClient(base_url='http://test')
+  messages = client._content_to_messages(types.Content(role='user', parts=[part]))
+
+  assert len(messages) == 1
+  parsed = json.loads(messages[0]['content'])
+  assert parsed == {
+      'when': '2026-12-29T10:30:00',
+      'amount': '12.50',
+      'id': '12345678-1234-5678-1234-567812345678',
+      'raw': 'aGk=',
+      'record': {'label': 'ok', 'optional': None},
+  }
+
+
+def test_content_conversion_preserves_non_ascii_tool_payloads() -> None:
+  """Non-ASCII text in tool calls and responses stays unescaped."""
+  call_part = types.Part(
+      function_call=types.FunctionCall(
+          id='call_1',
+          name='search',
+          args={'query': '東京の天気', 'note': 'नमस्ते'},
+      )
+  )
+  response_part = types.Part(
+      function_response=types.FunctionResponse(
+          id='call_1',
+          name='search',
+          response={'city': '東京', 'greeting': 'नमस्ते', 'empty': None},
+      )
+  )
+  client = CompletionsHTTPClient(base_url='http://test')
+
+  assistant_msgs = client._content_to_messages(
+      types.Content(role='model', parts=[call_part])
+  )
+  tool_msgs = client._content_to_messages(
+      types.Content(role='user', parts=[response_part])
+  )
+
+  args_json = assistant_msgs[0]['tool_calls'][0]['function']['arguments']
+  assert '東京の天気' in args_json
+  assert 'नमस्ते' in args_json
+  assert '\\u' not in args_json
+
+  resp_json = tool_msgs[0]['content']
+  assert '東京' in resp_json
+  assert 'नमस्ते' in resp_json
+  assert '"empty": null' in resp_json
+  assert '\\u' not in resp_json
+
+
+def test_content_conversion_escapes_lone_surrogate_in_tool_response() -> None:
+  """Lone surrogates fall back to ASCII escaping so UTF-8 encoding succeeds."""
+  part = types.Part(
+      function_response=types.FunctionResponse(
+          id='call_1',
+          name='read_text',
+          response={'text': 'bad-\ud800-char'},
+      )
+  )
+  client = CompletionsHTTPClient(base_url='http://test')
+  messages = client._content_to_messages(types.Content(role='user', parts=[part]))
+
+  content = messages[0]['content']
+  content.encode('utf-8')
+  assert json.loads(content) == {'text': 'bad-\ud800-char'}
