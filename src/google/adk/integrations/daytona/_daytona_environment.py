@@ -20,6 +20,7 @@ from collections.abc import AsyncGenerator
 from collections.abc import AsyncIterator
 import contextlib
 import logging
+import math
 import os
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -130,8 +131,14 @@ class DaytonaEnvironment(BaseEnvironment):
   ) -> ExecutionResult:
     sandbox = await self._ensure_sandbox()
 
-    # timeout needs to be int for daytona SDK
-    timeout_int = int(timeout) if timeout is not None else self._timeout
+    # Daytona's timeout is whole seconds. Round up so a positive timeout
+    # never becomes 0 (which disables the limit) or expires early.
+    if timeout is None:
+      timeout_int = self._timeout
+    elif timeout < 0:
+      raise ValueError("timeout must be non-negative")
+    else:
+      timeout_int = max(1, math.ceil(timeout))
 
     try:
       response: ExecuteResponse = await sandbox.process.exec(
