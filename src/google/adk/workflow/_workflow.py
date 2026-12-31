@@ -589,8 +589,9 @@ class Workflow(BaseNode):
     A dynamic node started without awaiting ctx.run_node() bypasses the
     normal completion path, so its error or interrupt would otherwise be
     dropped and the workflow would report success. A detached node cannot
-    be resumed, so an interrupt is surfaced as an error too. The first bad
-    outcome wins, mirroring the static completion path.
+    be resumed, so an interrupt is surfaced as an error too, unless its
+    parent is itself paused and reruns on resume. The first bad outcome wins,
+    mirroring the static completion path.
     """
     for task in dynamic_tasks:
       if task.cancelled():
@@ -613,6 +614,19 @@ class Workflow(BaseNode):
           error = child_ctx.error
           error_node_path = child_ctx.error_node_path
         elif child_ctx.interrupt_ids:
+          parent_ctx = child_ctx.parent_ctx
+          parent_run = (
+              loop_state.runs.get(parent_ctx.node_path) if parent_ctx else None
+          )
+          if (
+              parent_run
+              and parent_run.state.status == NodeStatus.WAITING
+              and parent_run.state.interrupts
+          ):
+            # The parent paused on another child first, e.g. one gathered with
+            # this one, so it reruns on resume and awaits this child again.
+            loop_state.interrupt_ids.update(child_ctx.interrupt_ids)
+            continue
           error = RuntimeError(
               "A dynamic node started without awaiting ctx.run_node()"
               " requested human input, but a detached node cannot be"

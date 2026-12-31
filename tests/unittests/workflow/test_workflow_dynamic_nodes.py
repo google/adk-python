@@ -1483,6 +1483,63 @@ async def test_dynamic_node_parallel_execution():
   assert results == ['call_0', 'call_1', 'call_2']
 
 
+@pytest.mark.parametrize('answer_order', [('fc-0', 'fc-1'), ('fc-1', 'fc-0')])
+@pytest.mark.asyncio
+async def test_gathered_dynamic_nodes_can_interrupt_at_different_times(
+    answer_order: tuple[str, str],
+):
+  """Gathered dynamic nodes that ask one after the other all pause the workflow.
+
+  Setup: Parent gathers two children that interrupt 50ms apart. The first
+    interrupt ends the parent's asyncio.gather while the second child still
+    runs.
+  Act: Run the workflow, then answer the interrupts one at a time.
+  Assert: The first run pauses on both interrupts, and the parent gets both
+    answers in the order it asked for them.
+  """
+
+  @node
+  async def ask_node(*, ctx, node_input):
+    await asyncio.sleep(0.05 * node_input)
+    fc_id = f'fc-{node_input}'
+    yield Event(
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name='approve', args={}, id=fc_id
+                    )
+                )
+            ]
+        ),
+        long_running_tool_ids={fc_id},
+    )
+
+  @node(rerun_on_resume=True)
+  async def parent_node(*, ctx, node_input):
+    yield await asyncio.gather(*[
+        ctx.run_node(ask_node, node_input=i, use_sub_branch=True)
+        for i in range(2)
+    ])
+
+  wf = Workflow(name='wf', edges=[(START, parent_node)])
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+
+  events = await _run(runner, ss, session, 'go')
+  assert _interrupt_ids(events) == {'fc-0', 'fc-1'}
+
+  first, second = answer_order
+  events = await _resume(runner, ss, session, fc_id=first, response=first)
+  assert [o for o in _outputs(events) if isinstance(o, list)] == []
+
+  events = await _resume(runner, ss, session, fc_id=second, response=second)
+  assert [o for o in _outputs(events) if isinstance(o, list)] == [
+      [{'value': 'fc-0'}, {'value': 'fc-1'}]
+  ]
+
+
 @pytest.mark.asyncio
 async def test_inner_llm_agent_node_input_survives_tool_round_trip():
   """Inner LlmAgent's node_input reaches every LLM request across a tool round trip.
