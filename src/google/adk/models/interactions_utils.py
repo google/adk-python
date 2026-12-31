@@ -1472,7 +1472,11 @@ def convert_interaction_event_to_llm_response(
         state.fc_parts_by_index[event.index] = part
 
       return LlmResponse(
-          content=types.Content(role='model', parts=[part]),
+          # Later argument deltas mutate `part`, so the yielded response needs
+          # its own snapshot.
+          content=types.Content(
+              role='model', parts=[part.model_copy(deep=True)]
+          ),
           partial=True,
           turn_complete=False,
           interaction_id=interaction_id,

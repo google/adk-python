@@ -3701,6 +3701,47 @@ class TestConvertInteractionEventToLlmResponse:
     assert state.parts[0].function_call.args == {'city': 'Paris'}
     assert state.parts[0].function_call.partial_args is None
 
+  def test_streamed_function_call_start_response_stays_unchanged(self):
+    """Later argument deltas must not mutate an already yielded response."""
+    state = interactions_utils._StreamState()
+    start = interactions_utils.convert_interaction_event_to_llm_response(
+        StepStart(
+            event_type='step.start',
+            index=0,
+            step=FunctionCallStep(
+                type='function_call',
+                id='call_1',
+                name='get_weather',
+                arguments={},
+            ),
+        ),
+        state,
+        interaction_id='int_snapshot',
+    )
+    assert start is not None
+    snapshot = start.content.parts[0].model_dump_json(exclude_none=True)
+
+    for fragment in ('{"city": ', '"Paris"}'):
+      interactions_utils.convert_interaction_event_to_llm_response(
+          StepDelta(
+              event_type='step.delta',
+              index=0,
+              delta={'type': 'arguments_delta', 'arguments': fragment},
+          ),
+          state,
+          interaction_id='int_snapshot',
+      )
+    interactions_utils.convert_interaction_event_to_llm_response(
+        StepStop(event_type='step.stop', index=0),
+        state,
+        interaction_id='int_snapshot',
+    )
+
+    assert start.content.parts[0].model_dump_json(exclude_none=True) == snapshot
+    assert start.content.parts[0].function_call.partial_args == []
+    assert start.content.parts[0] is not state.parts[0]
+    assert state.parts[0].function_call.args == {'city': 'Paris'}
+
   def test_function_call_streaming_json_parse_error(self, caplog):
     """Test function call streaming returns an error response on JSON parse error."""
     # 1. StepStart
