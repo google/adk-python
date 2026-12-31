@@ -59,7 +59,15 @@ _DENIED_HOSTS = frozenset({
     'metadata.goog',
     'metadata.google',
     'metadata.google.internal',
+    'instance-data',
 })
+_DENIED_HOST_SUFFIXES = (
+    '.localhost',
+    '.local',
+    '.internal',
+    '.metadata.goog',
+    '.svc',
+)
 _DENIED_ENCODINGS = ('%2e', '%2f', '%5c')
 _DENIED_HTTP_ENCODINGS = ('%2e', '%5c')
 _SEGMENT_SUFFIX_RE = re.compile(r'[;?#]')
@@ -111,7 +119,7 @@ def _is_denied_authority(scheme: str, authority: str) -> bool:
   port_str = match.group(2)
   if port_str is not None and not 1 <= int(port_str) <= 65535:
     return True
-  if not host or host in _DENIED_HOSTS or host.endswith('.localhost'):
+  if not host or host in _DENIED_HOSTS or host.endswith(_DENIED_HOST_SUFFIXES):
     return True
   last_label = host.rsplit('.', 1)[-1]
   return last_label.isdigit() or last_label.startswith('0x')
