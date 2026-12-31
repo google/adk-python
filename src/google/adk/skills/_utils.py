@@ -433,7 +433,10 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
       )
     budget = _MAX_ZIP_UNCOMPRESSED_BYTES
 
-    # Security check for zip slip
+    # Security check for zip slip and index non-directory members by their
+    # normalized POSIX path so archives with leading `./` prefixes (such as
+    # `zip -r skill.zip .`) or Windows backslash separators load cleanly.
+    normalized_members: dict[str, zipfile.ZipInfo] = {}
     for member in z.infolist():
       filename = member.filename
       if (
@@ -443,17 +446,23 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
       ):
         continue
       try:
-        _validate_relative_resource_path(filename)
+        normalized = _validate_relative_resource_path(filename)
       except ValueError as e:
         raise ValueError(f"Dangerous zip entry ignored: {filename}") from e
+      if not member.is_dir():
+        if normalized in normalized_members:
+          raise ValueError(
+              f"Duplicate normalized path detected: {normalized!r}"
+          )
+        normalized_members[normalized] = member
 
     # Find SKILL.md or skill.md
     skill_md_content = None
     for name in _SKILL_MANIFEST_NAMES:
-      try:
-        skill_md_bytes, budget = _read_zip_member(z, name, budget)
-      except KeyError:
+      manifest_info = normalized_members.get(name)
+      if manifest_info is None:
         continue
+      skill_md_bytes, budget = _read_zip_member(z, manifest_info, budget)
       skill_md_content = skill_md_bytes.decode("utf-8")
       break
 
@@ -478,26 +487,19 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
       result: dict[str, str | bytes] = {}
       if not prefix.endswith("/"):
         prefix += "/"
-      for info in z.infolist():
-        if info.is_dir():
-          continue
-        if info.filename.startswith(prefix):
+      for normalized_path, info in normalized_members.items():
+        if normalized_path.startswith(prefix):
           # Avoid cache files or similar
-          if "__pycache__" in info.filename:
+          if "__pycache__" in pathlib.PurePosixPath(normalized_path).parts:
             continue
-          relative_path = info.filename[len(prefix) :]
+          relative_path = normalized_path[len(prefix) :]
           if not relative_path:
             continue
-          normalized = _validate_relative_resource_path(relative_path)
-          if normalized in result:
-            raise ValueError(
-                f"Duplicate normalized path detected: {normalized!r}"
-            )
           data, budget = _read_zip_member(z, info, budget)
           try:
-            result[normalized] = data.decode("utf-8")
+            result[relative_path] = data.decode("utf-8")
           except UnicodeDecodeError:
-            result[normalized] = data
+            result[relative_path] = data
       return result
 
     references = _load_zip_dir("references")

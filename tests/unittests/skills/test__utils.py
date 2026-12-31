@@ -1719,6 +1719,60 @@ def test__validate_relative_resource_path_rejects_dot_prefixed_windows_drive():
       _validate_relative_resource_path(unsafe_path)
 
 
+def test__load_skill_from_zip_bytes_supports_dot_slash_prefixed_entries():
+  """Archives created with `zip -r skill.zip .` prefix entries with `./`."""
+  zip_buffer = io.BytesIO()
+  with zipfile.ZipFile(zip_buffer, "w") as z:
+    z.writestr("./", "")
+    z.writestr(
+        "./SKILL.md",
+        "---\nname: my-skill\ndescription: A skill\n---\nBody instructions",
+    )
+    z.writestr("./references/doc.md", "doc content")
+    z.writestr("./assets/data.txt", "asset content")
+    z.writestr("./scripts/run.py", "print('hi')")
+
+  skill = _load_skill_from_zip_bytes(zip_buffer.getvalue())
+  assert skill.name == "my-skill"
+  assert skill.instructions == "Body instructions"
+  assert skill.resources.get_reference("doc.md") == "doc content"
+  assert skill.resources.get_asset("data.txt") == "asset content"
+  assert skill.resources.get_script("run.py").src == "print('hi')"
+
+
+def test__load_skill_from_zip_bytes_supports_windows_backslash_separators():
+  """Archives created on Windows may store resource paths with backslashes."""
+  zip_buffer = io.BytesIO()
+  with zipfile.ZipFile(zip_buffer, "w") as z:
+    z.writestr(
+        "SKILL.md",
+        "---\nname: my-skill\ndescription: A skill\n---\nBody instructions",
+    )
+    z.writestr("references\\nested\\doc.md", "nested doc")
+    z.writestr("scripts\\run.py", "print('win')")
+
+  skill = _load_skill_from_zip_bytes(zip_buffer.getvalue())
+  assert skill.resources.get_reference("nested/doc.md") == "nested doc"
+  assert skill.resources.get_script("run.py").src == "print('win')"
+
+
+def test__load_skill_from_zip_bytes_rejects_duplicate_dot_slash_manifest():
+  """Duplicate entries across `./` and plain forms must be rejected."""
+  zip_buffer = io.BytesIO()
+  with zipfile.ZipFile(zip_buffer, "w") as z:
+    z.writestr(
+        "SKILL.md",
+        "---\nname: my-skill\ndescription: First\n---\nFirst",
+    )
+    z.writestr(
+        "./SKILL.md",
+        "---\nname: my-skill\ndescription: Second\n---\nSecond",
+    )
+
+  with pytest.raises(ValueError, match="Duplicate normalized path"):
+    _load_skill_from_zip_bytes(zip_buffer.getvalue())
+
+
 def test_legacy__load_skill_from_dir_alias():
   """Temporary alias keeps the legacy underscore name working."""
   assert (
