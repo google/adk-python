@@ -97,6 +97,27 @@ class TestLoadMcpResourceTool:
     assert "res1" in instructions[0]
     assert "res2" in instructions[0]
 
+  @pytest.mark.parametrize(
+      "resource_name", ["informe_español.txt", "請求書.txt"]
+  )
+  async def test_process_llm_request_lists_non_ascii_names_unescaped(
+      self, resource_name
+  ):
+    """The model sees non-ASCII resource names exactly as they are listed."""
+    tool = LoadMcpResourceTool(mcp_toolset=self.mock_mcp_toolset)
+    self.mock_mcp_toolset.list_resources = AsyncMock(
+        return_value=[resource_name]
+    )
+    llm_request = LlmRequest()
+
+    await tool.process_llm_request(
+        tool_context=self.mock_tool_context, llm_request=llm_request
+    )
+
+    instruction = llm_request._dynamic_instructions[0]
+    assert resource_name in instruction
+    assert "\\u" not in instruction
+
   async def test_process_llm_request_loads_content_text(self):
     """Test loading text resource content."""
     tool = LoadMcpResourceTool(mcp_toolset=self.mock_mcp_toolset)
