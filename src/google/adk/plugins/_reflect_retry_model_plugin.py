@@ -215,13 +215,15 @@ Formulate a new plan based on your analysis and try a corrected or different app
     if retry_response is not None:
       return retry_response
 
-    return LlmResponse(
-        error_code=RESERVED_TOOL_CALL_ERROR_TYPE,
-        error_message=(
-            "Model attempted to call reserved tool and retry limit was"
-            " exceeded."
-        ),
+    # Mutate in place and return None so subsequent after_model_callbacks
+    # (later plugins and agent callbacks) still run on the error response.
+    llm_response.content = None
+    llm_response.finish_reason = None
+    llm_response.error_code = RESERVED_TOOL_CALL_ERROR_TYPE
+    llm_response.error_message = (
+        "Model attempted to call reserved tool and retry limit was exceeded."
     )
+    return None
 
   async def _handle_model_error(
       self,
@@ -240,7 +242,9 @@ Formulate a new plan based on your analysis and try a corrected or different app
     if retry_response is not None:
       return retry_response
 
-    return llm_response
+    # Return None so subsequent after_model_callbacks (later plugins and agent
+    # callbacks) still run on the original error response.
+    return None
 
   async def _handle_model_retry(
       self,

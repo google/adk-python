@@ -23,6 +23,7 @@ import statistics
 import sys
 import textwrap
 import threading
+from unittest import mock
 
 from google.adk import runners
 from google.adk.agents.base_agent import BaseAgent
@@ -41,6 +42,7 @@ from google.adk.evaluation.base_eval_service import InferenceRequest
 from google.adk.evaluation.base_eval_service import InferenceResult
 from google.adk.evaluation.base_eval_service import InferenceStatus
 from google.adk.evaluation.conversation_scenarios import ConversationScenario
+from google.adk.evaluation.eval_case import IntermediateData
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import SessionInput
 from google.adk.evaluation.eval_config import EvalConfig
@@ -55,6 +57,7 @@ from google.adk.evaluation.eval_metrics import MetricInfo
 from google.adk.evaluation.eval_metrics import MetricValueInfo
 from google.adk.evaluation.eval_metrics import PrebuiltMetrics
 from google.adk.evaluation.eval_metrics import RubricsBasedCriterion
+from google.adk.evaluation.eval_metrics import ToolTrajectoryCriterion
 from google.adk.evaluation.eval_result import EvalCaseResult
 from google.adk.evaluation.eval_rubrics import Rubric
 from google.adk.evaluation.eval_rubrics import RubricContent
@@ -71,6 +74,7 @@ from google.adk.evaluation.local_eval_service import _get_session_id
 from google.adk.evaluation.local_eval_service import LocalEvalService
 from google.adk.evaluation.metric_evaluator_registry import DEFAULT_METRIC_EVALUATOR_REGISTRY
 from google.adk.evaluation.metric_evaluator_registry import MetricEvaluatorRegistry
+from google.adk.evaluation.request_intercepter_plugin import _LLM_REQUEST_ID_KEY
 from google.adk.evaluation.simulation.user_simulator import NextUserMessage
 from google.adk.evaluation.simulation.user_simulator import Status as UserSimulatorStatus
 from google.adk.events.event import Event
@@ -79,6 +83,7 @@ from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
 from google.adk.models.registry import LLMRegistry
+from google.adk.plugins import ReflectAndRetryModelPlugin
 from google.adk.tools.mcp_tool import mcp_toolset
 from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
@@ -3555,3 +3560,233 @@ async def test_sse_validation_and_eager_rejection():
       with pytest.raises(ValueError, match="PROGRESSIVE_SSE_STREAMING"):
         await _run_inf(svc, sse_cfg, case_ids)
   assert model.requests == []
+
+
+class _ToolThenMalformedLlm(BaseLlm):
+  """Calls `lookup` once, then emits MALFORMED_FUNCTION_CALL `malformed_count` times."""
+
+  model: str = "tool-then-malformed-model"
+  malformed_count: int | None = None
+  malformed_emitted: int = 0
+
+  @classmethod
+  def supported_models(cls) -> list[str]:
+    return ["tool-then-malformed-model"]
+
+  async def generate_content_async(self, llm_request, stream: bool = False):
+    del stream
+    has_tool_response = any(
+        part.function_response
+        for content in llm_request.contents
+        for part in content.parts or []
+    )
+    if not has_tool_response:
+      candidate = genai_types.Candidate(
+          content=genai_types.Content(
+              role="model",
+              parts=[
+                  genai_types.Part(
+                      function_call=genai_types.FunctionCall(
+                          name="lookup", args={"q": "refund"}
+                      )
+                  )
+              ],
+          ),
+          finish_reason=genai_types.FinishReason.STOP,
+      )
+    elif (
+        self.malformed_count is None
+        or self.malformed_emitted < self.malformed_count
+    ):
+      self.malformed_emitted += 1
+      candidate = genai_types.Candidate(
+          finish_reason=genai_types.FinishReason.MALFORMED_FUNCTION_CALL
+      )
+    else:
+      candidate = genai_types.Candidate(
+          content=genai_types.Content(
+              role="model",
+              parts=[genai_types.Part(text="Refunds within 30 days.")],
+          ),
+          finish_reason=genai_types.FinishReason.STOP,
+      )
+    yield LlmResponse.create(
+        genai_types.GenerateContentResponse(candidates=[candidate])
+    )
+
+
+def _make_reflect_retry_eval_service(
+    *, malformed_count: int | None
+) -> LocalEvalService:
+  def lookup(q: str) -> str:
+    """Looks up a policy."""
+    del q
+    return "Refunds within 30 days."
+
+  expected_call = genai_types.FunctionCall(name="lookup", args={"q": "refund"})
+  sets = InMemoryEvalSetsManager()
+  sets.create_eval_set(app_name="test_app", eval_set_id="test_eval_set")
+  sets.add_eval_case(
+      app_name="test_app",
+      eval_set_id="test_eval_set",
+      eval_case=EvalCase(
+          eval_id="case1",
+          conversation=[
+              Invocation(
+                  user_content=genai_types.UserContent(
+                      "What is the refund policy?"
+                  ),
+                  final_response=genai_types.ModelContent(
+                      "Refunds within 30 days."
+                  ),
+                  intermediate_data=IntermediateData(tool_uses=[expected_call]),
+              )
+          ],
+      ),
+  )
+  agent = LlmAgent(
+      name="agent",
+      model=_ToolThenMalformedLlm(malformed_count=malformed_count),
+      tools=[lookup],
+  )
+  plugin = ReflectAndRetryModelPlugin(
+      max_retries=1,
+      throw_exception_if_retry_exceeded=False,
+  )
+  app = App(name="test_app", root_agent=agent, plugins=[plugin])
+  return LocalEvalService(
+      root_agent=agent,
+      eval_sets_manager=sets,
+      app=app,
+  )
+
+
+def _tool_only_metrics() -> list[EvalMetric]:
+  return [
+      EvalMetric(
+          metric_name="tool_trajectory_avg_score",
+          criterion=ToolTrajectoryCriterion(
+              threshold=1.0,
+              match_type=ToolTrajectoryCriterion.MatchType.IN_ORDER,
+          ),
+      ),
+      EvalMetric(metric_name="tool_parameter_match", threshold=1.0),
+  ]
+
+
+@pytest.mark.asyncio
+async def test_eval_fails_unanswered_turn_when_reflect_retry_exhausted():
+  """Unanswered turn after throw=False retry exhaustion must fail eval."""
+  svc = _make_reflect_retry_eval_service(malformed_count=None)
+
+  (inf,) = await _run_inf(svc, InferenceConfig())
+
+  assert inf.status == InferenceStatus.FAILURE
+  assert inf.error_message is not None
+  assert "MALFORMED_FUNCTION_CALL" in inf.error_message
+  assert inf.inferences is not None
+  assert len(inf.inferences) == 1
+  assert inf.inferences[0].final_response is None
+
+  (case_result,) = await _run_evaluate(
+      svc, [inf], eval_metrics=_tool_only_metrics()
+  )
+  assert case_result.final_eval_status == EvalStatus.FAILED
+  assert case_result.overall_eval_metric_results == []
+  assert case_result.session_details is not None
+  last_event = case_result.session_details.events[-1]
+  assert last_event.error_code == "MALFORMED_FUNCTION_CALL"
+  assert last_event.custom_metadata is not None
+  assert _LLM_REQUEST_ID_KEY in last_event.custom_metadata
+
+
+@pytest.mark.asyncio
+async def test_eval_succeeds_when_reflect_retry_recovers_after_model_error():
+  """Recovered model error with a final response keeps inference SUCCESS."""
+  svc = _make_reflect_retry_eval_service(malformed_count=1)
+
+  (inf,) = await _run_inf(svc, InferenceConfig())
+
+  assert inf.status == InferenceStatus.SUCCESS
+  assert inf.error_message is None
+  assert inf.inferences is not None
+  assert len(inf.inferences) == 1
+  assert inf.inferences[0].final_response is not None
+  assert (
+      inf.inferences[0].final_response.parts[0].text
+      == "Refunds within 30 days."
+  )
+
+  (case_result,) = await _run_evaluate(
+      svc, [inf], eval_metrics=_tool_only_metrics()
+  )
+  assert case_result.final_eval_status == EvalStatus.PASSED
+  assert all(
+      m.score == 1.0 and m.eval_status == EvalStatus.PASSED
+      for m in case_result.overall_eval_metric_results
+  )
+
+
+@pytest.mark.asyncio
+async def test_unanswered_error_check_ignores_other_invocations_and_session_errors():
+  """Other invocations' errors and session lookup failures do not fail inference."""
+  agent = LlmAgent(name="agent", model=MockModel.create(responses=["ok"]))
+  sets = InMemoryEvalSetsManager()
+  sets.create_eval_set(app_name="test_app", eval_set_id="test_eval_set")
+  service = LocalEvalService(
+      root_agent=agent,
+      eval_sets_manager=sets,
+      session_id_supplier=lambda: "test_session_id",
+  )
+  session = await service._session_service.create_session(
+      app_name="EvaluationGenerator",
+      user_id="test_user_id",
+      session_id="test_session_id",
+  )
+  await service._session_service.append_event(
+      session=session,
+      event=Event(
+          invocation_id="prior_inv",
+          author="agent",
+          error_code="MALFORMED_FUNCTION_CALL",
+          error_message="stale prior error",
+      ),
+  )
+  current_unanswered = Invocation(
+      invocation_id="current_inv",
+      user_content=genai_types.UserContent("hello"),
+      final_response=None,
+  )
+  eval_case = EvalCase(eval_id="case1", conversation=[], session_input=None)
+
+  with mock.patch(
+      "google.adk.evaluation.evaluation_generator.EvaluationGenerator._generate_inferences_from_root_agent",
+      new=mock.AsyncMock(return_value=[current_unanswered]),
+  ):
+    result = await service._perform_inference_single_eval_item(
+        app_name="test_app",
+        eval_set_id="test_eval_set",
+        eval_case=eval_case,
+        root_agent=agent,
+        use_live=False,
+        live_timeout_seconds=300,
+    )
+    assert result.status == InferenceStatus.SUCCESS
+    assert result.error_message is None
+
+    # Session lookup raising an error must not fail the inference on its own.
+    with mock.patch.object(
+        service._session_service,
+        "get_session",
+        new=mock.AsyncMock(side_effect=RuntimeError("session store down")),
+    ):
+      result_on_lookup_err = await service._perform_inference_single_eval_item(
+          app_name="test_app",
+          eval_set_id="test_eval_set",
+          eval_case=eval_case,
+          root_agent=agent,
+          use_live=False,
+          live_timeout_seconds=300,
+      )
+    assert result_on_lookup_err.status == InferenceStatus.SUCCESS
+    assert result_on_lookup_err.error_message is None

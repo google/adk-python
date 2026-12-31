@@ -22,6 +22,7 @@ import inspect
 import logging
 from typing import AsyncGenerator
 from typing import Callable
+from typing import TYPE_CHECKING
 import uuid
 
 from typing_extensions import override
@@ -67,6 +68,10 @@ from .evaluator import PerInvocationResult
 from .metric_evaluator_registry import DEFAULT_METRIC_EVALUATOR_REGISTRY
 from .metric_evaluator_registry import MetricEvaluatorRegistry
 from .simulation.user_simulator_provider import UserSimulatorProvider
+
+if TYPE_CHECKING:
+  from ..events.event import Event
+  from .eval_case import SessionInput
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -898,7 +903,21 @@ class LocalEvalService(BaseEvalService):
           )
 
       inference_result.inferences = inferences
-      inference_result.status = InferenceStatus.SUCCESS
+      unanswered_error = await self._find_unanswered_error_turn(
+          inferences=inferences,
+          initial_session=initial_session,
+          session_id=session_id,
+      )
+      if unanswered_error is not None:
+        logger.error(
+            "Inference failed for eval case `%s`: %s",
+            eval_case.eval_id,
+            unanswered_error,
+        )
+        inference_result.status = InferenceStatus.FAILURE
+        inference_result.error_message = unanswered_error
+      else:
+        inference_result.status = InferenceStatus.SUCCESS
 
       return inference_result
     except Exception as e:
@@ -913,3 +932,79 @@ class LocalEvalService(BaseEvalService):
       inference_result.status = InferenceStatus.FAILURE
       inference_result.error_message = str(e)
       return inference_result
+
+  async def _find_unanswered_error_turn(
+      self,
+      *,
+      inferences: Sequence[Invocation],
+      initial_session: SessionInput | None,
+      session_id: str | None,
+  ) -> str | None:
+    """Returns an error message if any unanswered invocation hit a model error.
+
+    When a turn finishes without a `final_response` after a non-user session
+    event recorded a non-empty `error_code` (for example, when
+    `ReflectAndRetryModelPlugin` exhausts its retry budget with
+    `throw_exception_if_retry_exceeded=False`), leaving the inference marked
+    `SUCCESS` allows tool-only metrics to pass an unanswered turn. Reporting
+    `InferenceStatus.FAILURE` aligns `throw_exception_if_retry_exceeded=False`
+    exhaustion with the `throw_exception_if_retry_exceeded=True` failure path.
+
+    Recovered errors (where the agent eventually produced a `final_response`)
+    and errors belonging to other invocations (such as restored initial-session
+    events) are ignored. If the session cannot be fetched, this returns `None`
+    rather than failing the inference on session-lookup failure alone.
+    """
+    unanswered_invocation_ids = {
+        invocation.invocation_id
+        for invocation in inferences
+        if invocation.final_response is None and invocation.invocation_id
+    }
+    if not unanswered_invocation_ids or not session_id:
+      return None
+
+    session_app_name, user_id = _get_eval_session_app_name_and_user_id(
+        initial_session
+    )
+    try:
+      session = await self._session_service.get_session(
+          app_name=session_app_name,
+          user_id=user_id,
+          session_id=session_id,
+      )
+    except Exception:  # pylint: disable=broad-except
+      logger.debug(
+          "Could not fetch session `%s` while checking for unanswered error"
+          " turns.",
+          session_id,
+          exc_info=True,
+      )
+      return None
+
+    if session is None or not session.events:
+      return None
+
+    last_error_by_invocation: dict[str, Event] = {}
+    for event in session.events:
+      if (
+          event.invocation_id in unanswered_invocation_ids
+          and (event.author or "").lower() != "user"
+          and event.error_code
+          and event.error_code.strip()
+      ):
+        last_error_by_invocation[event.invocation_id] = event
+
+    for invocation in inferences:
+      error_event = last_error_by_invocation.get(invocation.invocation_id)
+      if error_event is not None:
+        if error_event.error_message:
+          return (
+              f"Invocation `{invocation.invocation_id}` ended without a final"
+              f" response after error `{error_event.error_code}`:"
+              f" {error_event.error_message}"
+          )
+        return (
+            f"Invocation `{invocation.invocation_id}` ended without a final"
+            f" response after error `{error_event.error_code}`."
+        )
+    return None

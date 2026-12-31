@@ -33,6 +33,7 @@ from google.adk.plugins._reflect_retry_model_plugin import REFLECT_AND_RETRY_RES
 from google.adk.plugins._reflect_retry_model_plugin import ReflectAndRetryModelPlugin
 from google.adk.plugins._reflect_retry_model_plugin import RESERVED_TOOL_CALL_ERROR_TYPE
 from google.adk.plugins._reflect_retry_model_plugin import TrackingScope
+from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.long_running_tool import LongRunningFunctionTool
 from google.adk.tools.tool_context import ToolContext
@@ -280,10 +281,10 @@ class TestReflectAndRetryModelPlugin(IsolatedAsyncioTestCase):
         response3.content.parts[0].function_call.args["retry_count"], 3
     )
 
-  async def test_after_model_callback_returns_response_when_retry_limit_reached(
+  async def test_after_model_callback_returns_none_when_retry_limit_reached(
       self,
   ):
-    """Checks that after_model_callback returns the failed response when retry limit is reached and throw_exception_if_retry_exceeded is False."""
+    """Checks that after_model_callback returns None when retry limit is reached and throw_exception_if_retry_exceeded is False so later callbacks still run."""
     mock_agent = Mock(spec=LlmAgent)
     mock_agent.canonical_model = Mock()
     mock_agent.canonical_model.model = "TEST_MODEL_NAME"
@@ -317,9 +318,14 @@ class TestReflectAndRetryModelPlugin(IsolatedAsyncioTestCase):
         callback_context=mock_callback_context,
         llm_response=llm_response,
     )
-    self.assertEqual(response2.error_code, llm_response.error_code)
-    self.assertEqual(response2.error_message, llm_response.error_message)
-    self.assertEqual(response2.finish_reason, llm_response.finish_reason)
+    self.assertIsNone(response2)
+    self.assertEqual(
+        llm_response.error_code, types.FinishReason.MALFORMED_FUNCTION_CALL
+    )
+    self.assertEqual(llm_response.error_message, "TEST_ERROR_MESSAGE")
+    self.assertEqual(
+        llm_response.finish_reason, types.FinishReason.MALFORMED_FUNCTION_CALL
+    )
 
   async def test_after_model_callback_throws_when_retry_limit_reached(self):
     """Checks that after_model_callback raises an Exception when retry limit is reached and throw_exception_if_retry_exceeded is True."""
@@ -471,10 +477,10 @@ class TestReflectAndRetryModelPlugin(IsolatedAsyncioTestCase):
         response.content.parts[0].function_call.args["retry_count"], 1
     )
 
-  async def test_after_model_callback_returns_error_response_when_reserved_tool_call_limit_reached(
+  async def test_after_model_callback_mutates_response_when_reserved_tool_call_limit_reached(
       self,
   ):
-    """Checks that after_model_callback returns an error response (blocking execution) when reserved tool call limit is reached and throw_exception_if_retry_exceeded is False."""
+    """Checks that after_model_callback converts the response in place and returns None when reserved tool call limit is reached and throw_exception_if_retry_exceeded is False."""
     mock_agent = Mock(spec=LlmAgent)
     mock_agent.canonical_model = Mock()
     mock_agent.canonical_model.model = "TEST_MODEL_NAME"
@@ -513,6 +519,8 @@ class TestReflectAndRetryModelPlugin(IsolatedAsyncioTestCase):
                 )
             ],
         ),
+        finish_reason=types.FinishReason.STOP,
+        partial=False,
     )
 
     # First call (1st failure) -> should retry (returns tool call)
@@ -526,14 +534,21 @@ class TestReflectAndRetryModelPlugin(IsolatedAsyncioTestCase):
         ReflectAndRetryModelPlugin.adk_handle_model_error.__name__,
     )
 
-    # Second call (2nd failure) -> limit exceeded -> should return error response (no tool call)
+    # Second call (2nd failure) -> limit exceeded -> mutates in place and returns None
     response2 = await plugin.after_model_callback(
         callback_context=mock_callback_context,
         llm_response=llm_response,
     )
-    self.assertIsNotNone(response2)
-    self.assertEqual(response2.error_code, RESERVED_TOOL_CALL_ERROR_TYPE)
-    self.assertIsNone(response2.content)
+    self.assertIsNone(response2)
+    self.assertEqual(llm_response.error_code, RESERVED_TOOL_CALL_ERROR_TYPE)
+    self.assertEqual(
+        llm_response.error_message,
+        "Model attempted to call reserved tool and retry limit was exceeded.",
+    )
+    self.assertIsNone(llm_response.content)
+    self.assertIsNone(llm_response.finish_reason)
+    self.assertIs(llm_response.partial, False)
+    self.assertEqual(llm_response.get_function_calls(), [])
 
   async def test_different_models_have_separate_retry_counters(self):
     """Checks that different models maintain separate retry counters within the same invocation."""
@@ -1092,3 +1107,82 @@ async def test_sse_streaming_malformed_function_call_retry_budget(
     ] == ["done"]
   else:
     assert [e.error_code for e in final_events if e.error_code] == [_MALFORMED]
+
+
+class _MetadataStampPlugin(BasePlugin):
+  """Stamps custom_metadata in after_model_callback like eval's intercepter."""
+
+  def __init__(self) -> None:
+    super().__init__(name="metadata_stamp_plugin")
+    self.seen_error_codes: list[str | None] = []
+
+  async def after_model_callback(
+      self,
+      *,
+      callback_context: CallbackContext,
+      llm_response: LlmResponse,
+  ) -> LlmResponse | None:
+    del callback_context
+    self.seen_error_codes.append(llm_response.error_code)
+    if llm_response.custom_metadata is None:
+      llm_response.custom_metadata = {}
+    llm_response.custom_metadata["stamped"] = True
+    return None
+
+
+@pytest.mark.parametrize(
+    ("failure_responses", "expected_error_code"),
+    [
+        pytest.param(
+            [
+                _malformed_response(partial=False),
+                _malformed_response(partial=False),
+            ],
+            _MALFORMED,
+            id="model_error",
+        ),
+        pytest.param(
+            [
+                LlmResponse(
+                    content=types.Content(role="model", parts=[_RESERVED_PART]),
+                    finish_reason=types.FinishReason.STOP,
+                ),
+                LlmResponse(
+                    content=types.Content(role="model", parts=[_RESERVED_PART]),
+                    finish_reason=types.FinishReason.STOP,
+                ),
+            ],
+            RESERVED_TOOL_CALL_ERROR_TYPE,
+            id="reserved_tool_call",
+        ),
+    ],
+)
+async def test_exhausted_retry_allows_downstream_after_model_callbacks(
+    failure_responses: list[LlmResponse],
+    expected_error_code: str,
+) -> None:
+  """Exhaustion with throw=False does not short-circuit later plugins."""
+  retry_plugin = ReflectAndRetryModelPlugin(
+      max_retries=1, throw_exception_if_retry_exceeded=False
+  )
+  stamp_plugin = _MetadataStampPlugin()
+  agent = LlmAgent(
+      name="root_agent",
+      model=testing_utils.MockModel.create(responses=failure_responses),
+  )
+  runner = testing_utils.TestInMemoryRunner(
+      app=App(
+          name="InMemoryRunner",
+          root_agent=agent,
+          plugins=[retry_plugin, stamp_plugin],
+      )
+  )
+
+  events = await runner.run_async_with_new_session("go")
+
+  last_event = events[-1]
+  assert last_event.error_code == expected_error_code
+  assert last_event.content is None
+  assert last_event.get_function_calls() == []
+  assert last_event.custom_metadata == {"stamped": True}
+  assert stamp_plugin.seen_error_codes == [expected_error_code]
