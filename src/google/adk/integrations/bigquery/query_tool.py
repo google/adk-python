@@ -256,11 +256,12 @@ def _execute_sql(
         bq_session_id = session_info.session_id
         bq_session_dataset_id = session_creator_job.destination.dataset_id
 
-        # Remember the BigQuery session info for subsequent queries
+        # Remember the BigQuery session info for subsequent queries. If a
+        # parallel call was faster, use its BigQuery session instead, because
+        # temporary tables are only visible in the one that created them.
         with _bq_sessions_lock:
-          _bq_sessions[session_key] = (
-              bq_session_id,
-              bq_session_dataset_id,
+          bq_session_id, bq_session_dataset_id = _bq_sessions.setdefault(
+              session_key, (bq_session_id, bq_session_dataset_id)
           )
           if len(_bq_sessions) > _MAX_REMEMBERED_SESSIONS:
             _bq_sessions.popitem(last=False)
