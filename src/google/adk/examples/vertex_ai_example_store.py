@@ -32,14 +32,28 @@ _SIMILARITY_THRESHOLD = 0.5
 class VertexAiExampleStore(BaseExampleProvider):
   """Provides examples from Vertex example store."""
 
-  def __init__(self, examples_store_name: str):
+  def __init__(
+      self,
+      examples_store_name: str,
+      *,
+      top_k: int = _TOP_K,
+      similarity_threshold: float = _SIMILARITY_THRESHOLD,
+  ):
     """Initializes the VertexAiExampleStore.
 
     Args:
         examples_store_name: The resource name of the vertex example store, in
           the format of
           ``projects/{project}/locations/{location}/exampleStores/{example_store}``.
+        top_k: The number of examples to request from the store for each query.
+        similarity_threshold: Results with a similarity score below this value
+          are dropped.
+
+    Raises:
+        ValueError: If ``top_k`` is less than 1.
     """
+    if top_k < 1:
+      raise ValueError(f"top_k must be at least 1, got {top_k}.")
     try:
       from ..dependencies._agentplatform import agentplatform  # noqa: F401
     except ImportError as e:
@@ -54,6 +68,8 @@ class VertexAiExampleStore(BaseExampleProvider):
       )
 
     self.examples_store_name = examples_store_name
+    self._top_k = top_k
+    self._similarity_threshold = similarity_threshold
 
     store_project = None
     store_location = None
@@ -87,12 +103,12 @@ class VertexAiExampleStore(BaseExampleProvider):
                 "search_key_generation_method": {"last_entry": {}},
             }
         },
-        config={"top_k": _TOP_K},
+        config={"top_k": self._top_k},
     )
 
     returned_examples = []
     for result in response.results or []:
-      if (result.similarity_score or 0.0) < _SIMILARITY_THRESHOLD:
+      if (result.similarity_score or 0.0) < self._similarity_threshold:
         continue
       stored_contents_example = (
           result.example.stored_contents_example if result.example else None

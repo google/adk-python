@@ -174,8 +174,9 @@ no error handling around it, so an exception propagates and fails the turn.
 
 `VertexAiExampleStore` implements the interface against a Vertex AI Example
 Store. You give it a store resource name; each call runs a similarity search for
-the query text, drops results scoring below 0.5, and converts what remains into
-`Example` objects. Both the `top_k` of 10 and the 0.5 floor are hard-coded.
+the query text, requesting `top_k` results (10 by default), drops results
+scoring below `similarity_threshold` (0.5 by default), and converts what remains
+into `Example` objects.
 
 ```python
 example_tool = ExampleTool(
@@ -184,6 +185,20 @@ example_tool = ExampleTool(
     )
 )
 ```
+
+Both values are keyword arguments. Lower `top_k` to keep the examples block
+short, or lower `similarity_threshold` when the store's scores for relevant
+examples fall below 0.5:
+
+```python
+store = VertexAiExampleStore(
+    "projects/my-project/locations/us-central1/exampleStores/my-store",
+    top_k=3,
+    similarity_threshold=0.7,
+)
+```
+
+A `top_k` below 1 raises `ValueError` when the store is created.
 
 The class imports fine without any Vertex AI packages installed. Creating a
 store raises an `ImportError` that names the command to run when a dependency
@@ -281,8 +296,6 @@ call it with. See `AgentCardBuilder`.
     caching. The cost is per-turn, not per-session, and because the block they
     render goes into the system instruction, a provider that returns different
     examples also invalidates the model's context cache for that turn.
-*   **`VertexAiExampleStore` is not configurable.** The 10-result limit and the
-    0.5 similarity floor are constants in the source.
 *   **Examples are appended, not merged.** Adding two `ExampleTool`s to one
     agent produces two separate `<EXAMPLES>` blocks rather than one combined set.
 *   **There is no way to see the rendered block from the agent.** To inspect what
