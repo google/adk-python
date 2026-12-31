@@ -13,8 +13,12 @@
 # limitations under the License.
 from __future__ import annotations
 
+from contextlib import contextmanager
+import contextvars
 import logging
+from typing import Iterator
 
+from google.genai import types
 from google.genai.types import Content
 from google.genai.types import FinishReason
 from google.genai.types import Part
@@ -36,6 +40,36 @@ _COMPLETE_FINISH_REASONS = (
     FinishReason.STOP,
     FinishReason.FINISH_REASON_UNSPECIFIED,
 )
+
+# Per-call carrier for a discarded summary's usage. One summarizer instance
+# is configured on the App and shared by every session the runner serves,
+# so usage stored on the instance could be overwritten by another session
+# compacting at the same time and then read back onto the wrong span.
+# Instead the caller installs a fresh holder for its own call (see
+# `_capture_discarded_usage`); concurrent calls run in separate contexts
+# with separate holders, so their usage cannot cross.
+_discarded_usage_holder: contextvars.ContextVar[
+    dict[str, types.GenerateContentResponseUsageMetadata | None] | None
+] = contextvars.ContextVar(
+    'adk_compaction_discarded_usage_holder', default=None
+)
+
+
+@contextmanager
+def _capture_discarded_usage() -> (
+    Iterator[dict[str, types.GenerateContentResponseUsageMetadata | None]]
+):
+  """Captures the usage of a summarizer call made inside the block.
+
+  The yielded holder gains a ``usage_metadata`` entry if that call reports
+  usage, even when its summary is discarded and no event is returned.
+  """
+  holder: dict[str, types.GenerateContentResponseUsageMetadata | None] = {}
+  token = _discarded_usage_holder.set(holder)
+  try:
+    yield holder
+  finally:
+    _discarded_usage_holder.reset(token)
 
 
 def _has_summary_text(content: Content) -> bool:
@@ -103,6 +137,11 @@ class LlmEventSummarizer(BaseEventsSummarizer):
     """
     self._llm = llm
     self._prompt_template = prompt_template or self._DEFAULT_PROMPT_TEMPLATE
+
+  @property
+  def _model_name(self) -> str:
+    """The summarizer model, for attributing its cost on the compaction span."""
+    return self._llm.model
 
   def _format_events_for_prompt(self, events: list[Event]) -> str:
     """Formats events into prompt text, including thoughts and tool calls.
@@ -180,6 +219,14 @@ class LlmEventSummarizer(BaseEventsSummarizer):
         self._llm.generate_content_async(llm_request, stream=False)
     ) as agen:
       async for llm_response in agen:
+        if llm_response.usage_metadata is not None:
+          # Keep even a discarded summary's usage (e.g. MAX_TOKENS, no
+          # event returned) so the compaction span can still attribute
+          # the tokens that were spent -- in this call's holder, not on
+          # the shared instance.
+          holder = _discarded_usage_holder.get()
+          if holder is not None:
+            holder['usage_metadata'] = llm_response.usage_metadata
         if llm_response.content:
           summary_content = llm_response.content
           summary_usage_metadata = llm_response.usage_metadata

@@ -28,6 +28,7 @@
               "gen_ai.compaction.trigger": "token_threshold",
               "gen_ai.compaction.summarizer_type": "LlmEventSummarizer",
               "gen_ai.compaction.event_count": 7,
+              "gen_ai.request.model": "mock",
               "gen_ai.compaction.token_threshold": 300,
               "gen_ai.compaction.event_retention_size": 0,
               "gen_ai.compaction.result_event_id": "PRESENT",
