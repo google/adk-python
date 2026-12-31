@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from collections.abc import Iterator
 from collections.abc import Mapping
@@ -238,6 +239,11 @@ def _start_as_current_span(name: str, **kwargs: Any) -> Iterator[Span]:
   with tracer.start_as_current_span(name, **kwargs) as span:
     try:
       yield span
+    except asyncio.CancelledError as e:
+      span.record_exception(e)
+      span.set_attribute(ERROR_TYPE, resolve_error_type(e))
+      span.set_status(Status(StatusCode.ERROR, f"{type(e).__name__}: {e}"))
+      raise
     except Exception as e:
       span.set_attribute(ERROR_TYPE, resolve_error_type(e))
       raise
@@ -312,7 +318,7 @@ def trace_tool_call(
     tool: BaseTool,
     args: dict[str, object],
     function_response_event: Event | None,
-    error: Exception | None = None,
+    error: BaseException | None = None,
     span: Span | None = None,
     error_type: str | None = None,
     invocation_context: InvocationContext | None = None,
