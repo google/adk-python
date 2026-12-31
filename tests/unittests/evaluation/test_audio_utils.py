@@ -132,13 +132,19 @@ def test_resample_interpolates_between_samples():
 # ---------------------------------------------------------------------------
 
 
-def test_to_live_input_resamples_from_declared_rate():
-  """Audio tagged at 24 kHz is resampled to the Live input sample count."""
+@pytest.mark.parametrize(
+    "mime_type, expected_samples",
+    [("audio/l16; rate=24000", 400), ('audio/pcm;rate="48000"', 200)],
+)
+def test_to_live_input_resamples_from_declared_rate(
+    mime_type: str, expected_samples: int
+):
+  """The declared source rate determines the Live input sample count."""
   pcm = _pcm(list(range(600)))
 
-  result = audio_utils.to_live_input(pcm, "audio/l16; rate=24000")
+  result = audio_utils.to_live_input(pcm, mime_type)
 
-  assert len(_samples(result)) == 400
+  assert len(_samples(result)) == expected_samples
 
 
 def test_to_live_input_defaults_to_common_tts_rate_and_warns(caplog):
@@ -167,10 +173,11 @@ def test_to_live_input_does_not_warn_when_rate_is_declared(caplog):
   assert not caplog.records
 
 
-def test_to_live_input_at_target_rate_is_unchanged():
+@pytest.mark.parametrize("rate", ["16000", '"16000"'])
+def test_to_live_input_at_target_rate_is_unchanged(rate: str):
   """Audio already at the Live input rate passes through unchanged."""
   pcm = _pcm([1, 2, 3, 4])
 
-  result = audio_utils.to_live_input(pcm, "audio/pcm;rate=16000")
+  result = audio_utils.to_live_input(pcm, f"audio/pcm;rate={rate}")
 
   assert result == pcm

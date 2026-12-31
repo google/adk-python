@@ -31,7 +31,9 @@ LIVE_INPUT_RATE_HZ = 16000
 LIVE_OUTPUT_RATE_HZ = 24000
 LIVE_INPUT_MIME_TYPE = "audio/pcm;rate=16000"
 
-_RATE_RE = re.compile(r"(?:^|;)\s*rate\s*=\s*(\d+)\s*(?=;|$)", re.IGNORECASE)
+_RATE_RE = re.compile(
+    r'(?:^|;)\s*rate\s*=\s*("\d+"|\d+)\s*(?=;|$)', re.IGNORECASE
+)
 
 
 def parse_sample_rate(mime_type: str | None, default: int) -> int:
@@ -39,7 +41,7 @@ def parse_sample_rate(mime_type: str | None, default: int) -> int:
   if not mime_type:
     return default
   match = _RATE_RE.search(mime_type)
-  return int(match.group(1)) if match else default
+  return int(match.group(1).strip('"')) if match else default
 
 
 def resample_pcm16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
