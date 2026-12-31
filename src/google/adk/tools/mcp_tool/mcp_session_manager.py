@@ -38,6 +38,7 @@ from typing import runtime_checkable
 from typing import TextIO
 from typing import TYPE_CHECKING
 import urllib.parse
+import weakref
 
 import google.auth
 import google.auth.credentials
@@ -852,7 +853,17 @@ class MCPSessionManager:
     # Map of event loops to their respective locks to prevent race conditions
     # across different event loops in session creation.
     self._session_lock_map: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
-    self._lock_map_lock = threading.Lock()
+    # Reentrant for the same reason as `_use_count_lock`: a stranded call that
+    # is garbage collected under this lock may try to open its session again.
+    self._lock_map_lock = threading.RLock()
+
+    # Locks by loop-scoped key: one per session being looked up or opened, and
+    # one per loop for the mTLS probe. Each lives only while a caller holds or
+    # awaits it, so rotating credentials do not pile up here.
+    self._key_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+        weakref.WeakValueDictionary()
+    )
+
     self._session_id_to_key: dict[str, str] = {}
     self._active_debug_lists: dict[str, list[dict[str, Any]]] = {}
 
@@ -893,6 +904,11 @@ class MCPSessionManager:
       if current_loop not in self._session_lock_map:
         self._session_lock_map[current_loop] = asyncio.Lock()
       return self._session_lock_map[current_loop]
+
+  def _key_lock(self, key: str) -> asyncio.Lock:
+    """Returns the lock shared by the current callers of a loop-scoped key."""
+    with self._lock_map_lock:
+      return self._key_locks.setdefault(key, asyncio.Lock())
 
   async def _get_mtls_transport(self) -> _GoogleAuthAsyncTransport | None:
     """Attempts to create a _GoogleAuthAsyncTransport for mTLS, caching the outcome per loop."""
@@ -1107,8 +1123,8 @@ class MCPSessionManager:
 
     Note: This method reads from the session-context pool without acquiring
     ``_session_lock``. This is safe because it is called immediately after
-    ``create_session()`` (which populates the entry under the lock) within
-    the same task, and dict reads are atomic in CPython.
+    ``create_session()`` (which populates the entry) within the same task,
+    and dict reads are atomic in CPython.
 
     Args:
         headers: Optional headers used to identify the session.
@@ -1569,10 +1585,9 @@ class MCPSessionManager:
         exit_stack: The AsyncExitStack managing the session resources.
         stored_loop: The event loop on which the session was created.
     """
-    try:
-      await self._close_exit_stack(session_key, exit_stack, stored_loop)
-    finally:
-      self._forget_session(session_key)
+    # Out of the pool first, so that nothing else closes it in the meantime.
+    self._forget_session(session_key)
+    await self._close_exit_stack(session_key, exit_stack, stored_loop)
 
   async def _close_exit_stack(
       self,
@@ -1786,17 +1801,21 @@ class MCPSessionManager:
 
     session_key = _loop_scoped_key(self._generate_session_key(merged_headers))
 
-    # Use async lock to prevent race conditions
     async with self._session_lock:
-      # Register the active debug list for this session key if available in context
-      debug_list = _http_debug_var.get(None)
-      if debug_list is not None:
-        self._set_active_debug_list(session_key, debug_list)
-
       # Forget closed loops first, so the sweep never schedules a teardown
       # that their loop can no longer run.
       self._forget_closed_loop_sessions()
       self._evict_idle_sessions(keep_key=session_key)
+      key_lock = self._key_lock(session_key)
+
+    # Opening a session waits for the server, so only callers of the same
+    # session queue behind it. Never take `_session_lock` in here: `close()`
+    # holds it while it waits for these locks.
+    async with key_lock:
+      # Register the active debug list for this session key if available in context
+      debug_list = _http_debug_var.get(None)
+      if debug_list is not None:
+        self._set_active_debug_list(session_key, debug_list)
 
       # Check if we have an existing session
       if session_key in self._sessions:
@@ -1843,7 +1862,9 @@ class MCPSessionManager:
 
       pooled = False
       try:
-        mtls_transport = await self._get_mtls_transport()
+        # One probe at a time: the sessions of this loop share its result.
+        async with self._key_lock(_loop_scoped_key('mtls')):
+          mtls_transport = await self._get_mtls_transport()
         client = self._create_client(
             merged_headers,
             mtls_transport=mtls_transport,
@@ -1921,6 +1942,7 @@ class MCPSessionManager:
 
     # Locks and file-like objects cannot be pickled
     state.pop('_lock_map_lock', None)
+    state.pop('_key_locks', None)
     state.pop('_use_count_lock', None)
     state.pop('_cross_loop_futures_lock', None)
     state.pop('_errlog', None)
@@ -1938,11 +1960,12 @@ class MCPSessionManager:
     self._eviction_tasks = set()
     self._cross_loop_cleanup_futures = {}
     self._session_lock_map = {}
+    self._key_locks = weakref.WeakValueDictionary()
     self._mtls_transports = {}
     self._mtls_probe_failed_at = {}
     self._session_id_to_key = {}
     self._active_debug_lists = {}
-    self._lock_map_lock = threading.Lock()
+    self._lock_map_lock = threading.RLock()
     self._use_count_lock = threading.RLock()
     self._cross_loop_futures_lock = threading.Lock()
     # If _errlog was removed during pickling, default to sys.stderr
@@ -1956,6 +1979,19 @@ class MCPSessionManager:
       self._prune_closed_cross_loop_futures_locked()
     active_session_context: SessionContext | None = None
     try:
+      # Let the callers that came first finish, so that nothing they open
+      # outlives this. New ones wait for `_session_lock`.
+      suffix = f'@loop{id(current_loop)}'
+      with self._lock_map_lock:
+        key_locks = [
+            lock
+            for key, lock in list(self._key_locks.items())
+            if key.endswith(suffix)
+        ]
+      for key_lock in key_locks:
+        async with key_lock:
+          pass
+
       for session_key in list(self._sessions):
         entry = self._sessions.pop(session_key, None)
         if entry is None:

@@ -126,6 +126,27 @@ class MockSessionContext:
     return await self._aexit_mock(exc_type, exc_val, exc_tb)
 
 
+class SlowSessionContext:
+  """Mock SessionContext that opens its session once `release` is set."""
+
+  _is_task_alive = True
+
+  def __init__(self):
+    self.session = MockClientSession()
+    self.started = asyncio.Event()
+    self.release = asyncio.Event()
+    self.closed = False
+
+  async def __aenter__(self):
+    self.started.set()
+    await self.release.wait()
+    return self.session
+
+  async def __aexit__(self, exc_type, exc_val, exc_tb):
+    self.closed = True
+    return False
+
+
 class HangingClient:
   """Mock MCP client whose connection never completes."""
 
@@ -1731,9 +1752,9 @@ class TestMCPSessionManager:
   async def test_hung_connect_fails_queued_callers_bounded(self):
     """A caller queued behind a hung connect must fail too, not hang.
 
-    `_session_lock` is manager-wide rather than per session key, so the
-    second caller is serialized behind the first; what this pins down is
-    that both fail within the bound instead of blocking forever.
+    The second caller asks for the same session, so it is serialized behind
+    the first; what this pins down is that both fail within the bound instead
+    of blocking forever.
     """
     manager = MCPSessionManager(
         StreamableHTTPConnectionParams(
@@ -1756,7 +1777,7 @@ class TestMCPSessionManager:
           # Let the first caller take the lock before the second queues up.
           await asyncio.sleep(0)
           blocked = asyncio.ensure_future(
-              manager.create_session(headers={"Authorization": "Bearer b"})
+              manager.create_session(headers={"Authorization": "Bearer a"})
           )
           results = await asyncio.wait_for(
               asyncio.gather(hung, blocked, return_exceptions=True),
@@ -1765,6 +1786,193 @@ class TestMCPSessionManager:
 
     assert all(isinstance(result, ConnectionError) for result in results)
     assert not manager._sessions
+
+  @contextlib.contextmanager
+  def _opening(self, manager, *contexts):
+    """Has `manager` open its next sessions through these contexts."""
+    with (
+        patch.object(manager, "_create_client", return_value=Mock()),
+        patch(
+            "google.adk.tools.mcp_tool.mcp_session_manager.SessionContext",
+            side_effect=contexts,
+        ),
+    ):
+      yield
+
+  @pytest.mark.asyncio
+  async def test_slow_connect_does_not_block_other_sessions(self):
+    """Only the callers of a session wait while the server opens it."""
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+    pooled, slow, other = (SlowSessionContext() for _ in range(3))
+    pooled.release.set()
+    other.release.set()
+
+    with self._opening(manager, pooled, slow, other):
+      await manager.create_session(headers={"x-user": "pooled"})
+      waiting = [
+          asyncio.ensure_future(
+              manager.create_session(headers={"x-user": "slow"})
+          )
+          for _ in range(2)
+      ]
+      await slow.started.wait()
+
+      # The bounds turn a regression into a failure rather than a hang.
+      reused = await asyncio.wait_for(
+          manager.create_session(headers={"x-user": "pooled"}), timeout=5.0
+      )
+      opened = await asyncio.wait_for(
+          manager.create_session(headers={"x-user": "other"}), timeout=5.0
+      )
+      assert not any(caller.done() for caller in waiting)
+
+      slow.release.set()
+      results = await asyncio.wait_for(asyncio.gather(*waiting), timeout=5.0)
+
+    assert reused is pooled.session
+    assert opened is other.session
+    # Both callers of the slow session got the one that was opened for them.
+    assert results == [slow.session, slow.session]
+    # Keys carry credentials that rotate, so none may stay behind.
+    assert not manager._key_locks
+
+  @pytest.mark.asyncio
+  async def test_slow_cleanup_of_a_dead_session_blocks_only_its_callers(self):
+    """Replacing one dead session must not hold up the rest of the pool."""
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+    loop = asyncio.get_running_loop()
+    dead, live = MockClientSession(), MockClientSession()
+    dead._read_stream._closed = True
+    wedged_stack = HangingAsyncExitStack()
+    dead_key = manager._session_key_for({"x-user": "dead"})
+    live_key = manager._session_key_for({"x-user": "live"})
+    manager._sessions[dead_key] = (dead, wedged_stack, loop)
+    manager._sessions[live_key] = (live, MockAsyncExitStack(), loop)
+    # Idle for long enough that the sweep would close it too.
+    manager._session_last_used[dead_key] = (
+        time.monotonic() - 10 * _SESSION_IDLE_TTL_SECONDS
+    )
+    replacement = SlowSessionContext()
+    replacement.release.set()
+
+    with self._opening(manager, replacement):
+      replacing = asyncio.ensure_future(
+          manager.create_session(headers={"x-user": "dead"})
+      )
+      await asyncio.wait_for(wedged_stack.aclose_started.wait(), timeout=5.0)
+
+      session = await asyncio.wait_for(
+          manager.create_session(headers={"x-user": "live"}), timeout=5.0
+      )
+      assert session is live
+      assert not manager._eviction_tasks
+      assert not replacement.started.is_set()
+
+      wedged_stack.release.set()
+      assert await asyncio.wait_for(replacing, timeout=5.0) is (
+          replacement.session
+      )
+
+  @pytest.mark.asyncio
+  async def test_close_closes_every_session_asked_for_before_it(self):
+    """A session must not outlive close() because it was still connecting."""
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+    ann, bob, later = (SlowSessionContext() for _ in range(3))
+    later.release.set()
+
+    with self._opening(manager, ann, bob, later):
+      # The second call for ann waits for the session the first one opens.
+      callers = [
+          asyncio.ensure_future(
+              manager.create_session(headers={"x-user": user})
+          )
+          for user in ("ann", "ann", "bob")
+      ]
+      await asyncio.wait_for(
+          asyncio.gather(ann.started.wait(), bob.started.wait()), timeout=5.0
+      )
+      closing = asyncio.ensure_future(manager.close())
+      await asyncio.sleep(0)
+      # Asked for after close(), so it is opened after it and stays pooled.
+      reopening = asyncio.ensure_future(
+          manager.create_session(headers={"x-user": "ann"})
+      )
+
+      for context in (ann, bob):
+        for _ in range(10):
+          await asyncio.sleep(0)
+        assert not closing.done()
+        assert not later.started.is_set()
+        context.release.set()
+
+      await asyncio.wait_for(closing, timeout=5.0)
+      assert ann.closed and bob.closed
+      assert await asyncio.gather(*callers) == [
+          ann.session,
+          ann.session,
+          bob.session,
+      ]
+      assert await asyncio.wait_for(reopening, timeout=5.0) is later.session
+
+    assert [entry[0] for entry in manager._sessions.values()] == [later.session]
+    assert not later.closed
+
+  @pytest.mark.asyncio
+  async def test_close_does_not_wait_for_sessions_opening_on_another_loop(self):
+    """An asyncio.Lock can only be awaited on the loop of its callers."""
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+    slow = SlowSessionContext()
+
+    with _running_event_loop() as other_loop, self._opening(manager, slow):
+      opening = asyncio.run_coroutine_threadsafe(
+          manager.create_session(), other_loop
+      )
+      while not slow.started.is_set():
+        await asyncio.sleep(0.01)
+
+      await asyncio.wait_for(manager.close(), timeout=5.0)
+      assert not opening.done()
+
+      other_loop.call_soon_threadsafe(slow.release.set)
+      session = await asyncio.wait_for(asyncio.wrap_future(opening), 5.0)
+      assert session is slow.session
+
+  @pytest.mark.asyncio
+  async def test_close_cancelled_behind_a_slow_connect_detaches_the_pool(self):
+    """Giving up on a connecting session must not leave the others open."""
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+    pooled, slow = SlowSessionContext(), SlowSessionContext()
+    pooled.release.set()
+
+    with self._opening(manager, pooled, slow):
+      await manager.create_session(headers={"x-user": "pooled"})
+      opening = asyncio.ensure_future(
+          manager.create_session(headers={"x-user": "slow"})
+      )
+      await slow.started.wait()
+      closing = asyncio.ensure_future(manager.close())
+      await asyncio.sleep(0)
+      closing.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await closing
+
+      await asyncio.wait_for(
+          asyncio.gather(*manager._eviction_tasks), timeout=5.0
+      )
+      assert pooled.closed
+
+      slow.release.set()
+      assert await opening is slow.session
 
   @pytest.mark.asyncio
   async def test_bounded_connect_closes_the_http_client(self):
@@ -3353,6 +3561,15 @@ class TestMCPSessionManager:
 
     assert session_key not in manager._session_use_counts
 
+  def test_lock_map_lock_is_reentrant(self):
+    """A stranded call can need this lock too, and on the thread that holds it."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+
+    with manager._lock_map_lock:
+      # Fails fast, rather than deadlocking, if the lock is not reentrant.
+      assert manager._lock_map_lock.acquire(blocking=False)
+      manager._lock_map_lock.release()
+
   @pytest.mark.asyncio
   @pytest.mark.parametrize(
       ("error", "raised"),
@@ -3430,6 +3647,7 @@ class TestMCPSessionManager:
     assert unpickled._session_last_used == {}
     assert not unpickled._cross_loop_cleanup_futures
     assert unpickled._session_lock_map == {}
+    assert not unpickled._key_locks
     assert isinstance(unpickled._lock_map_lock, type(manager._lock_map_lock))
     assert unpickled._lock_map_lock is not manager._lock_map_lock
     assert isinstance(
@@ -3614,6 +3832,35 @@ class TestMCPSessionManager:
               await manager.create_session(
                   headers={"Authorization": f"Bearer {index}"}
               )
+
+    assert len(manager._sessions) == 3
+    assert mock_auth_default.call_count == 1
+
+  @pytest.mark.asyncio
+  @pytest.mark.skipif(not AIO_SUPPORTED, reason="google.auth.aio not supported")
+  async def test_mtls_probe_runs_once_for_sessions_opened_together(self):
+    """Sessions that open at the same time wait for one probe and share it."""
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="https://example.com/mcp")
+    )
+
+    with (
+        patch.dict("os.environ", {"GOOGLE_API_USE_CLIENT_CERTIFICATE": "true"}),
+        patch(
+            "google.auth.default", side_effect=Exception("no credentials")
+        ) as mock_auth_default,
+        patch.object(manager, "_create_client", return_value=Mock()),
+        patch(
+            "google.adk.tools.mcp_tool.mcp_session_manager.SessionContext",
+            side_effect=lambda **_: MockSessionContext(
+                session=MockClientSession()
+            ),
+        ),
+    ):
+      await asyncio.gather(*(
+          manager.create_session(headers={"Authorization": f"Bearer {index}"})
+          for index in range(3)
+      ))
 
     assert len(manager._sessions) == 3
     assert mock_auth_default.call_count == 1
