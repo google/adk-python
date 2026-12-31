@@ -42,6 +42,12 @@ from pydantic import ValidationError
 
 logger = logging.getLogger("google_adk." + __name__)
 
+# WIF (external_account), impersonated, and service-account credentials have
+# requires_scopes=True and no default scopes, so google.auth.default() must be
+# given a scope explicitly or token refresh fails with 400 INVALID_ARGUMENT /
+# invalid_scope.
+_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+
 # Registry resource ids (e.g. "cloud.google.com-agent-platform-eval-flywheel"
 # for Google-published skills) are a different namespace from SKILL.md
 # frontmatter names: they are not required to be kebab/snake-case and may
@@ -137,7 +143,9 @@ class GCPSkillRegistry(SkillRegistry):
     """Refreshes credentials and returns authorization headers."""
     if self._credentials is None:
       try:
-        self._credentials, _ = google.auth.default()
+        self._credentials, _ = google.auth.default(
+            scopes=[_CLOUD_PLATFORM_SCOPE]
+        )
       except google.auth.exceptions.DefaultCredentialsError as e:
         raise RuntimeError(
             f"Failed to get default Google Cloud credentials: {e}"
