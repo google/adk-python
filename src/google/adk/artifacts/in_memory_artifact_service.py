@@ -255,6 +255,12 @@ class InMemoryArtifactService(BaseArtifactService, BaseModel):
     )
     filenames = []
     for path in self.artifacts:
+      entries = self.artifacts.get(path)
+      if not entries:
+        continue
+      latest = entries[-1].data
+      if latest == types.Part() or artifact_util._is_rewind_tombstone(latest):
+        continue
       if session_prefix and path.startswith(session_prefix):
         filename = path.removeprefix(session_prefix)
         filenames.append(filename)

@@ -380,6 +380,32 @@ def _list_versions_on_disk(artifact_dir: Path) -> list[int]:
   return sorted(versions)
 
 
+def _latest_version_is_rewind_tombstone(artifact_dir: Path) -> bool:
+  """Returns whether the newest version holds a rewind tombstone marker."""
+  versions = _list_versions_on_disk(artifact_dir)
+  if not versions:
+    return False
+  version = versions[-1]
+  metadata = _read_metadata(_metadata_path(artifact_dir, version))
+  mime_type = metadata.mime_type if metadata else None
+  if not mime_type or (metadata and metadata.file_uri):
+    return False
+  content_path = (
+      _versions_dir(artifact_dir) / str(version) / artifact_dir.name
+  )
+  data = _read_bytes_if_present(content_path)
+  if data is None:
+    return False
+  artifact = types.Part(
+      inline_data=types.Blob(
+          mime_type=mime_type,
+          data=data,
+          display_name=metadata.display_name if metadata else None,
+      )
+  )
+  return artifact_util._is_rewind_tombstone(artifact)
+
+
 def _reserve_version_dir(artifact_dir: Path) -> tuple[int, Path, Path]:
   """Atomically reserves a version and returns its staging and final paths."""
   versions_dir = _versions_dir(artifact_dir)
@@ -842,6 +868,8 @@ class FileArtifactService(BaseArtifactService):
     if session_id is not None:
       session_root = _session_artifacts_dir(base_root, session_id)
       for artifact_dir in _iter_artifact_dirs(session_root):
+        if _latest_version_is_rewind_tombstone(artifact_dir):
+          continue
         metadata = self._latest_metadata(artifact_dir)
         if metadata and metadata.file_name:
           filenames.add(str(metadata.file_name))
@@ -851,6 +879,8 @@ class FileArtifactService(BaseArtifactService):
 
     user_root = _user_artifacts_dir(base_root)
     for artifact_dir in _iter_artifact_dirs(user_root):
+      if _latest_version_is_rewind_tombstone(artifact_dir):
+        continue
       metadata = self._latest_metadata(artifact_dir)
       if metadata and metadata.file_name:
         filenames.add(str(metadata.file_name))
