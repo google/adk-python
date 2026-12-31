@@ -1266,6 +1266,36 @@ async def test_parent_node_retries_on_dynamic_child_failure():
 
 
 @pytest.mark.asyncio
+async def test_parent_node_waits_before_retrying_after_a_child_failure():
+  """A parent node waits its retry delay before it runs a failed child again."""
+  runs = 0
+
+  @node
+  async def flaky_child(ctx: Context):
+    nonlocal runs
+    runs += 1
+    if runs == 1:
+      raise CustomRetryableError('Dynamic child failed')
+    return 'recovered'
+
+  @node(
+      rerun_on_resume=True,
+      retry_config=RetryConfig(max_attempts=2, initial_delay=5.0, jitter=0.0),
+  )
+  async def parent_node(ctx: Context):
+    return await ctx.run_node(flaky_child)
+
+  wf = Workflow(name='wf', edges=[(START, parent_node)])
+  with mock.patch.object(
+      asyncio, 'sleep', new_callable=mock.AsyncMock
+  ) as mock_sleep:
+    await _run_workflow(wf)
+
+  mock_sleep.assert_any_await(5.0)
+  assert runs == 2
+
+
+@pytest.mark.asyncio
 async def test_parent_node_retries_on_dynamic_sub_workflow_failure():
   """A parent node with retry_config retries when a dynamic Workflow child fails.
 
