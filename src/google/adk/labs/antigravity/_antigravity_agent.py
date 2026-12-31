@@ -28,6 +28,7 @@ the harness can reach one.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 import dataclasses
 import logging
 import sys
@@ -54,6 +55,7 @@ from ...agents.context import Context
 from ...agents.invocation_context import InvocationContext
 from ...events.event import Event
 from ...events.event_actions import EventActions
+from ...plugins.base_plugin import BasePlugin
 from ...utils._agent_mode import AgentMode
 from ...utils._agent_mode import SingleTurnAgentMode
 from ...utils.content_utils import to_user_content
@@ -305,9 +307,26 @@ class AntigravityAgent(BaseAgent):
     # arguments before the harness sends the empty `ActionInvokeSubagent` step.
     return SubagentCallCapture
 
+  @staticmethod
+  def _caller_plugins(ctx: InvocationContext) -> Sequence[BasePlugin] | None:
+    # Minimal test doubles pass a MagicMock context whose auto-created
+    # attributes are not real plugin sequences.
+    try:
+      raw_plugins = ctx.plugin_manager.plugins
+    except AttributeError:
+      return None
+    if isinstance(raw_plugins, Sequence) and not isinstance(
+        raw_plugins, (str, bytes)
+    ):
+      return raw_plugins
+    return None
+
   def _build_sdk_config(
       self,
       tool_results: ToolResultBuffer | None = None,
+      *,
+      plugins: Sequence[BasePlugin] | None = None,
+      parent_invocation_id: str | None = None,
   ) -> AgentConfig:
     self._validate_sub_agents()
     # Copied because the Antigravity SDK `Agent`'s AsyncExitStack is
@@ -315,7 +334,12 @@ class AntigravityAgent(BaseAgent):
     config = self.config.model_copy(deep=True)
     if self.sub_agents:
       config.tools = list(config.tools) + [
-          make_sub_agent_tool(child) for child in self.sub_agents
+          make_sub_agent_tool(
+              child,
+              plugins=plugins,
+              parent_invocation_id=parent_invocation_id,
+          )
+          for child in self.sub_agents
       ]
     if tool_results is not None:
       # Both halves: success reports on `post_tool_call`, failure on
@@ -369,7 +393,11 @@ class AntigravityAgent(BaseAgent):
     return self._conversation_id_event(ctx, conversation_id)
 
   async def _enter_sdk_agent(
-      self, conversation_id: str | None = None
+      self,
+      conversation_id: str | None = None,
+      *,
+      plugins: Sequence[BasePlugin] | None = None,
+      parent_invocation_id: str | None = None,
   ) -> _ActiveConversation:
     # Enable tool-result capture whenever ADK sub_agents, SDK client tools, or
     # SDK subagents are configured.
@@ -380,7 +408,11 @@ class AntigravityAgent(BaseAgent):
         or self.config.subagents
     )
     tool_results = self._tool_result_capture_cls() if has_client_tools else None
-    config = self._build_sdk_config(tool_results)
+    config = self._build_sdk_config(
+        tool_results,
+        plugins=plugins,
+        parent_invocation_id=parent_invocation_id,
+    )
     if conversation_id:
       config.conversation_id = conversation_id
       # CREATE_OR_RESUME is the only mode that survives a store that is no
@@ -403,8 +435,12 @@ class AntigravityAgent(BaseAgent):
   async def _run_async_impl(
       self, ctx: InvocationContext
   ) -> AsyncGenerator[Event, None]:
+    plugins = self._caller_plugins(ctx)
+    parent_invocation_id = ctx.invocation_id if plugins else None
     if self.mode == AgentMode.SINGLE_TURN:
-      active = await self._enter_sdk_agent()
+      active = await self._enter_sdk_agent(
+          plugins=plugins, parent_invocation_id=parent_invocation_id
+      )
       async with active:
         async for event in self._run_turn(active, ctx):
           yield event
@@ -413,7 +449,9 @@ class AntigravityAgent(BaseAgent):
     stored_id: str | None = ctx.session.state.get(
         self._conversation_id_state_key()
     )
-    active = await self._enter_sdk_agent(stored_id)
+    active = await self._enter_sdk_agent(
+        stored_id, plugins=plugins, parent_invocation_id=parent_invocation_id
+    )
 
     async with active:
       if stored_id and self._resume_was_silently_dropped(active):

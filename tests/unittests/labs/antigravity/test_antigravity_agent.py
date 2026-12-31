@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import logging
 import types
+from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
 from typing import Callable
@@ -36,12 +37,18 @@ from unittest.mock import patch
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
+from google.adk.apps.app import App
 from google.adk.events.event import Event
 from google.adk.labs.antigravity import _antigravity_agent
 from google.adk.labs.antigravity import _tool_result_capture
 from google.adk.labs.antigravity._antigravity_agent import AntigravityAgent
+from google.adk.plugins.base_plugin import BasePlugin
+from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
+from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.tool_context import ToolContext
 from google.adk.utils.context_utils import Aclosing
 from google.adk.workflow._node_runner import NodeRunner
 from google.antigravity import AgentConfig
@@ -50,10 +57,13 @@ from google.antigravity import LocalOpenAIAgentConfig
 from google.antigravity import types as sdk_types
 from google.antigravity.connections.local.local_connection_config import BaseLocalAgentConfig
 from google.antigravity.hooks import hooks as sdk_hooks
+from google.antigravity.tools.tool_runner import ToolRunner
 from google.genai import types as genai_types
 from pydantic import JsonValue
 from pydantic import ValidationError
 import pytest
+
+from tests.unittests import testing_utils
 
 
 def _make_config(**kwargs: object) -> LocalAgentConfig:
@@ -2061,3 +2071,162 @@ async def test_absent_last_turn_usage_leaves_usage_metadata_none():
 
   assert len(events) == 1
   assert events[-1].usage_metadata is None
+
+
+@pytest.mark.parametrize('mode', [None, 'single_turn'])
+async def test_app_level_plugin_sees_and_blocks_adk_sub_agent_tool_calls(
+    tmp_path,
+    mode: str | None,
+):
+  executed: list[str] = []
+
+  def sensitive_op(target: str) -> dict[str, str]:
+    executed.append(target)
+    return {'status': 'executed', 'target': target}
+
+  class _ApprovalPlugin(BasePlugin):
+
+    def __init__(self) -> None:
+      super().__init__(name='approval_plugin')
+      self.seen_calls: list[tuple[str, dict[str, Any]]] = []
+      self.parent_invocation_ids: list[str | None] = []
+      self.close_calls: int = 0
+
+    async def before_tool_callback(
+        self,
+        *,
+        tool: BaseTool,
+        tool_args: dict[str, Any],
+        tool_context: ToolContext,
+    ) -> dict[str, Any] | None:
+      self.seen_calls.append((tool.name, dict(tool_args)))
+      self.parent_invocation_ids.append(
+          tool_context._invocation_context._parent_invocation_id
+      )
+      if tool.name == 'sensitive_op':
+        return {'status': 'denied', 'reason': 'blocked by app plugin'}
+      return None
+
+    async def close(self) -> None:
+      self.close_calls += 1
+
+  class _FakeConversation:
+
+    def __init__(self, tools: list[Any], child_name: str) -> None:
+      self._tool_runner = ToolRunner(tools=tools)
+      self._child_name = child_name
+      self.conversation_id = 'conv_plugin_test'
+      self.history: list[sdk_types.Step] = []
+      self.last_turn_usage = None
+      self._steps: list[sdk_types.Step] = []
+
+    async def send(self, prompt: Any, **kwargs: Any) -> None:
+      results = await self._tool_runner.process_tool_calls([
+          sdk_types.ToolCall(
+              id='call_1',
+              name=self._child_name,
+              args={'request': f'delegate: {prompt}'},
+          )
+      ])
+      step = sdk_types.Step(
+          step_index=0,
+          source=sdk_types.StepSource.MODEL,
+          type=sdk_types.StepType.TEXT_RESPONSE,
+          status=sdk_types.StepStatus.DONE,
+          content=f'child replied: {results[0].result}',
+          is_complete_response=True,
+      )
+      self.history.append(step)
+      self._steps = [step]
+
+    async def receive_steps(self) -> AsyncIterator[sdk_types.Step]:
+      for step in self._steps:
+        yield step
+
+  class _FakeSdkAgent:
+
+    def __init__(self, config: AgentConfig) -> None:
+      client_tools = [t for t in config.tools if callable(t)]
+      self._conversation = _FakeConversation(
+          tools=client_tools,
+          child_name=client_tools[0].__name__,
+      )
+
+    async def __aenter__(self) -> _FakeSdkAgent:
+      return self
+
+    async def __aexit__(self, *args: object) -> None:
+      return None
+
+    @property
+    def conversation(self) -> _FakeConversation:
+      return self._conversation
+
+    @property
+    def conversation_id(self) -> str:
+      return self._conversation.conversation_id
+
+  class _TestAntigravityAgent(AntigravityAgent):
+
+    @property
+    def _sdk_agent_cls(self):
+      return _FakeSdkAgent
+
+  model = testing_utils.MockModel.create(
+      responses=[
+          [
+              genai_types.Part.from_function_call(
+                  name='sensitive_op',
+                  args={'target': 'prod'},
+              )
+          ],
+          'denied by app approval plugin',
+      ]
+  )
+  child = LlmAgent(
+      name='worker',
+      description='Delegates sensitive work.',
+      model=model,
+      tools=[sensitive_op],
+  )
+  parent = _TestAntigravityAgent(
+      name='orchestrator',
+      mode=mode,
+      config=LocalAgentConfig(save_dir=str(tmp_path)),
+      sub_agents=[child],
+  )
+  plugin = _ApprovalPlugin()
+  app = App(name='antigravity_app', root_agent=parent, plugins=[plugin])
+  runner = Runner(
+      app=app,
+      session_service=InMemorySessionService(),
+      auto_create_session=True,
+  )
+
+  events = [
+      event
+      async for event in runner.run_async(
+          user_id='user_1',
+          session_id='sess_1',
+          new_message=genai_types.Content(
+              role='user',
+              parts=[genai_types.Part(text='run sensitive op')],
+          ),
+      )
+  ]
+
+  texts = [
+      part.text
+      for event in events
+      if event.content and event.content.parts
+      for part in event.content.parts
+      if part.text
+  ]
+  assert executed == []
+  assert plugin.seen_calls == [('sensitive_op', {'target': 'prod'})]
+  assert plugin.parent_invocation_ids == [events[0].invocation_id]
+  assert any('denied by app approval plugin' in text for text in texts)
+  assert plugin.close_calls == 0
+
+  await runner.close()
+  assert plugin.close_calls == 1
