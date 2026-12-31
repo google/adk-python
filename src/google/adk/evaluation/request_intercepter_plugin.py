@@ -79,6 +79,11 @@ class _RequestIntercepterPlugin(BasePlugin):
       )
     return None
 
+  @staticmethod
+  def is_model_response(llm_response: LlmResponse) -> bool:
+    """Returns whether this plugin saw the response come from a model."""
+    return _LLM_REQUEST_ID_KEY in (llm_response.custom_metadata or {})
+
   def get_model_request(self, llm_response: LlmResponse) -> LlmRequest | None:
     """Fetches the request object, if found."""
     if (
