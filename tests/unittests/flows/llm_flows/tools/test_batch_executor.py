@@ -39,6 +39,8 @@ from google.adk.workflow._errors import NodeInterruptedError
 from google.genai import types
 import pytest
 
+from .... import testing_utils
+
 
 def test_deep_merge_dicts_basic() -> None:
   d1 = {'a': 1, 'nested': {'x': 10}}
@@ -145,6 +147,152 @@ def test_merge_parallel_events_keeps_model_in_dict_typed() -> None:
   assert isinstance(
       merged.actions.state_delta['key']['metadata'], types.GroundingMetadata
   )
+
+
+_GROUNDING_METADATA_KEY = 'temp:_adk_grounding_metadata'
+
+
+def _grounding_event(value: object) -> Event:
+  return _state_delta_event({_GROUNDING_METADATA_KEY: value})
+
+
+@pytest.mark.parametrize('extra', [{}, None, {'groundingChunks': 'invalid'}])
+def test_merge_parallel_function_response_events_keeps_grounding_citations(
+    extra: object,
+) -> None:
+  first = {
+      'webSearchQueries': ['first'],
+      'groundingChunks': [{'web': {'uri': 'a'}}, {'web': {'uri': 'b'}}],
+      'groundingSupports': [{'groundingChunkIndices': [0, 1]}],
+      'searchEntryPoint': {'renderedContent': 'first'},
+  }
+  last = types.GroundingMetadata.model_validate({
+      'webSearchQueries': ['last'],
+      'groundingChunks': [{'web': {'uri': 'c'}}],
+      'groundingSupports': [
+          {'groundingChunkIndices': [0], 'renderedParts': [0]}
+      ],
+      'googleMapsWidgetContextToken': 'last',
+  })
+
+  merged = _batch_tool_executor.merge_parallel_function_response_events([
+      _grounding_event(first),
+      _grounding_event({'retrievalQueries': ['middle']}),
+      _grounding_event(extra),
+      _grounding_event(last),
+  ])
+
+  # Sources of every call are kept, later citations are shifted past the
+  # chunks of earlier calls, and other fields come from the last valid call.
+  metadata = types.GroundingMetadata.model_validate(
+      merged.actions.state_delta[_GROUNDING_METADATA_KEY]
+  )
+  assert [chunk.web.uri for chunk in metadata.grounding_chunks] == [
+      'a',
+      'b',
+      'c',
+  ]
+  assert [s.grounding_chunk_indices for s in metadata.grounding_supports] == [
+      [0, 1],
+      [2],
+  ]
+  assert metadata.grounding_supports[-1].rendered_parts == [0]
+  assert metadata.web_search_queries == ['first', 'last']
+  assert metadata.retrieval_queries == ['middle']
+  assert metadata.search_entry_point is None
+  assert metadata.google_maps_widget_context_token == 'last'
+  assert last.grounding_supports[0].grounding_chunk_indices == [0]
+
+
+def test_merge_parallel_function_response_events_keeps_single_grounding_value() -> (
+    None
+):
+  metadata = types.GroundingMetadata(web_search_queries=['query'])
+
+  merged = _batch_tool_executor.merge_parallel_function_response_events([
+      _grounding_event(metadata),
+      Event(invocation_id='inv-1', author='agent'),
+  ])
+
+  assert (
+      types.GroundingMetadata.model_validate(
+          merged.actions.state_delta[_GROUNDING_METADATA_KEY]
+      )
+      == metadata
+  )
+
+
+def test_merge_parallel_function_response_events_keeps_invalid_grounding_values() -> (
+    None
+):
+  merged = _batch_tool_executor.merge_parallel_function_response_events([
+      _grounding_event({'foo': 'bar'}),
+      _grounding_event({'foo': 'baz'}),
+  ])
+
+  assert merged.actions.state_delta[_GROUNDING_METADATA_KEY] == {'foo': 'baz'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('as_dict', [False, True], ids=['typed', 'dict'])
+async def test_parallel_grounding_survives_latest_state_writes(
+    as_dict: bool,
+) -> None:
+  """Combined citations survive latest-write reconciliation."""
+  second_written = asyncio.Event()
+
+  def payload(query: str, uri: str) -> object:
+    data = {
+        'webSearchQueries': [query],
+        'groundingChunks': [{'web': {'uri': uri}}],
+        'groundingSupports': [{'groundingChunkIndices': [0]}],
+    }
+    return data if as_dict else types.GroundingMetadata.model_validate(data)
+
+  async def search(
+      query: str, uri: str, tool_context: ToolContext
+  ) -> dict[str, str]:
+    if query == 'first':
+      await asyncio.wait_for(second_written.wait(), timeout=5)
+    tool_context.state[_GROUNDING_METADATA_KEY] = payload(query, uri)
+    tool_context.state['last_writer'] = query
+    if query == 'second':
+      second_written.set()
+    return {'query': query}
+
+  tool = FunctionTool(search)
+  agent = LlmAgent(name='root', tools=[tool])
+  invocation_context = await testing_utils.create_invocation_context(agent)
+  merged = await _batch_tool_executor.handle_function_call_list_async(
+      invocation_context,
+      [
+          types.FunctionCall(
+              name='search',
+              id='call-1',
+              args={'query': 'first', 'uri': 'https://a.test'},
+          ),
+          types.FunctionCall(
+              name='search',
+              id='call-2',
+              args={'query': 'second', 'uri': 'https://b.test'},
+          ),
+      ],
+      {'search': tool},
+  )
+
+  assert merged is not None
+  assert merged.actions.state_delta['last_writer'] == 'first'
+  metadata = merged.actions.state_delta[_GROUNDING_METADATA_KEY]
+  assert isinstance(metadata, types.GroundingMetadata)
+  assert metadata.web_search_queries == ['first', 'second']
+  assert [chunk.web.uri for chunk in metadata.grounding_chunks] == [
+      'https://a.test',
+      'https://b.test',
+  ]
+  assert [s.grounding_chunk_indices for s in metadata.grounding_supports] == [
+      [0],
+      [1],
+  ]
 
 
 @pytest.mark.asyncio
