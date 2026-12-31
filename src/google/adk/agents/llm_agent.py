@@ -1130,7 +1130,7 @@ class LlmAgent(BaseAgent, abc.ABC):
       )
       return
 
-    if not self.output_key:
+    if not self.output_key and not self.output_schema:
       return
 
     # Task mode agents deliver their final output via finish_task, not intermediate
@@ -1164,7 +1164,8 @@ class LlmAgent(BaseAgent, abc.ABC):
         if not result.strip():
           return
         result = validate_schema(self.output_schema, result)
-      event.actions.state_delta[self.output_key] = result
+      if self.output_key:
+        event.actions.state_delta[self.output_key] = result
 
   def __maybe_accumulate_streaming_output(
       self, event: Event, accumulator: str

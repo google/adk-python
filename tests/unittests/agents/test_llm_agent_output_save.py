@@ -23,6 +23,7 @@ from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.genai import types
 from pydantic import BaseModel
+from pydantic import ValidationError
 import pytest
 
 from .. import testing_utils
@@ -149,6 +150,19 @@ class TestLlmAgentOutputSave:
     # Should save parsed and validated output
     expected_output = {"message": "Hello", "confidence": 0.95}
     assert event.actions.state_delta["result"] == expected_output
+
+  def test_maybe_save_output_to_state_validates_schema_without_key(self):
+    """Test that output is validated with a schema even without output_key."""
+    agent = LlmAgent(name="test_agent", output_schema=MockOutputSchema)
+    event = create_test_event(
+        author="test_agent",
+        content_text='{"message": "Hello", "confidence": "invalid"}',
+    )
+
+    with pytest.raises(ValidationError):
+      agent._LlmAgent__maybe_save_output_to_state(event)
+
+    assert len(event.actions.state_delta) == 0
 
   def test_maybe_save_output_to_state_task_mode_skips_intermediate_text(self):
     """Test that intermediate conversational text in task mode is skipped for output_key."""

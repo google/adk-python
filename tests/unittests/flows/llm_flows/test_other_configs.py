@@ -25,7 +25,7 @@ def test_output_schema():
     custom_field: str
 
   response = [
-      'response1',
+      '{"custom_field": "response1"}',
   ]
   mockModel = testing_utils.MockModel.create(responses=response)
   root_agent = Agent(
@@ -39,7 +39,7 @@ def test_output_schema():
   runner = testing_utils.InMemoryRunner(root_agent)
 
   assert testing_utils.simplify_events(runner.run('test1')) == [
-      ('root_agent', 'response1'),
+      ('root_agent', '{"custom_field": "response1"}'),
   ]
   assert len(mockModel.requests) == 1
   assert mockModel.requests[0].config.response_schema == CustomOutput
