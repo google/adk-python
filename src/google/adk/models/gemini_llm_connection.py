@@ -63,7 +63,9 @@ class GeminiLlmConnection(BaseLlmConnection):
         model_version
     )
 
-  async def send_history(self, history: list[types.Content]) -> None:
+  async def send_history(
+      self, history: list[types.Content], *, turn_complete: bool | None = None
+  ) -> None:
     """Sends the conversation history to the gemini model.
 
     You call this method right after setting up the model connection.
@@ -72,6 +74,11 @@ class GeminiLlmConnection(BaseLlmConnection):
 
     Args:
       history: The conversation history to send to the model.
+      turn_complete: Whether the replayed history asks for an immediate model
+        response. `None` infers it from the last filtered content's role, as
+        before. An explicit value suppresses the synthetic Gemini 3.x Live
+        response trigger when it is `False`, so a replayed completed turn does
+        not make the model answer again.
     """
 
     # TODO: Remove this filter and translate unary contents to streaming
@@ -92,7 +99,8 @@ class GeminiLlmConnection(BaseLlmConnection):
     if contents:
       logger.debug('Sending history to live connection: %s', contents)
       turns: list[types.Content | types.ContentDict] = [*contents]
-      turn_complete = contents[-1].role == 'user'
+      if turn_complete is None:
+        turn_complete = contents[-1].role == 'user'
       await self._gemini_session.send_client_content(
           turns=turns,
           turn_complete=turn_complete,
