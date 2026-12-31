@@ -1344,6 +1344,63 @@ def test_safe_json_serialize_keeps_non_ascii_text_in_converted_payload():
   assert serialized == '{"city": "Zürich", "on": "2026-12-01"}'
 
 
+def test_safe_json_serialize_non_finite_floats_with_date_are_null():
+  class _Reading(BaseModel):
+    value: float
+    missing: str | None = None
+
+  def reject_constant(value: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+  payload = {
+      "day": datetime.date(2026, 12, 1),
+      "nan": float("nan"),
+      "positive_inf": float("inf"),
+      "negative_inf": float("-inf"),
+      "nested": [
+          {"value": float("nan")},
+          (float("inf"),),
+          {float("-inf")},
+      ],
+      "model": _Reading(value=float("nan")),
+      "finite": 1.5,
+      "decimal": decimal.Decimal("12.50"),
+      "missing": None,
+      "text": "NaN",
+  }
+
+  serialized = _safe_json_serialize(payload)
+  parsed = json.loads(serialized, parse_constant=reject_constant)
+
+  assert parsed == {
+      "day": "2026-12-01",
+      "nan": None,
+      "positive_inf": None,
+      "negative_inf": None,
+      "nested": [{"value": None}, [None], [None]],
+      "model": {"value": None},
+      "finite": 1.5,
+      "decimal": "12.50",
+      "missing": None,
+      "text": "NaN",
+  }
+  json.dumps(parsed, allow_nan=False)
+
+
+def test_safe_json_serialize_non_finite_floats_without_date_are_null():
+  def reject_constant(value: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+  payload = {
+      "values": [float("nan"), float("inf"), float("-inf"), 2.5],
+      "missing": None,
+  }
+
+  assert json.loads(
+      _safe_json_serialize(payload), parse_constant=reject_constant
+  ) == {"values": [None, None, None, 2.5], "missing": None}
+
+
 def test_safe_json_serialize_unknown_nested_value_falls_back_to_str():
   class _NotJsonable:
 

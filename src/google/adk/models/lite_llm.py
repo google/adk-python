@@ -1510,14 +1510,23 @@ def _safe_json_serialize(obj: object) -> str:
 
   try:
     # Try direct JSON serialization first
-    return json.dumps(obj, ensure_ascii=False)
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False)
   except (TypeError, ValueError, OverflowError, RecursionError):
     pass
   try:
     jsonable = to_jsonable_python(
-        obj, by_alias=False, exclude_none=True, bytes_mode="base64"
+        obj,
+        by_alias=False,
+        exclude_none=True,
+        bytes_mode="base64",
+        inf_nan_mode="null",
     )
-    return json.dumps(jsonable, ensure_ascii=False)
+    try:
+      return json.dumps(jsonable, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+      # Pydantic model fields can retain non-finite floats after conversion.
+      jsonable = to_jsonable_python(jsonable, inf_nan_mode="null")
+      return json.dumps(jsonable, ensure_ascii=False, allow_nan=False)
   except (TypeError, ValueError, OverflowError, RecursionError):
     return str(obj)
 
