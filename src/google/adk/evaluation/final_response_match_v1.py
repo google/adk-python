@@ -108,6 +108,7 @@ def _is_cjk(char: str) -> bool:
       or 0x2EBF0 <= code <= 0x2EE5F  # CJK Unified Ideographs Extension I
       or 0x30000 <= code <= 0x3134F  # CJK Unified Ideographs Extension G
       or 0x31350 <= code <= 0x323AF  # CJK Unified Ideographs Extension H
+      or 0x323B0 <= code <= 0x3347F  # CJK Unified Ideographs Extension J
       or 0x3040 <= code <= 0x309F  # Hiragana
       or 0x30A0 <= code <= 0x30FF  # Katakana
       or 0xAC00 <= code <= 0xD7AF  # Hangul Syllables

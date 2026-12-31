@@ -170,6 +170,24 @@ def test_response_match_score_splits_extension_i_ideographs_from_digits():
   assert result.overall_score == pytest.approx(1.0)
 
 
+def test_response_match_score_splits_extension_j_ideographs_from_digits():
+  """An Extension J ideograph passes the word filter on older Unicode data."""
+  ideograph = "\U000323b0"
+  assert _is_word_char(ideograph)
+  tokenizer = _UnicodeAwareTokenizer()
+  assert tokenizer.tokenize(ideograph + "1") == [ideograph, "1"]
+  assert _calculate_rouge_1_scores(ideograph, ideograph).fmeasure == 1.0
+  assert _calculate_rouge_1_scores(
+      ideograph + "1", "1"
+  ).fmeasure == pytest.approx(2 / 3)
+
+  actual, expected = _create_test_invocations(ideograph + "1", ideograph + " 1")
+  result = _create_test_rouge_evaluator(threshold=1.0).evaluate_invocations(
+      [actual], [expected]
+  )
+  assert result.overall_score == pytest.approx(1.0)
+
+
 def test_calculate_rouge_1_scores_mixed_language_text():
   candidate = "hello สวัสดี"
   reference = "hello world"
@@ -316,6 +334,7 @@ def test_is_cjk(char: str, expected: bool):
         "\U0002ebf0",  # CJK Unified Ideographs Extension I
         "\U00030000",  # CJK Unified Ideographs Extension G
         "\U00031350",  # CJK Unified Ideographs Extension H
+        "\U000323b0",  # CJK Unified Ideographs Extension J
     ],
 )
 def test_is_cjk_covers_every_unified_ideograph_block(char: str):
@@ -346,6 +365,7 @@ def test_is_non_spaced_script(char: str, expected: bool):
         ("9", True),
         ("中", True),
         ("\U0002ebf0", True),  # CJK Unified Ideographs Extension I
+        ("\U000323b0", True),  # CJK Unified Ideographs Extension J
         ("ส", True),
         ("ดี"[1], True),  # Combining Mark Category Mn (Thai Vowel)
         ("\ufe0e", False),  # Variation Selector-15 (text presentation)
