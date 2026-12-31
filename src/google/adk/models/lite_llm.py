@@ -20,7 +20,6 @@ import binascii
 import bisect
 from collections.abc import Mapping
 import copy
-import importlib.util
 import json
 import logging
 import mimetypes
@@ -43,7 +42,9 @@ import warnings
 
 from google.genai import types
 
-if not TYPE_CHECKING and importlib.util.find_spec("litellm") is None:
+from ..utils._lazy import is_available
+
+if not TYPE_CHECKING and not is_available("litellm"):
   raise ImportError(
       "LiteLLM support requires: pip install google-adk[extensions]"
   )
