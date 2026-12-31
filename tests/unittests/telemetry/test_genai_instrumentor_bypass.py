@@ -427,3 +427,54 @@ async def test_adk_records_inference_tokens_when_it_skips_the_instrumentor(
       for point in metric.data.data_points
   ]
   assert (point.count, point.sum) == (1, 10)
+
+
+@pytest.mark.parametrize(
+    "store_user_id_mode,expect_user_id_on_span,expect_missing_key_warning",
+    [
+        (None, False, False),
+        ("NO_CONTENT", False, False),
+        ("EVENT_ONLY", False, True),
+        ("SPAN_ONLY", True, False),
+        ("SPAN_AND_EVENT", True, False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_instrumented_span_records_user_id_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    provider: TracerProvider,
+    store_user_id_mode: str | None,
+    expect_user_id_on_span: bool,
+    expect_missing_key_warning: bool,
+) -> None:
+  """``ADK_STORE_USER_ID`` controls ``user.id`` on the instrumentor's span."""
+  monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "2")
+  monkeypatch.setenv("OTEL_SEMCONV_STABILITY_OPT_IN", _EXPERIMENTAL)
+  monkeypatch.delenv(
+      "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False
+  )
+  monkeypatch.setattr(
+      "google.adk.telemetry.tracing._warned_missing_event_only_key", False
+  )
+  if store_user_id_mode is None:
+    monkeypatch.delenv("ADK_STORE_USER_ID", raising=False)
+  else:
+    monkeypatch.setenv("ADK_STORE_USER_ID", store_user_id_mode)
+
+  with caplog.at_level("WARNING", logger="google_adk"):
+    with _instrumented(monkeypatch, provider) as exporter:
+      await _run_inference(TelemetryConfig())
+
+  gen_ai_spans = [
+      span
+      for span in exporter.get_finished_spans()
+      if span.name.startswith("generate_content")
+  ]
+  assert len(gen_ai_spans) == 1
+  attrs = gen_ai_spans[0].attributes or {}
+  if expect_user_id_on_span:
+    assert attrs.get("user.id") == "test_user"
+  else:
+    assert "user.id" not in attrs
+  assert bool(caplog.records) is expect_missing_key_warning

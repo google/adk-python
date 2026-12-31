@@ -53,6 +53,7 @@ _ENV_ADK_EXPERIMENTAL_TELEMETRY = 'ADK_EXPERIMENTAL_TELEMETRY'
 _ENV_ADK_EXPERIMENTAL_FEATURES = 'ADK_EXPERIMENTAL_TELEMETRY_FEATURES'
 
 _ENV_SCHEMA_VERSION = 'ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN'
+_ENV_STORE_USER_ID = 'ADK_STORE_USER_ID'
 
 _ALL_TELEMETRY_ENV_VARS = (
     _ENV_EXPERIMENTAL,
@@ -62,6 +63,7 @@ _ALL_TELEMETRY_ENV_VARS = (
     _ENV_ADK_EXPERIMENTAL_TELEMETRY,
     _ENV_ADK_EXPERIMENTAL_FEATURES,
     _ENV_SCHEMA_VERSION,
+    _ENV_STORE_USER_ID,
 )
 
 
@@ -1644,3 +1646,57 @@ async def test_runner_invocation_per_request_opt_out_beats_env_opt_in(
       'the scope read ADK_EXPERIMENTAL_TELEMETRY instead of the per-request'
       f' opt-out. recorded={sorted(recorded)}'
   )
+
+
+@pytest.mark.parametrize(
+    'store_user_id_env,capture_env,expect_spans,expect_logs',
+    [
+        (None, None, False, False),
+        (None, 'EVENT_ONLY', False, True),
+        (None, 'SPAN_ONLY', False, False),
+        ('NO_CONTENT', 'SPAN_AND_EVENT', False, False),
+        ('EVENT_ONLY', None, False, True),
+        ('SPAN_ONLY', 'EVENT_ONLY', True, False),
+        ('SPAN_AND_EVENT', None, True, True),
+        ('span_only', None, True, False),
+    ],
+)
+def test_store_user_id_controls_span_and_log_routing(
+    monkeypatch: pytest.MonkeyPatch,
+    store_user_id_env: str | None,
+    capture_env: str | None,
+    expect_spans: bool,
+    expect_logs: bool,
+):
+  """``ADK_STORE_USER_ID`` gates ``user.id`` placement independently."""
+  _set_env(
+      monkeypatch,
+      **{
+          _ENV_STORE_USER_ID: store_user_id_env,
+          _ENV_CAPTURE: capture_env,
+      },
+  )
+  cfg = TelemetryConfig()
+  assert cfg.should_add_user_id_to_spans is expect_spans
+  assert cfg.should_add_user_id_to_logs is expect_logs
+
+  out = _run_set_common_attrs(cfg)
+  assert ('gen_ai.user.id' in out) is expect_logs
+
+
+def test_store_user_id_unrecognized_value_warns_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+  """Invalid ``ADK_STORE_USER_ID`` values warn once and fall back to unset."""
+  _set_env(monkeypatch, **{_ENV_STORE_USER_ID: 'invalid_user_mode'})
+  with caplog.at_level('WARNING', logger='google_adk'):
+    cfg1 = TelemetryConfig()
+    cfg2 = TelemetryConfig()
+
+  assert cfg1.store_user_id_mode is None
+  assert cfg2.store_user_id_mode is None
+  assert cfg1.should_add_user_id_to_spans is False
+  assert [r.getMessage() for r in caplog.records] == [
+      'Ignoring unrecognized ADK_STORE_USER_ID value: invalid_user_mode'
+  ]
