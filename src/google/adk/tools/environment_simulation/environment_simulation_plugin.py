@@ -16,7 +16,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.plugins import BasePlugin
+from google.adk.plugins._reflect_retry_utils import is_paused_invocation
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.environment_simulation.environment_simulation_engine import EnvironmentSimulationEngine
 from google.adk.tools.tool_context import ToolContext
@@ -35,3 +37,28 @@ class EnvironmentSimulationPlugin(BasePlugin):
   ) -> dict[str, Any] | None:
     """Invokes the EnvironmentSimulationEngine before a tool call."""
     return await self._simulator_engine.simulate(tool, tool_args, tool_context)
+
+  async def after_run_callback(
+      self, *, invocation_context: InvocationContext
+  ) -> None:
+    """Releases the engine's per-invocation state once a run ends.
+
+    A run that ends paused on an unanswered interrupt, such as a tool
+    confirmation or credential request, keeps its call counts: the answer
+    continues the invocation under the same invocation id, so call numbering
+    carries over to that run.
+    """
+    self._simulator_engine.release_invocation(
+        invocation_context,
+        keep_call_counts=is_paused_invocation(invocation_context),
+    )
+
+  async def on_run_error_callback(
+      self,
+      *,
+      invocation_context: InvocationContext,
+      error: Exception,
+  ) -> None:
+    """Releases the engine's per-invocation state when a run fails."""
+    del error  # The state is released whatever ended the run.
+    self._simulator_engine.release_invocation(invocation_context)
