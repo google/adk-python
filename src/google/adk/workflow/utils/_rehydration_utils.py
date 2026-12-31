@@ -425,8 +425,28 @@ def _reconstruct_node_states(
         continue
       for part in event.content.parts:
         fr = part.function_response
-        if fr and fr.id:
-          schema = schemas_by_id.get(fr.id)
+        if not fr or not fr.id:
+          continue
+        # A nested reply can carry its own response id. Match the waiting
+        # interrupts before decoding so each uses its own schema. A direct
+        # match takes precedence over the branch's ancestor run ids.
+        matched_ids: tuple[str, ...]
+        if fr.id in interrupt_owners:
+          matched_ids = (fr.id,)
+        elif event.branch:
+          matched_ids = _BranchPath.from_string(event.branch).ordered_run_ids
+        else:
+          continue
+        for interrupt_id in matched_ids:
+          owners = interrupt_owners.pop(interrupt_id, None)
+          if not owners:
+            continue
+          if len(owners) > 1:
+            raise WorkflowDataError(
+                f'Ambiguous interrupt id {interrupt_id!r}: multiple active'
+                f' nodes {sorted(owners)} are waiting on it.'
+            )
+          schema = schemas_by_id.pop(interrupt_id, None)
           response_data = _unwrap_response(
               fr.response, parse_json=not _schema_expects_text(schema)
           )
@@ -453,58 +473,16 @@ def _reconstruct_node_states(
               response_data = _validate_resume_response(response_data, schema)
             except ValueError as e:
               raise WorkflowDataError(
-                  f'Validation failed for interrupt {fr.id}: {e}'
+                  f'Validation failed for interrupt {interrupt_id}: {e}'
               ) from e
 
-          owners = interrupt_owners.get(fr.id)
-          if owners:
-            if len(owners) > 1:
-              raise WorkflowDataError(
-                  f'Ambiguous interrupt id {fr.id!r}: multiple active nodes'
-                  f' {sorted(owners)} are waiting on it.'
-              )
-            owner = next(iter(owners))
-            interrupt_owners.pop(fr.id, None)
-            schemas_by_id.pop(fr.id, None)
-            if owner not in scan_states:
-              scan_states[owner] = ChildScanState()
-            scan_states[owner].resolved_ids.add(fr.id)
-            # The node paused mid-run to ask this, so what it emitted earlier
-            # in the scan is not its result. Its route stays: a node that does
-            # not rerun never gets to pick an edge again.
-            scan_states[owner].output = None
-            scan_states[owner].resolved_responses[fr.id] = response_data
-            scan_states[owner].finished_after_resume = False
-
-          elif event.branch:
-            # Match the branch's run ids exactly. A substring test on the raw
-            # branch string resolves an interrupt whose id merely happens to be
-            # contained in another id.
-            branch_run_ids = _BranchPath.from_string(event.branch).run_ids
-            for o_key, o_state in scan_states.items():
-              for int_id in o_state.interrupt_ids:
-                if int_id in branch_run_ids:
-                  owners = interrupt_owners.get(int_id)
-                  if not owners or o_key not in owners:
-                    continue
-                  if len(owners) > 1:
-                    raise WorkflowDataError(
-                        f'Ambiguous interrupt id {int_id!r}: multiple active'
-                        f' nodes {sorted(owners)} are waiting on it.'
-                    )
-                  interrupt_owners.pop(int_id, None)
-                  schemas_by_id.pop(int_id, None)
-                  o_state.resolved_ids.add(int_id)
-                  # Keyed by the interrupt id, like `resolved_ids` and like
-                  # the direct branch above: the consumer looks these up as
-                  # `ctx.resume_inputs.get(interrupt_id)`. `fr.id` here is the
-                  # id of the response that came back on the branch, which is
-                  # not the interrupt it resolves.
-                  o_state.resolved_responses[int_id] = response_data
-                  # Same reason as the direct branch: the node paused mid-run
-                  # to ask this, so what it emitted earlier is not its result.
-                  o_state.output = None
-                  o_state.finished_after_resume = False
+          child = scan_states[next(iter(owners))]
+          child.resolved_ids.add(interrupt_id)
+          # The node paused mid-run to ask this, so its earlier output is
+          # not its result. Its route stays if it does not rerun.
+          child.output = None
+          child.resolved_responses[interrupt_id] = response_data
+          child.finished_after_resume = False
       continue
 
     event_node_path = (event.node_info.path if event.node_info else None) or ''
