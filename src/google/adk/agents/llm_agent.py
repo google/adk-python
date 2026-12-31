@@ -628,7 +628,9 @@ class LlmAgent(BaseAgent, abc.ABC):
   ) -> Event | None:
     event = await super()._handle_before_agent_callback(ctx)
     if event is not None:
-      self.__maybe_save_output_to_state(event)
+      self.__maybe_save_output_to_state(
+          event, is_live=ctx.live_request_queue is not None
+      )
     return event
 
   @override
@@ -687,9 +689,9 @@ class LlmAgent(BaseAgent, abc.ABC):
     output_accumulator = ''
     async with Aclosing(self._llm_flow.run_live(ctx)) as agen:
       async for event in agen:
-        self.__maybe_save_output_to_state(event)
+        self.__maybe_save_output_to_state(event, is_live=True)
         output_accumulator = self.__maybe_accumulate_streaming_output(
-            event, output_accumulator
+            event, output_accumulator, is_live=True
         )
         yield event
       if ctx.end_invocation:
@@ -1118,7 +1120,9 @@ class LlmAgent(BaseAgent, abc.ABC):
         return self.__get_agent_to_run(target_agent)
     return None
 
-  def __maybe_save_output_to_state(self, event: Event) -> None:
+  def __maybe_save_output_to_state(
+      self, event: Event, *, is_live: bool = False
+  ) -> None:
     """Saves the model output to state if needed."""
     # skip if the event was authored by some other agent (e.g. current agent
     # transferred to another agent)
@@ -1157,7 +1161,7 @@ class LlmAgent(BaseAgent, abc.ABC):
           for part in event.content.parts
           if part.text and not part.thought
       )
-      if self.output_schema:
+      if self.output_schema and not is_live:
         # If the result from the final chunk is just whitespace or empty,
         # it means this is an empty final chunk of a stream.
         # Do not attempt to parse it as JSON.
@@ -1167,7 +1171,7 @@ class LlmAgent(BaseAgent, abc.ABC):
       event.actions.state_delta[self.output_key] = result
 
   def __maybe_accumulate_streaming_output(
-      self, event: Event, accumulator: str
+      self, event: Event, accumulator: str, *, is_live: bool = False
   ) -> str:
     """Accumulates output_key text across a streaming model turn.
 
@@ -1179,7 +1183,7 @@ class LlmAgent(BaseAgent, abc.ABC):
     in session state.
 
     No-op when accumulation doesn't apply (different author, no
-    output_key, output_schema set, partial event, no content, no text).
+    output_key, active output schema, partial event, no content, no text).
     For applicable events, appends the event's text to ``accumulator``
     and writes the running value to state_delta[output_key], overwriting
     any value __maybe_save_output_to_state set on the same event.
@@ -1188,7 +1192,7 @@ class LlmAgent(BaseAgent, abc.ABC):
     if (
         not self.output_key
         or getattr(self, 'mode', None) == _AgentMode.TASK
-        or self.output_schema
+        or (self.output_schema and not is_live)
         or event.author != self.name
         or event.partial
         or not event.content
