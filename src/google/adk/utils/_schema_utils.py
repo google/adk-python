@@ -266,21 +266,6 @@ def schema_to_json_schema(schema: SchemaType) -> dict[str, Any]:
   return json_schema
 
 
-def _json_schema_equal(left: object, right: object) -> bool:
-  """Compares JSON values, keeping booleans distinct from numbers."""
-  if isinstance(left, bool) or isinstance(right, bool):
-    return type(left) is type(right) and left == right
-  if isinstance(left, list) and isinstance(right, list):
-    return len(left) == len(right) and all(
-        _json_schema_equal(a, b) for a, b in zip(left, right)
-    )
-  if isinstance(left, dict) and isinstance(right, dict):
-    return left.keys() == right.keys() and all(
-        _json_schema_equal(left[key], right[key]) for key in left
-    )
-  return left == right
-
-
 def lowercase_schema_types(
     value: object, *, convert_nullable: bool = True
 ) -> None:
@@ -363,11 +348,14 @@ def lowercase_schema_types(
     value["enum"] = (
         [constant]
         if "enum" not in value
-        or any(_json_schema_equal(constant, item) for item in value["enum"])
+        or any(
+            _json_utils.json_values_equal(constant, item)
+            for item in value["enum"]
+        )
         else []
     )
   if "enum" in value and not any(
-      _json_schema_equal(None, item) for item in value["enum"]
+      _json_utils.json_values_equal(None, item) for item in value["enum"]
   ):
     value["enum"].append(None)
 
