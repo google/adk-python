@@ -1973,7 +1973,7 @@ def test_non_streaming_length_preserves_text_and_metadata(legacy: bool) -> None:
   assert response.logprobs_result.chosen_candidates[0].token == 'Checking'
   assert response.usage_metadata is not None
   assert response.usage_metadata.prompt_token_count == 3
-  assert response.usage_metadata.candidates_token_count == 4
+  assert response.usage_metadata.candidates_token_count == 2
   assert response.usage_metadata.total_token_count == 7
   assert response.usage_metadata.thoughts_token_count == 2
   # The provider payload must remain intact for callers that inspect it.

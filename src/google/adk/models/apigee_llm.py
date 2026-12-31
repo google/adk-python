@@ -440,13 +440,21 @@ def _parse_usage(
 ) -> types.GenerateContentResponseUsageMetadata:
   """Parses OpenAI usage data into GenerateContentResponseUsageMetadata."""
   # A reported 0 is kept; None means the provider did not report the field.
+  completion_tokens = usage.get('completion_tokens', 0)
+  reasoning_tokens = (usage.get('completion_tokens_details') or {}).get(
+      'reasoning_tokens'
+  )
+  candidates_tokens = completion_tokens
+  if isinstance(reasoning_tokens, int) and isinstance(completion_tokens, int):
+    # OpenAI's completion_tokens includes reasoning tokens, while ADK sums the
+    # candidates and thoughts buckets, so split them as LiteLLM does.
+    reasoning_tokens = min(max(reasoning_tokens, 0), max(completion_tokens, 0))
+    candidates_tokens = completion_tokens - reasoning_tokens
   return types.GenerateContentResponseUsageMetadata(
       prompt_token_count=usage.get('prompt_tokens', 0),
-      candidates_token_count=usage.get('completion_tokens', 0),
+      candidates_token_count=candidates_tokens,
       total_token_count=usage.get('total_tokens', 0),
-      thoughts_token_count=(usage.get('completion_tokens_details') or {}).get(
-          'reasoning_tokens'
-      ),
+      thoughts_token_count=reasoning_tokens,
       cached_content_token_count=(usage.get('prompt_tokens_details') or {}).get(
           'cached_tokens'
       ),
