@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+from enum import Enum
 import json
 from typing import Any
 from typing import Optional
@@ -20,6 +21,24 @@ from typing import Optional
 from pydantic import alias_generators
 from pydantic import BaseModel
 from pydantic import ConfigDict
+
+
+class GuardrailExitState(str, Enum):
+  """Deterministic pre-execution guardrail verdict for a tool call.
+
+  Records what the verifier concluded independently of any human approval:
+    * ``PASS``: The pre-execution check approved the call.
+    * ``DEGRADE``: Approved with constraints (e.g. narrowed parameters or
+      downgraded to a read-only variant).
+    * ``VETO``: The check blocked execution pre-call.
+    * ``OVERRIDDEN``: A per-tool override bypassed the check (preserved in the
+      audit trail rather than left empty).
+  """
+
+  PASS = "PASS"
+  DEGRADE = "DEGRADE"
+  VETO = "VETO"
+  OVERRIDDEN = "OVERRIDDEN"
 
 
 class ToolConfirmation(BaseModel):
@@ -39,6 +58,8 @@ class ToolConfirmation(BaseModel):
   payload: Optional[Any] = None
   """The custom data payload needed from the user to continue the flow.
   It should be JSON serializable."""
+  guardrail_exit_state: Optional[GuardrailExitState] = None
+  """Optional deterministic pre-execution guardrail verdict for this call."""
 
   @classmethod
   def from_response_dict(cls, response: dict[str, Any]) -> ToolConfirmation:
