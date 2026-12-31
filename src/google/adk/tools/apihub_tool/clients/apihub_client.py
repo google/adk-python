@@ -185,9 +185,24 @@ class APIHubClient(BaseAPIHubClient):
         A list of API dictionaries, or an empty list if an error occurs.
     """
     url = f"{self.root_url}/projects/{project}/locations/{location}/apis"
-    response = self._get(url)
-    payload = _response_object(response)
-    return _object_list(payload.get("apis", []), field="apis")
+    apis: list[dict[str, Any]] = []
+    seen_page_tokens: set[str] = set()
+    page_token: str | None = None
+    while True:
+      params = {"pageToken": page_token} if page_token else None
+      payload = _response_object(self._get(url, params=params))
+      apis.extend(_object_list(payload.get("apis", []), field="apis"))
+      next_page_token = payload.get("nextPageToken")
+      if next_page_token is None or next_page_token == "":
+        return apis
+      if not isinstance(next_page_token, str):
+        raise ValueError("API Hub field 'nextPageToken' must be a string.")
+      if next_page_token in seen_page_tokens:
+        raise ValueError(
+            "API Hub returned a repeated 'nextPageToken' while listing APIs."
+        )
+      seen_page_tokens.add(next_page_token)
+      page_token = next_page_token
 
   def get_api(self, api_resource_name: str) -> dict[str, Any]:
     """Get API detail by API name.
@@ -344,7 +359,9 @@ class APIHubClient(BaseAPIHubClient):
         api_spec_resource_name,
     )
 
-  def _get(self, url: str) -> requests.Response:
+  def _get(
+      self, url: str, params: dict[str, str] | None = None
+  ) -> requests.Response:
     """Sends an authenticated GET request to API Hub.
 
     When a client certificate is configured, the certificate is presented on
@@ -353,6 +370,7 @@ class APIHubClient(BaseAPIHubClient):
 
     Args:
         url: The absolute URL to request.
+        params: Optional query parameters.
 
     Returns:
         The successful response.
@@ -367,9 +385,17 @@ class APIHubClient(BaseAPIHubClient):
           and _mtls_utils.configure_session_for_mtls(session)
       ):
         url = _mtls_utils.effective_googleapis_endpoint(url)
-      response = session.get(
-          url, headers=headers, timeout=_DEFAULT_REQUEST_TIMEOUT_SECONDS
-      )
+      if params:
+        response = session.get(
+            url,
+            headers=headers,
+            params=params,
+            timeout=_DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        )
+      else:
+        response = session.get(
+            url, headers=headers, timeout=_DEFAULT_REQUEST_TIMEOUT_SECONDS
+        )
     response.raise_for_status()
     return response
 

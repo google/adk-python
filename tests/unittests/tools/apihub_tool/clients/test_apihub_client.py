@@ -95,6 +95,47 @@ class TestAPIHubClient:
     assert apis == []
 
   @patch("requests.Session.get")
+  def test_list_apis_follows_next_page_token(self, mock_get, client):
+    first_page = MagicMock()
+    first_page.json.return_value = {
+        "apis": [{"name": "api1"}],
+        "nextPageToken": "page-2",
+    }
+    second_page = MagicMock()
+    second_page.json.return_value = {"apis": [{"name": "api2"}]}
+    mock_get.side_effect = [first_page, second_page]
+
+    apis = client.list_apis("test-project", "us-central1")
+
+    assert apis == [{"name": "api1"}, {"name": "api2"}]
+    assert mock_get.call_count == 2
+    assert mock_get.call_args_list[1].kwargs["params"] == {
+        "pageToken": "page-2"
+    }
+
+  @patch("requests.Session.get")
+  def test_list_apis_repeated_next_page_token_raises(self, mock_get, client):
+    page = MagicMock()
+    page.json.return_value = {
+        "apis": [{"name": "api1"}],
+        "nextPageToken": "page-2",
+    }
+    mock_get.return_value = page
+
+    with pytest.raises(ValueError, match="repeated 'nextPageToken'"):
+      client.list_apis("test-project", "us-central1")
+
+  @patch("requests.Session.get")
+  def test_list_apis_non_string_next_page_token_raises(self, mock_get, client):
+    mock_get.return_value.json.return_value = {
+        "apis": [],
+        "nextPageToken": 123,
+    }
+
+    with pytest.raises(ValueError, match="'nextPageToken' must be a string"):
+      client.list_apis("test-project", "us-central1")
+
+  @patch("requests.Session.get")
   def test_list_apis_error(self, mock_get, client):
     mock_get.return_value.raise_for_status.side_effect = HTTPError
 
