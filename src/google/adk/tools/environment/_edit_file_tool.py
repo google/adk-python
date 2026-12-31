@@ -27,6 +27,7 @@ from typing_extensions import override
 from ...environment._base_environment import BaseEnvironment
 from ..base_tool import BaseTool
 from ._utils import ensure_initialized
+from ._utils import file_lock
 
 if TYPE_CHECKING:
   from ..tool_context import ToolContext
@@ -98,6 +99,22 @@ class EditFileTool(BaseTool):
       }
 
     await ensure_initialized(self._environment, tool_context)
+    async with file_lock(self._environment, path, tool_context):
+      return await self._replace(
+          path=path,
+          old_string=old_string,
+          new_string=new_string,
+          tool_context=tool_context,
+      )
+
+  async def _replace(
+      self,
+      *,
+      path: Any,
+      old_string: str,
+      new_string: str,
+      tool_context: ToolContext,
+  ) -> dict[str, str]:
     try:
       data_bytes = await self._environment.read_file(path, ctx=tool_context)
       content = data_bytes.decode('utf-8', errors='surrogateescape')

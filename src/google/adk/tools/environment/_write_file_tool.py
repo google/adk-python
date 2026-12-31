@@ -26,6 +26,7 @@ from typing_extensions import override
 from ...environment._base_environment import BaseEnvironment
 from ..base_tool import BaseTool
 from ._utils import ensure_initialized
+from ._utils import file_lock
 
 if TYPE_CHECKING:
   from ..tool_context import ToolContext
@@ -78,10 +79,11 @@ class WriteFileTool(BaseTool):
     if not path:
       return {'status': 'error', 'error': '`path` is required.'}
     await ensure_initialized(self._environment, tool_context)
-    try:
-      await self._environment.write_file(path, content, ctx=tool_context)
-    except Exception as e:
-      return {'status': 'error', 'error': str(e)}
+    async with file_lock(self._environment, path, tool_context):
+      try:
+        await self._environment.write_file(path, content, ctx=tool_context)
+      except Exception as e:
+        return {'status': 'error', 'error': str(e)}
     return {'status': 'ok', 'message': f'Wrote {path}'}
 
   def _detect_error_in_response(self, response: Any) -> str | None:

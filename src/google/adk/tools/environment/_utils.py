@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 import contextlib
+import os
 import threading
 from typing import TYPE_CHECKING
 import weakref
@@ -34,7 +35,8 @@ if TYPE_CHECKING:
   from ...sessions.session import Session
 
 # Identifies one lock of an environment: empty for the environment as a whole,
-# otherwise the user or session that `initialize` is running for.
+# otherwise the user or session that `initialize` is running for. The key of a
+# file starts with the same parts and ends with its path.
 _LockKey = tuple[str, ...]
 
 
@@ -56,10 +58,10 @@ class _CloseGate:
     self.closing = 0
 
 
-# Locks serializing initialize and close, per environment and key. They are
-# threading.Locks rather than asyncio.Locks because tool calls can run on
-# several event loops at once: the live tool thread pool runs each call in
-# its own loop.
+# Locks serializing initialize, close and file changes, per environment and
+# key. They are threading.Locks rather than asyncio.Locks because tool calls
+# can run on several event loops at once: the live tool thread pool runs each
+# call in its own loop.
 _env_locks: weakref.WeakKeyDictionary[
     BaseEnvironment, dict[_LockKey, _LockEntry]
 ] = weakref.WeakKeyDictionary()
@@ -221,6 +223,26 @@ async def ensure_initialized(
     # with a read-only property that `initialize` keeps up to date.
     if not environment.is_initialized:
       environment.is_initialized = True
+
+
+@contextlib.asynccontextmanager
+async def file_lock(
+    environment: BaseEnvironment, path: str, ctx: Context
+) -> AsyncIterator[None]:
+  """Runs the changes of one file one at a time within the ``scope``.
+
+  The tool calls of one model response run at the same time. An edit reads a
+  file and writes it back, so it would undo a change made in between.
+  """
+  # `a.txt`, `./a.txt` and the absolute path are one file.
+  root = working_dir_or_none(environment) or ''
+  file = os.path.abspath(os.path.join(root, str(path)))
+  key = (*_scope_lock_key(environment, ctx), 'file', file)
+  async with _env_lock(environment, key):
+    # A toolset may have closed the environment while this call waited.
+    if not environment.is_initialized:
+      await ensure_initialized(environment, ctx)
+    yield
 
 
 async def close_if_initialized(environment: BaseEnvironment) -> None:

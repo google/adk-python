@@ -689,3 +689,35 @@ async def test_error_reading_the_session_is_not_reported_as_a_missing_session():
 
   with pytest.raises(AttributeError, match='no invocation context'):
     await _utils.ensure_initialized(env, _BrokenContext())
+
+
+async def test_file_lock_leaves_other_files_and_sessions_free():
+  """Only changes of the same file in the same session wait for each other."""
+  env = _ScopedEnvironment(EnvironmentScope.SESSION)
+  first = _ctx(session_id='s1')
+  second = _ctx(session_id='s2')
+
+  async with _utils.file_lock(env, 'a.txt', first):
+    async with asyncio.timeout(1):
+      async with _utils.file_lock(env, 'b.txt', first):
+        pass
+      async with _utils.file_lock(env, 'a.txt', second):
+        pass
+
+
+async def test_file_lock_initializes_an_environment_closed_while_waiting():
+  """A file change that waited finds the environment ready to use."""
+  env = _CountingEnvironment()
+  ctx = object()
+  await _utils.ensure_initialized(env, ctx)
+
+  async def change_file() -> bool:
+    async with _utils.file_lock(env, 'a.txt', ctx):
+      return env.is_initialized
+
+  async with _utils.file_lock(env, 'a.txt', ctx):
+    waiting = asyncio.create_task(change_file())
+    await asyncio.sleep(0)
+    await _utils.close_if_initialized(env)
+
+  assert await waiting
