@@ -890,6 +890,15 @@ class CreateSessionRequest(common.BaseModel):
   )
 
 
+def get_client_controlled_fields(model: type[BaseModel]) -> set[str]:
+  """Returns the set of fields a client or proxy is allowed to set in this model.
+
+  Use after `model_validate(..., extra='forbid')` or check `model_fields_set`
+  against an allowlist to enforce proxy boundaries (addresses #7575).
+  """
+  return set(model.model_fields.keys())
+
+
 # Function calls ADK generates itself to drive human-in-the-loop flows.
 _ADK_RESERVED_FUNCTION_NAMES = _CLIENT_FUNCTION_CALL_NAMES
 
