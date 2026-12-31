@@ -54,7 +54,7 @@ dependencies = [
   "typing-extensions>=4.5,<5",
   "uvicorn>=0.34,<1",
   "watchdog>=7,<8",
-  "websockets>=15.0.1,<16",
+  "websockets>=15.0.1,<18",
 ]
 optional-dependencies.a2a = [
   "a2a-sdk[http-server]>=0.3.4,<2",
