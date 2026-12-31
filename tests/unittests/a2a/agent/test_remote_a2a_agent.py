@@ -1866,6 +1866,61 @@ class TestRemoteA2aAgentMessageHandling:
     assert len(parts) == 1
     assert _compat.part_text(parts[0]) == "third"
 
+  def test_create_a2a_request_ignores_rewound_function_call(self):
+    """A response after rewinding the paused call must not reuse its ids."""
+    call_event = Event(
+        author=self.agent.name,
+        invocation_id="inv-1",
+        content=genai_types.Content(
+            role="model",
+            parts=[
+                genai_types.Part(
+                    function_call=genai_types.FunctionCall(
+                        id="call-1", name="peer_tool", args={"value": 1}
+                    )
+                )
+            ],
+        ),
+        custom_metadata={
+            A2A_METADATA_PREFIX + "task_id": "task-1",
+            A2A_METADATA_PREFIX + "context_id": "ctx-1",
+        },
+    )
+    response_event = Event(
+        author="user",
+        invocation_id="inv-reply",
+        content=genai_types.Content(
+            role="user",
+            parts=[
+                genai_types.Part(
+                    function_response=genai_types.FunctionResponse(
+                        id="call-1", name="peer_tool", response={"ok": True}
+                    )
+                )
+            ],
+        ),
+    )
+    self.mock_session.events = [
+        call_event,
+        Event(
+            author="user",
+            invocation_id="rewind-1",
+            actions=EventActions(rewind_before_invocation_id="inv-1"),
+        ),
+        response_event,
+    ]
+
+    with patch(
+        "google.adk.a2a.agent._remote_a2a_agent.convert_event_to_a2a_message"
+    ) as mock_convert:
+      mock_convert.return_value = create_autospec(A2AMessage, instance=True)
+
+      result = self.agent._create_a2a_request_for_user_function_response(
+          self.mock_context
+      )
+
+    assert result is None
+
   def test_get_resumable_task_id_ignores_rewound_task(self):
     """A paused task from a rewound turn must not be resumed."""
     from google.adk.sessions import InMemorySessionService
