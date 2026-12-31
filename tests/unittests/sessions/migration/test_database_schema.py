@@ -19,6 +19,7 @@ from google.adk.sessions.schemas import v0
 from google.adk.sessions.schemas import v1
 import pytest
 from sqlalchemy import create_engine
+from sqlalchemy import event
 from sqlalchemy import inspect
 from sqlalchemy import text
 from sqlalchemy.dialects import mysql
@@ -551,3 +552,32 @@ def test_ensure_schema_indexes_exist_reraises_when_index_missing(
       )
   finally:
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_prepare_tables_preserves_disconnect_during_index_creation(
+    tmp_path,
+):
+  db_url = f'sqlite+aiosqlite:///{tmp_path / "disconnect.db"}'
+  async with DatabaseSessionService(db_url) as initial:
+    await initial.prepare_tables()
+    async with initial.db_engine.begin() as conn:
+      await conn.execute(text('DROP INDEX idx_events_app_user_session_ts_id'))
+
+  async with DatabaseSessionService(db_url) as service:
+    engine = service.db_engine.sync_engine
+
+    def disconnect(conn, cursor, statement, parameters, context, executemany):
+      if statement.startswith('CREATE INDEX idx_events_app_user_session_ts_id'):
+        conn.connection.dbapi_connection.close()
+
+    event.listen(engine, 'before_cursor_execute', disconnect)
+    with pytest.raises(OperationalError) as error:
+      await service.prepare_tables()
+    assert error.value.connection_invalidated
+
+    event.remove(engine, 'before_cursor_execute', disconnect)
+    await service.prepare_tables()
+    async with service.db_engine.connect() as conn:
+      indexes = await conn.run_sync(lambda c: inspect(c).get_indexes('events'))
+    assert 'idx_events_app_user_session_ts_id' in {i['name'] for i in indexes}
