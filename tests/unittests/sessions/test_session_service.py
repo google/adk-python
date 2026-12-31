@@ -2912,17 +2912,7 @@ async def test_append_event_same_timestamp_single_writer_not_stale(
 @pytest.mark.parametrize(
     'timestamp_increment',
     [
-        pytest.param(
-            0.0,
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason=(
-                    'a same-timestamp append does not advance the database'
-                    ' stale-writer marker'
-                ),
-            ),
-            id='same_timestamp',
-        ),
+        pytest.param(0.0, id='same_timestamp'),
         pytest.param(1.0, id='increasing_timestamp'),
     ],
 )
@@ -2971,6 +2961,138 @@ async def test_database_fresh_writer_rejects_stale_session(
     assert reloaded is not None
     assert {event.id for event in reloaded.events} == {'seed', 'winner'}
     assert reloaded.state == {'winner': True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('batched', [False, True], ids=['one_by_one', 'batch'])
+async def test_database_delayed_event_does_not_rewind_stale_writer_marker(
+    batched: bool, tmp_path: Path
+) -> None:
+  """An event older than the stored update time does not rewind the marker.
+
+  The winner appends an event, then a delayed one carrying the timestamp the
+  stale copy was read at. The update time must still move forward, so the
+  stale copy keeps failing the stale-writer check.
+  """
+  db_url = f'sqlite+aiosqlite:///{tmp_path / "delayed_event.db"}'
+  async with (
+      DatabaseSessionService(db_url) as writer,
+      DatabaseSessionService(db_url) as other_writer,
+  ):
+    session = await writer.create_session(app_name='app', user_id='user')
+    # Start past create_session's wall-clock timestamp so the seed event sets
+    # the marker directly rather than being masked by create_time.
+    base_timestamp = session.last_update_time + 10.0
+    await writer.append_event(
+        session, Event(id='seed', author='user', timestamp=base_timestamp)
+    )
+    assert session.last_update_time == pytest.approx(base_timestamp)
+    stale_session = await other_writer.get_session(
+        app_name='app', user_id='user', session_id=session.id
+    )
+    assert stale_session is not None
+    revisions = [session.last_update_time]
+
+    winner_events = [
+        Event(
+            id='winner',
+            author='user',
+            timestamp=base_timestamp + 1.0,
+            actions=EventActions(state_delta={'winner': True}),
+        ),
+        Event(
+            id='delayed',
+            author='user',
+            timestamp=base_timestamp,
+            actions=EventActions(state_delta={'delayed': True}),
+        ),
+    ]
+    if batched:
+      await writer.append_events(session, winner_events)
+      revisions.append(session.last_update_time)
+    else:
+      for event in winner_events:
+        await writer.append_event(session, event)
+        revisions.append(session.last_update_time)
+
+    assert revisions == sorted(set(revisions))
+    with pytest.raises(StaleSessionError):
+      await other_writer.append_event(
+          stale_session,
+          Event(
+              id='stale',
+              author='user',
+              timestamp=base_timestamp + 2.0,
+              actions=EventActions(state_delta={'stale': True}),
+          ),
+      )
+
+    reloaded = await writer.get_session(
+        app_name='app', user_id='user', session_id=session.id
+    )
+    assert reloaded is not None
+    # Event timestamps are stored as given; only the update time moves on.
+    assert {e.id: e.timestamp for e in reloaded.events} == {
+        'seed': pytest.approx(base_timestamp),
+        'winner': pytest.approx(base_timestamp + 1.0),
+        'delayed': pytest.approx(base_timestamp),
+    }
+    assert reloaded.state == {'winner': True, 'delayed': True}
+    assert reloaded.last_update_time == session.last_update_time
+    # The writer that saw every event keeps appending without a false
+    # StaleSessionError.
+    await writer.append_event(
+        session, Event(id='next', author='user', timestamp=base_timestamp)
+    )
+
+
+@pytest.mark.asyncio
+async def test_database_event_before_create_time_advances_stale_writer_marker(
+    tmp_path: Path,
+) -> None:
+  """An event earlier than create_time still advances the stale-writer marker."""
+  db_url = f'sqlite+aiosqlite:///{tmp_path / "before_create_time.db"}'
+  async with (
+      DatabaseSessionService(db_url) as writer,
+      DatabaseSessionService(db_url) as other_writer,
+  ):
+    session = await writer.create_session(app_name='app', user_id='user')
+    initial_revision = session.last_update_time
+    stale_session = await other_writer.get_session(
+        app_name='app', user_id='user', session_id=session.id
+    )
+    assert stale_session is not None
+
+    early_timestamp = initial_revision - 1.0
+    await writer.append_event(
+        session,
+        Event(
+            id='early',
+            author='user',
+            timestamp=early_timestamp,
+            actions=EventActions(state_delta={'early': True}),
+        ),
+    )
+
+    assert session.last_update_time > initial_revision
+    with pytest.raises(StaleSessionError):
+      await other_writer.append_event(
+          stale_session,
+          Event(
+              id='stale',
+              author='user',
+              timestamp=initial_revision + 1.0,
+              actions=EventActions(state_delta={'stale': True}),
+          ),
+      )
+
+    reloaded = await writer.get_session(
+        app_name='app', user_id='user', session_id=session.id
+    )
+    assert reloaded is not None
+    assert reloaded.events[0].timestamp == pytest.approx(early_timestamp)
+    assert reloaded.last_update_time == session.last_update_time
+    assert reloaded.state == {'early': True}
 
 
 @pytest.mark.asyncio
