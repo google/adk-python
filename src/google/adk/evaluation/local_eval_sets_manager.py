@@ -336,9 +336,12 @@ class LocalEvalSetsManager(EvalSetsManager):
     os.makedirs(os.path.dirname(eval_set_path), exist_ok=True)
     with open(eval_set_path, "w", encoding="utf-8") as f:
       f.write(
+          # No exclude_unset: appending to a default list/dict (e.g.
+          # tool_uses) does not mark the field as set in Pydantic, so
+          # exclude_unset would silently drop such in-place edits.
+          # exclude_defaults + exclude_none still keep the file minimal.
           eval_set.model_dump_json(
               indent=2,
-              exclude_unset=True,
               exclude_defaults=True,
               exclude_none=True,
           )
