@@ -20,6 +20,7 @@ from collections.abc import Sequence
 import hashlib
 import logging
 import re
+import unicodedata
 from typing import TYPE_CHECKING
 
 from google.cloud.firestore_v1.base_query import FieldFilter
@@ -220,19 +221,37 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
     if count > 0:
       await batch.commit()
 
+  @staticmethod
+  def _iter_word_tokens(text: str):
+    """Yields lowercased Unicode letter tokens (keeping combining marks attached)."""
+    buf: list[str] = []
+    for ch in text:
+      if ch.isalpha():
+        buf.append(ch)
+      elif buf and unicodedata.category(ch).startswith("M"):
+        buf.append(ch)
+      elif buf:
+        yield "".join(buf).lower()
+        buf.clear()
+    if buf:
+      yield "".join(buf).lower()
+
   def _extract_keywords(self, text: str) -> set[str]:
     """Extracts keywords from text, ignoring stop words."""
-    words = re.findall(r"[A-Za-z]+", text.lower())
-    return {word for word in words if word not in self.stop_words}
+    return {
+        word
+        for word in self._iter_word_tokens(text)
+        if word not in self.stop_words
+        and len(word.encode("utf-8")) <= _MAX_QUERY_KEYWORD_LENGTH
+    }
 
   def _extract_query_keywords(self, text: str) -> list[str]:
     """Extracts up to `_MAX_QUERY_KEYWORDS` indexable keywords in order."""
     keywords: list[str] = []
     seen: set[str] = set()
-    for match in re.finditer(r"[A-Za-z]+", text):
-      if match.end() - match.start() > _MAX_QUERY_KEYWORD_LENGTH:
+    for word in self._iter_word_tokens(text):
+      if len(word.encode("utf-8")) > _MAX_QUERY_KEYWORD_LENGTH:
         continue
-      word = match.group(0).lower()
       if word in self.stop_words or word in seen:
         continue
       seen.add(word)
