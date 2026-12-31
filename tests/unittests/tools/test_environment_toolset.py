@@ -16,6 +16,7 @@
 
 import asyncio
 from pathlib import Path
+from pathlib import PureWindowsPath
 import pickle
 from typing import Any
 from unittest import mock
@@ -231,6 +232,41 @@ async def test_instruction_includes_working_dir_before_initialization():
   assert "Your environment is at /workspace/" in instruction
   assert "# Environment Rules" in instruction
   assert not env.contexts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("working_dir", "expected"),
+    [
+        # What `Path('/workspace')` is when ADK runs on Windows and the
+        # environment is a remote Linux sandbox.
+        (PureWindowsPath("/workspace"), "/workspace/"),
+        (PureWindowsPath("C:\\Users\\dev\\work"), "C:/Users/dev/work/"),
+    ],
+)
+async def test_instruction_shows_working_dir_with_forward_slashes(
+    working_dir, expected
+):
+  """A Windows path in the instruction uses `/`, never `\\`."""
+  env = _FakeEnvironment(stdout="", file_content=b"", working_dir=working_dir)
+  toolset = EnvironmentToolset(environment=env)
+
+  instruction = await _instruction(toolset)
+
+  assert f"Your environment is at {expected}\n" in instruction
+  assert "\\" not in instruction
+
+
+@pytest.mark.asyncio
+async def test_instruction_shows_str_working_dir_as_is():
+  """A custom environment returning a `str` working_dir still works."""
+  env = _FakeEnvironment(stdout="", file_content=b"")
+  env._working_dir = "/custom/dir"  # Not a Path, despite the annotation.
+  toolset = EnvironmentToolset(environment=env)
+
+  instruction = await _instruction(toolset)
+
+  assert "Your environment is at /custom/dir/\n" in instruction
 
 
 class _RaisingBeforeInitEnvironment(_FakeEnvironment):
