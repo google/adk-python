@@ -125,6 +125,123 @@ class AgentEvaluator:
     return get_evaluation_criteria_or_default(config_path)
 
   @staticmethod
+  async def run_eval_set(
+      agent_module: str | BaseNode | App,
+      eval_set: EvalSet,
+      eval_config: EvalConfig,
+      num_runs: int = NUM_RUNS,
+      agent_name: str | None = None,
+      artifact_service: BaseArtifactService | None = None,
+      app_name: str | None = None,
+      eval_set_results_manager: EvalSetResultsManager | None = None,
+      parallelism: int | None = None,
+      session_service: BaseSessionService | None = None,
+  ) -> dict[str, list[EvalCaseResult]]:
+    """Runs an EvalSet and returns the results, without asserting on scores.
+
+    Use this to process the results yourself. To fail a test when a metric is
+    below its threshold, use `evaluate_eval_set`.
+
+    Args:
+      agent_module: The agent to evaluate. Either a `BaseNode` or `App` built by
+        the caller, or the path to a python module that contains the agent. See
+        `evaluate_eval_set` for the module convention.
+      eval_set: The eval set.
+      eval_config: The evaluation config.
+      num_runs: Number of times all entries in the eval set should be assessed.
+      agent_name: The name of the agent, if trying to evaluate something other
+        than root agent. If left empty or none, then root agent is evaluated.
+      artifact_service: The artifact service used to load artifacts during eval.
+        Defaults to an in-memory service.
+      app_name: The application name used when persisting results. Required
+        when `eval_set_results_manager` is provided.
+      eval_set_results_manager: Optional manager used to persist the results.
+      parallelism: Maximum number of eval cases to run in parallel. Overrides
+        `eval_config.parallelism`.
+      session_service: The session service the agent runs use. Defaults to an
+        in-memory service.
+
+    Returns:
+      The `EvalCaseResult`s grouped by eval case id, with one entry per run.
+
+    Raises:
+      ValueError: If an argument is invalid or `eval_set` has no eval cases.
+      TypeError: If `agent_module` is not a module path, `BaseNode`, or `App`,
+        if an `App` has no `root_agent`, or if `agent_name` is set when the
+        root node is not a `BaseAgent`.
+    """
+    if num_runs < 1:
+      raise ValueError(f"`num_runs` must be at least 1, got {num_runs}.")
+
+    if parallelism is not None and parallelism < 1:
+      raise ValueError(f"`parallelism` must be at least 1, got {parallelism}.")
+
+    if eval_set_results_manager is not None and not app_name:
+      raise ValueError(
+          "app_name is required when eval_set_results_manager is provided."
+      )
+
+    if not eval_set or not eval_set.eval_cases:
+      raise ValueError(
+          "No eval cases were evaluated, so there is nothing to report a"
+          " pass or a failure for. This happens when `eval_set` has no eval"
+          " cases."
+      )
+
+    if eval_config is None:
+      raise ValueError("`eval_config` is required.")
+
+    agent_for_eval, app = await AgentEvaluator._get_agent_for_eval(
+        module_name=agent_module, agent_name=agent_name
+    )
+    eval_metrics = get_eval_metrics_from_config(eval_config)
+
+    user_simulator_provider = UserSimulatorProvider(
+        user_simulator_config=eval_config.user_simulator_config
+    )
+
+    # `eval_set_results_manager`, when provided, is what persists the eval
+    # results as `*.evalset_result.json` files (via LocalEvalService), stored
+    # under `app_name`. When no manager is given, nothing is saved, so a dummy
+    # `app_name` is fine here.
+    app_name = app_name or "test_app"
+
+    # A fork, not the default registry itself: the custom metrics of this eval
+    # config belong to this run only. Forking (rather than starting from a bare
+    # `MetricEvaluatorRegistry()`) keeps evaluators that the caller registered
+    # on the default registry resolvable, which is the only way to plug in a
+    # custom `Evaluator` subclass since an eval config can only name a scoring
+    # function.
+    try:
+      from .metric_evaluator_registry import DEFAULT_METRIC_EVALUATOR_REGISTRY  # pylint: disable=g-import-not-at-top
+      from .metric_evaluator_registry import register_custom_metrics_from_config  # pylint: disable=g-import-not-at-top
+    except ModuleNotFoundError as e:
+      raise ModuleNotFoundError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
+
+    metric_evaluator_registry = register_custom_metrics_from_config(
+        eval_config, DEFAULT_METRIC_EVALUATOR_REGISTRY.fork()
+    )
+    if parallelism is None:
+      parallelism = eval_config.parallelism
+
+    return await AgentEvaluator._get_eval_results_by_eval_id(
+        agent_for_eval=agent_for_eval,
+        eval_set=eval_set,
+        eval_metrics=eval_metrics,
+        num_runs=num_runs,
+        user_simulator_provider=user_simulator_provider,
+        app_name=app_name,
+        live_model_config=eval_config.live_model_config,
+        artifact_service=artifact_service,
+        app=app,
+        eval_set_results_manager=eval_set_results_manager,
+        metric_evaluator_registry=metric_evaluator_registry,
+        parallelism=parallelism,
+        enable_sse_streaming=eval_config.enable_sse_streaming,
+        session_service=session_service,
+    )
+
+  @staticmethod
   async def evaluate_eval_set(
       agent_module: str | BaseNode | App,
       eval_set: EvalSet,
@@ -182,24 +299,6 @@ class AgentEvaluator:
         if an `App` has no `root_agent`, or if `agent_name` is set when the
         root node is not a `BaseAgent`.
     """
-    if num_runs < 1:
-      raise ValueError(f"`num_runs` must be at least 1, got {num_runs}.")
-
-    if parallelism is not None and parallelism < 1:
-      raise ValueError(f"`parallelism` must be at least 1, got {parallelism}.")
-
-    if eval_set_results_manager is not None and not app_name:
-      raise ValueError(
-          "app_name is required when eval_set_results_manager is provided."
-      )
-
-    if not eval_set or not eval_set.eval_cases:
-      raise ValueError(
-          "No eval cases were evaluated, so there is nothing to report a"
-          " pass or a failure for. This happens when `eval_set` has no eval"
-          " cases."
-      )
-
     if criteria:
       logger.warning(
           "`criteria` field is deprecated and will be removed in future"
@@ -214,58 +313,20 @@ class AgentEvaluator:
     if eval_config is None:
       raise ValueError("`eval_config` is required.")
 
-    agent_for_eval, app = await AgentEvaluator._get_agent_for_eval(
-        module_name=agent_module, agent_name=agent_name
+    # Step 1: Perform evals, basically inferencing and evaluation of metrics
+    eval_results_by_eval_id = await AgentEvaluator.run_eval_set(
+        agent_module=agent_module,
+        eval_set=eval_set,
+        eval_config=eval_config,
+        num_runs=num_runs,
+        agent_name=agent_name,
+        artifact_service=artifact_service,
+        app_name=app_name,
+        eval_set_results_manager=eval_set_results_manager,
+        parallelism=parallelism,
+        session_service=session_service,
     )
     agent_label = AgentEvaluator._get_agent_label(agent_module)
-    eval_metrics = get_eval_metrics_from_config(eval_config)
-
-    user_simulator_provider = UserSimulatorProvider(
-        user_simulator_config=eval_config.user_simulator_config
-    )
-    live_model_config = eval_config.live_model_config
-
-    # `eval_set_results_manager`, when provided, is what persists the eval
-    # results as `*.evalset_result.json` files (via LocalEvalService), stored
-    # under `app_name`. When no manager is given, nothing is saved, so a dummy
-    # `app_name` is fine here.
-    app_name = app_name or "test_app"
-
-    # A fork, not the default registry itself: the custom metrics of this eval
-    # config belong to this run only. Forking (rather than starting from a bare
-    # `MetricEvaluatorRegistry()`) keeps evaluators that the caller registered
-    # on the default registry resolvable, which is the only way to plug in a
-    # custom `Evaluator` subclass since an eval config can only name a scoring
-    # function.
-    try:
-      from .metric_evaluator_registry import DEFAULT_METRIC_EVALUATOR_REGISTRY  # pylint: disable=g-import-not-at-top
-      from .metric_evaluator_registry import register_custom_metrics_from_config  # pylint: disable=g-import-not-at-top
-    except ModuleNotFoundError as e:
-      raise ModuleNotFoundError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
-
-    metric_evaluator_registry = register_custom_metrics_from_config(
-        eval_config, DEFAULT_METRIC_EVALUATOR_REGISTRY.fork()
-    )
-    if parallelism is None:
-      parallelism = eval_config.parallelism
-
-    # Step 1: Perform evals, basically inferencing and evaluation of metrics
-    eval_results_by_eval_id = await AgentEvaluator._get_eval_results_by_eval_id(
-        agent_for_eval=agent_for_eval,
-        eval_set=eval_set,
-        eval_metrics=eval_metrics,
-        num_runs=num_runs,
-        user_simulator_provider=user_simulator_provider,
-        app_name=app_name,
-        live_model_config=live_model_config,
-        artifact_service=artifact_service,
-        session_service=session_service,
-        app=app,
-        eval_set_results_manager=eval_set_results_manager,
-        metric_evaluator_registry=metric_evaluator_registry,
-        parallelism=parallelism,
-        enable_sse_streaming=eval_config.enable_sse_streaming,
-    )
 
     # Step 2: Post-process the results!
 
