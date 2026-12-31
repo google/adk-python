@@ -14,15 +14,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import json
 import logging
 from typing import ClassVar
 
+from google.genai import types as genai_types
 from typing_extensions import override
 
 from ..utils.content_utils import extract_text_from_content
 from .eval_case import ConversationScenario
+from .eval_case import IntermediateDataType
 from .eval_case import Invocation
+from .eval_case import InvocationEvent
 from .eval_case import InvocationEvents
 from .eval_metrics import EvalMetric
 from .eval_metrics import EvalStatus
@@ -137,6 +141,31 @@ Verdict: no
 """
 
 
+def _iter_intermediate_events(
+    data: IntermediateDataType,
+) -> Iterator[InvocationEvent]:
+  """Yields the intermediate dialogue for either invocation format."""
+  if isinstance(data, InvocationEvents):
+    yield from data.invocation_events
+    return
+
+  # Legacy traces store calls and outputs separately, without a shared
+  # timeline or tool author. Preserve each list's order without pairing by ID.
+  parts = [genai_types.Part(function_call=call) for call in data.tool_uses]
+  parts.extend(
+      genai_types.Part(function_response=response)
+      for response in data.tool_responses
+  )
+  if parts:
+    yield InvocationEvent(
+        author="agent", content=genai_types.Content(parts=parts)
+    )
+  for author, response_parts in data.intermediate_responses:
+    yield InvocationEvent(
+        author=author, content=genai_types.Content(parts=response_parts)
+    )
+
+
 class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
   """An Evaluator for rubric based assessment of an agent's multi-turn trajectory using a LLM.
 
@@ -198,8 +227,8 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
           dialogue_lines.append(f"USER TURN {turn_index + 1}: {text}")
 
       # INTERMEDIATE TOOL EVENTS
-      if isinstance(invocation.intermediate_data, InvocationEvents):
-        for event in invocation.intermediate_data.invocation_events:
+      if invocation.intermediate_data is not None:
+        for event in _iter_intermediate_events(invocation.intermediate_data):
           role = (
               "USER"
               if event.author and event.author.lower() == "user"

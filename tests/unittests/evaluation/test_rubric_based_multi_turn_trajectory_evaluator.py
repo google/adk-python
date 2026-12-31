@@ -20,6 +20,8 @@ import uuid
 
 from google.adk.evaluation.app_details import AgentDetails
 from google.adk.evaluation.app_details import AppDetails
+from google.adk.evaluation.eval_case import IntermediateData
+from google.adk.evaluation.eval_case import IntermediateDataType
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import InvocationEvent
 from google.adk.evaluation.eval_case import InvocationEvents
@@ -81,7 +83,7 @@ def _make_invocation(
     invocation_id: str = "",
     rubrics: list[Rubric] | None = None,
     app_details: AppDetails | None = None,
-    intermediate_data: InvocationEvents | None = None,
+    intermediate_data: IntermediateDataType | None = None,
 ) -> Invocation:
   """Helper to build an Invocation."""
   return Invocation(
@@ -273,6 +275,55 @@ class TestDialogueAssembly:
     assert "get_balance" in evaluator._formatted_dialogue
     assert '"account_id": "123"' in evaluator._formatted_dialogue
     assert '"balance": 100' in evaluator._formatted_dialogue
+
+  def test_prompt_includes_earlier_turn_tools_from_intermediate_data(
+      self, evaluator
+  ):
+    """The judge sees tool calls and outputs from earlier legacy turns."""
+    first = _make_invocation(
+        user_text="What is my balance?",
+        agent_text="Your balance is $100.",
+        intermediate_data=IntermediateData(
+            tool_uses=[
+                genai_types.FunctionCall(
+                    id="a", name="get_balance", args={"account_id": "123"}
+                )
+            ],
+            tool_responses=[
+                genai_types.FunctionResponse(
+                    id="a", name="get_balance", response={"balance": 100}
+                )
+            ],
+        ),
+    )
+    last = _make_invocation(user_text="Thanks!", agent_text="You're welcome.")
+
+    evaluator._assemble_dialogue_history([first, last])
+    prompt = evaluator.format_auto_rater_prompt(last, None)
+
+    assert 'TURN 1 (tool call): get_balance({"account_id": "123"})' in prompt
+    assert 'TURN 1 (tool output): get_balance -> {"balance": 100}' in prompt
+
+  def test_prompt_includes_visible_intermediate_data_responses(self, evaluator):
+    """Legacy sub-agent replies keep their authors and omit thoughts."""
+    invocation = _make_invocation(
+        user_text="Check my balance",
+        intermediate_data=IntermediateData(
+            intermediate_responses=[(
+                "banker",
+                [
+                    genai_types.Part(text="Private thought", thought=True),
+                    genai_types.Part(text="Checking your account."),
+                ],
+            )],
+        ),
+    )
+
+    evaluator._assemble_dialogue_history([invocation])
+    prompt = evaluator.format_auto_rater_prompt(invocation, None)
+
+    assert "AGENT (banker) TURN 1: Checking your account." in prompt
+    assert "Private thought" not in prompt
 
   @pytest.mark.asyncio
   async def test_non_json_tool_values_are_serialized_as_json(self, evaluator):
