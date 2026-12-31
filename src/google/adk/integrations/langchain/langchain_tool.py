@@ -173,7 +173,20 @@ class LangchainTool(FunctionTool):
           for key, value in args_to_call.items()
           if key not in self._ignore_params
       }
-      result = await self._langchain_tool.ainvoke(invoke_args)
+      invoke_tool = self._langchain_tool
+      if (
+          isinstance(invoke_tool, StructuredTool)
+          and invoke_tool.func is not None
+          and type(invoke_tool)._run is not StructuredTool._run
+      ):
+        # ADK runs func when a StructuredTool subclass also overrides _run.
+        # Use a copy so the caller's tool and its LangChain settings are kept.
+        fields = getattr(StructuredTool, 'model_fields', None)
+        if fields is None:
+          fields = getattr(StructuredTool, '__fields__')
+        values = {name: getattr(invoke_tool, name) for name in fields}
+        invoke_tool = StructuredTool(**values)
+      result = await invoke_tool.ainvoke(invoke_args)
       if inspect.iscoroutine(result):
         result = await result
       return result
