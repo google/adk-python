@@ -70,6 +70,7 @@ class OperationParser:
       should_parse: bool = True,
       *,
       preserve_property_names: bool = False,
+      openapi_version: str | None = None,
   ) -> None:
     """Initializes the OperationParser with an OpenApiOperation.
 
@@ -80,6 +81,7 @@ class OperationParser:
           from the OpenAPI spec instead of converting them to snake_case.
           Useful for APIs that expect camelCase or other non-snake_case
           parameter names.
+        openapi_version: Version of the containing OpenAPI document, if known.
     """
     if isinstance(operation, dict):
       self._operation = Operation.model_validate(operation)
@@ -89,6 +91,7 @@ class OperationParser:
       self._operation = operation
 
     self._preserve_property_names = preserve_property_names
+    self._openapi_version = openapi_version
     self._params: list[ApiParameter] = []
     self._return_value: ApiParameter | None = None
     if should_parse:
@@ -178,6 +181,13 @@ class OperationParser:
     if not content:
       return
 
+    # OpenAPI 3.0 excludes readOnly fields from requests. From 3.1 onwards,
+    # readOnly is an annotation and a required field may be sent unchanged.
+    omit_read_only = (
+        self._openapi_version is not None
+        and self._openapi_version.startswith('3.0.')
+    )
+
     # If request body is an object, expand the properties as parameters
     for media_type, media_type_object in content.items():
       schema = _schema_from_openapi(
@@ -194,6 +204,8 @@ class OperationParser:
               prop_details,
               context=f'request body property {prop_name!r}',
           )
+          if omit_read_only and property_schema.readOnly:
+            continue
           self._params.append(
               ApiParameter(
                   original_name=prop_name,

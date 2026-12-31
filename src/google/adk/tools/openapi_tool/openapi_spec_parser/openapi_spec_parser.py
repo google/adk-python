@@ -318,6 +318,9 @@ class OpenApiSpecParser:
   ) -> list[ParsedOperation]:
     """Collects operations from an OpenAPI spec."""
     operations = []
+    openapi_version = openapi_spec.get("openapi")
+    if not isinstance(openapi_version, str):
+      openapi_version = None
 
     # Taking first server url, or default to empty string if not present
     root_base_url = _first_server_url(openapi_spec.get("servers")) or ""
@@ -382,6 +385,7 @@ class OpenApiSpecParser:
         operation_parser = OperationParser(
             operation,
             preserve_property_names=self._preserve_property_names,
+            openapi_version=openapi_version,
         )
 
         # Check for operation-specific auth scheme. An operation that declares
