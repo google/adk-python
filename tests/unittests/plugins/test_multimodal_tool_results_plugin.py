@@ -20,6 +20,7 @@ from unittest.mock import Mock
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.llm_agent import Agent
+from google.adk.models._transient_user_content import append_tool_content
 from google.adk.models.llm_request import LlmRequest
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.plugins.multimodal_tool_results_plugin import _CURRENT_TURN_PARTS_ID
@@ -840,6 +841,56 @@ async def test_attaches_parts_to_non_transient_content_before_transient_tail(
   assert llm_request.contents[0].parts[-1] == text_part
   assert llm_request.contents[1].parts == [
       types.Part.from_text(text="dynamic instruction")
+  ]
+
+
+@pytest.mark.parametrize("retention", ["next_model_call", "session"])
+@pytest.mark.asyncio
+async def test_attaches_parts_to_function_response_before_loader_content(
+    retention: str,
+    mock_tool: BaseTool,
+    tool_context: ToolContext,
+):
+  """Parts stay with the function responses, not a loader's appended content."""
+  plugin = MultimodalToolResultsPlugin(retention=retention)
+  text_part = types.Part(text="chart summary")
+  await plugin.after_tool_callback(
+      tool=mock_tool,
+      tool_args={},
+      tool_context=tool_context,
+      result=[text_part],
+  )
+
+  callback_context = Mock(spec=CallbackContext)
+  callback_context.state = tool_context.state
+  tool_responses = types.Content(
+      role="user",
+      parts=[
+          types.Part.from_function_response(
+              name="render_chart", response={"ok": True}
+          ),
+          types.Part.from_function_response(
+              name="load_artifacts", response={"artifact_names": ["notes.txt"]}
+          ),
+      ],
+  )
+  transient = types.Content(
+      role="user", parts=[types.Part.from_text(text="dynamic instruction")]
+  )
+  artifact = types.Content(
+      role="user", parts=[types.Part.from_text(text="Artifact notes.txt is:")]
+  )
+  llm_request = LlmRequest(contents=[tool_responses])
+  llm_request._insert_transient_user_content([transient])
+  append_tool_content(llm_request, artifact)
+
+  await plugin.before_model_callback(
+      callback_context=callback_context, llm_request=llm_request
+  )
+
+  assert llm_request.contents[0].parts[-1] == text_part
+  assert llm_request.contents[2].parts == [
+      types.Part.from_text(text="Artifact notes.txt is:")
   ]
 
 
