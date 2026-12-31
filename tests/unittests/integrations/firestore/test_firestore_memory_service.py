@@ -902,3 +902,98 @@ async def test_add_session_to_memory_keeps_turns_outside_a_truncated_session(
   await service.add_session_to_memory(session)
 
   batch.delete.assert_not_called()
+
+
+def test_extract_keywords_supports_unicode_digits_and_mixed_scripts(
+    mock_firestore_client,
+):
+  """Non-Latin scripts, accented words, digits, and mixed scripts work."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+
+  assert "москва" in service._extract_keywords("Москва")
+  assert "東京" in service._extract_keywords("東京")
+  assert "48213" in service._extract_keywords("Order 48213")
+  assert service._extract_keywords("Möbelhaus") == {"möbelhaus"}
+  assert "müller" in service._extract_keywords("Müller")
+  mixed = service._extract_keywords("私はPythonを使う")
+  assert "python" in mixed
+  assert "私はpythonを使う" in mixed
+
+
+@pytest.mark.asyncio
+async def test_add_events_to_memory_persists_non_latin_events(
+    mock_firestore_client,
+):
+  """Events with only non-Latin text produce keywords and are written."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  batch = mock_firestore_client.batch.return_value
+  batch.commit = mock.AsyncMock()
+  event = _text_event("Привет мир", "e-ru")
+
+  await service.add_events_to_memory(
+      app_name="test_app", user_id="test_user", events=[event]
+  )
+
+  batch.set.assert_called_once()
+  written = batch.set.call_args.args[1]
+  assert "привет" in written["keywords"]
+  assert "мир" in written["keywords"]
+  batch.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("манго", ["манго"]),
+        ("Order 48213", ["order", "48213"]),
+        ("Müller", ["müller"]),
+        ("Mu\u0308ller", ["müller"]),
+        ("私はPythonを使う", ["私はpythonを使う", "私は", "python", "を使う"]),
+    ],
+)
+async def test_search_memory_queries_unicode_keywords(
+    mock_firestore_client, query, expected
+):
+  """Queries use the keywords that are stored for the same text."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  await service.search_memory(
+      app_name="test_app", user_id="test_user", query=query
+  )
+
+  coll_ref = mock_firestore_client.collection.return_value
+  keyword_filter = coll_ref.where.call_args_list[2].kwargs["filter"]
+  assert keyword_filter.value == expected
+  assert set(expected) == service._extract_keywords(query)
+
+
+@pytest.mark.asyncio
+async def test_search_memory_limits_keywords_by_utf8_bytes(
+    mock_firestore_client,
+):
+  """A 500-character CJK token is 1500 bytes, over Firestore's limit."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  fits = "水" * 499
+  too_long = "火" * 500
+  await service.search_memory(
+      app_name="test_app",
+      user_id="test_user",
+      query=f"{too_long} {fits} mango",
+  )
+
+  coll_ref = mock_firestore_client.collection.return_value
+  keyword_filter = coll_ref.where.call_args_list[2].kwargs["filter"]
+  assert keyword_filter.value == [fits, "mango"]
+
+
+@pytest.mark.parametrize("stop_word", ["cafe\u0301", "café", "Café"])
+def test_custom_stop_words_are_nfc_and_lowercase_normalized(
+    mock_firestore_client, stop_word
+):
+  """Custom stop words match NFC-normalized lowercase tokens on both paths."""
+  service = FirestoreMemoryService(
+      client=mock_firestore_client, stop_words={stop_word}
+  )
+
+  assert service._extract_keywords("cafe\u0301 mango") == {"mango"}
+  assert service._extract_query_keywords("cafe\u0301 mango") == ["mango"]
