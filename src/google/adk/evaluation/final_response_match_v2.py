@@ -100,10 +100,61 @@ _INVALID_KEY_VALID_LABELS = frozenset({
 })
 
 
-def _extract_label_value(response: str, key: str) -> str | None:
+_CRITIQUE_JSON_KEYS = frozenset({
+    "is_the_agent_response_valid",
+    "is_the_agent_response_invalid",
+    "reasoning",
+})
+
+_FENCED_JSON_RE = re.compile(
+    r"```(?:json)?\s*(\{.*?\})\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _parse_json_object(response: str) -> dict[str, object] | None:
+  """Parses a critique JSON object from the raw response or its last fenced block."""
+  candidates = [response.strip()]
+  candidates.extend(
+      reversed([match.group(1) for match in _FENCED_JSON_RE.finditer(response)])
+  )
+  for candidate in candidates:
+    try:
+      parsed = json.loads(candidate, strict=False)
+    except json.JSONDecodeError:
+      continue
+    if isinstance(parsed, dict) and any(
+        key in parsed for key in _CRITIQUE_JSON_KEYS
+    ):
+      return parsed
+  return None
+
+
+def _normalize_json_label_value(value: object) -> str | None:
+  """Normalizes a JSON verdict value (string, bool, or 1-element list)."""
+  if isinstance(value, bool):
+    return "true" if value else "false"
+  if isinstance(value, str):
+    return value.strip().lower()
+  if (
+      isinstance(value, list)
+      and len(value) == 1
+      and not isinstance(value[0], list)
+  ):
+    return _normalize_json_label_value(value[0])
+  return None
+
+
+def _extract_label_value(
+    response: str,
+    key: str,
+    parsed: dict[str, object] | None = None,
+) -> str | None:
   """Extracts the raw, lowercased label value for `key` from a judge critique."""
+  if parsed is not None:
+    return _normalize_json_label_value(parsed.get(key))
   match = re.search(
-      rf'"{re.escape(key)}":\s*\[?\s*(?:"([^"]*)"|([^"\]\s,}}]+))\s*\]?\s*[,\n\}}]',
+      rf'"{re.escape(key)}"\s*:\s*\[?\s*(?:"([^"]*)"|([^"\]\s,}}]+))\s*\]?\s*[,\n\}}]',
       response,
   )
   if not match:
@@ -123,18 +174,42 @@ def _decode_json_string(raw: str) -> str:
   return raw
 
 
-def _parse_reasoning(response: str) -> str | None:
+_UNSET = object()
+
+
+def _normalize_json_reasoning_value(value: object) -> str | None:
+  """Normalizes a JSON reasoning value (string or list of strings)."""
+  if isinstance(value, str):
+    return value.strip() or None
+  if isinstance(value, list):
+    parts = [
+        item.strip() for item in value if isinstance(item, str) and item.strip()
+    ]
+    return " ".join(parts) or None
+  return None
+
+
+def _parse_reasoning(
+    response: str,
+    parsed: dict[str, object] | None | object = _UNSET,
+) -> str | None:
   """Extracts the judge's reasoning from its critique.
 
   Args:
     response: model response
+    parsed: optional pre-parsed critique JSON object; when passed as ``None``,
+      skips re-parsing and uses the regex fallback directly.
 
   Returns:
     The reasoning, or None if the critique has none.
   """
+  if parsed is _UNSET:
+    parsed = _parse_json_object(response)
+  if isinstance(parsed, dict):
+    return _normalize_json_reasoning_value(parsed.get("reasoning"))
   # The critique is not always valid JSON (code fences, trailing commas, or a
-  # value wrapped in a list as the prompt template shows), so the field is
-  # matched directly rather than parsing the whole response.
+  # value wrapped in a list as the prompt template shows), so fall back to
+  # matching the field directly when no critique JSON object could be parsed.
   list_match = re.search(
       r'"reasoning":\s*\['
       r'(\s*"(?:[^"\\]|\\.)*"(?:\s*,\s*"(?:[^"\\]|\\.)*")*)'
@@ -156,16 +231,26 @@ def _parse_reasoning(response: str) -> str | None:
   return _decode_json_string(reasoning_match.group(1)).strip() or None
 
 
-def _parse_critique(response: str) -> Label:
+def _parse_critique(
+    response: str,
+    parsed: dict[str, object] | None | object = _UNSET,
+) -> Label:
   """Parses the judge model critique and extracts the final label.
 
   Args:
     response: model response
+    parsed: optional pre-parsed critique JSON object; when passed as ``None``,
+      skips re-parsing and uses the regex fallback directly.
 
   Returns:
     The extracted label, either VALID, INVALID, or NOT_FOUND.
   """
-  valid_value = _extract_label_value(response, "is_the_agent_response_valid")
+  if parsed is _UNSET:
+    parsed = _parse_json_object(response)
+  parsed_dict = parsed if isinstance(parsed, dict) else None
+  valid_value = _extract_label_value(
+      response, "is_the_agent_response_valid", parsed_dict
+  )
   if valid_value in _VALID_KEY_INVALID_LABELS:
     return Label.INVALID
   if valid_value in _VALID_KEY_VALID_LABELS:
@@ -174,7 +259,7 @@ def _parse_critique(response: str) -> Label:
   # Fall back to the alternate key when the primary key is absent or holds an
   # unrecognized value.
   invalid_value = _extract_label_value(
-      response, "is_the_agent_response_invalid"
+      response, "is_the_agent_response_invalid", parsed_dict
   )
   if invalid_value in _INVALID_KEY_INVALID_LABELS:
     return Label.INVALID
@@ -244,7 +329,8 @@ class FinalResponseMatchV2Evaluator(LlmAsJudge[LlmAsAJudgeCriterion]):
     response_text = get_text_from_content(llm_response.content)
     if response_text is None:
       return AutoRaterScore()
-    label = _parse_critique(response_text)
+    parsed = _parse_json_object(response_text)
+    label = _parse_critique(response_text, parsed=parsed)
     if label == Label.VALID:
       score = 1.0
     elif label == Label.INVALID:
@@ -254,7 +340,7 @@ class FinalResponseMatchV2Evaluator(LlmAsJudge[LlmAsAJudgeCriterion]):
 
     return AutoRaterScore(
         score=score,
-        rationale=_parse_reasoning(response_text),
+        rationale=_parse_reasoning(response_text, parsed=parsed),
     )
 
   @override
