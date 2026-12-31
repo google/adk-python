@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import email.message
+import json
 import logging
 import ssl
 from typing import Any
@@ -111,6 +112,51 @@ def _to_param_string(value: object) -> str:
         f"{k},{_to_param_string(v)}" for k, v in value.items() if v is not None
     )
   return str(value)
+
+
+def _to_multipart_array_part(item: object, *, is_binary: bool) -> object:
+  """Turns one item of a multipart array into the part httpx sends for it."""
+  if isinstance(item, (bool, int, float)):
+    return (None, _to_param_string(item))
+  if isinstance(item, (dict, list)):
+    return (None, json.dumps(item), "application/json")
+  if isinstance(item, str) and not is_binary:
+    return (None, item)
+  return item
+
+
+def _to_multipart_fields(body: object, schema: Schema) -> object:
+  """Splits the arrays of a multipart body into one part per item.
+
+  All parts of an array have the same name (OpenAPI 3.0.3, "Special
+  Considerations for `multipart` Content"). String items are form fields unless
+  the schema declares them as `format: binary`, objects and nested arrays are
+  `application/json`, and `None` items are left out. Every value that is not an
+  array is returned as it is.
+
+  Args:
+    body: The request body built from the tool call arguments.
+    schema: The schema of the request body.
+
+  Returns:
+    The value to pass to httpx as `files`.
+  """
+  if not isinstance(body, dict):
+    return body
+  fields: list[tuple[str, object]] = []
+  for name, value in body.items():
+    if not isinstance(value, list):
+      fields.append((name, value))
+      continue
+    property_schema = (schema.properties or {}).get(name)
+    item_schema = getattr(property_schema, "items", None)
+    is_binary = getattr(item_schema, "format", None) == "binary"
+    fields.extend(
+        (name, _to_multipart_array_part(item, is_binary=is_binary))
+        for item in value
+        if item is not None
+    )
+  return fields
 
 
 HttpxClientFactory = Callable[[], httpx.AsyncClient]
@@ -623,7 +669,7 @@ class RestApiTool(BaseTool):
         elif base_mime_type == "application/x-www-form-urlencoded":
           body_kwargs["data"] = body_data
         elif base_mime_type == "multipart/form-data":
-          body_kwargs["files"] = body_data
+          body_kwargs["files"] = _to_multipart_fields(body_data, schema)
         elif base_mime_type in ("application/octet-stream", "text/plain"):
           if isinstance(body_data, str):
             content_type = email.message.Message()
