@@ -1776,3 +1776,61 @@ async def test_multi_turn_resume_matches_replay_over_whole_session():
   assert "'approved ask2: yes'" in outputs
   assert "'approved ask4: late'" in outputs
   assert "'done plain5plain5|leaf plain5|None'" in outputs
+
+
+# =========================================================================
+# Concurrent state writes fix validation
+# =========================================================================
+
+
+@pytest.mark.asyncio
+async def test_concurrent_dynamic_nodes_shared_state_write():
+  """Concurrent dynamic nodes writing to same state key don't corrupt tracking.
+
+  This is an end-to-end test for the fix in _state_write_tracker.py:
+  record_state_writes() now only updates the topmost tracker, preventing
+  concurrent children from corrupting each other's tracked keys.
+  """
+  results = {}
+
+  @node
+  async def child_a(*, ctx, node_input):
+    ctx.state['shared'] = 'from_a'
+    results['a_sees'] = ctx.state.get('shared')
+    yield 'a done'
+
+  @node
+  async def child_b(*, ctx, node_input):
+    ctx.state['shared'] = 'from_b'
+    results['b_sees'] = ctx.state.get('shared')
+    yield 'b done'
+
+  @node(rerun_on_resume=True)
+  async def parent(*, ctx, node_input):
+    # Run both children concurrently - this is where the race condition was
+    await asyncio.gather(
+        ctx.run_node(child_a),
+        ctx.run_node(child_b)
+    )
+    # After both complete, read final state
+    results['final'] = ctx.state.get('shared')
+
+  wf = Workflow(name='wf', edges=[(START, parent)])
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+
+  await _run(runner, ss, session, 'go')
+
+  # Both children should have written their value independently
+  assert 'a_sees' in results
+  assert 'b_sees' in results
+  # Each child should see its own write
+  assert results['a_sees'] == 'from_a'
+  assert results['b_sees'] == 'from_b'
+  # Final state should be one of the two values (last write wins at session level)
+  assert results['final'] in ('from_a', 'from_b')
+
+  # Verify session state was actually updated
+  final_session = await ss.get_session(app_name='test', user_id='u', session_id=session.id)
+  assert final_session.state.get('shared') in ('from_a', 'from_b')

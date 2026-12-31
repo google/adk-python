@@ -43,9 +43,27 @@ def track_state_writes(session_state: dict[str, Any]) -> Iterator[set[str]]:
 def record_state_writes(
     session_state: dict[str, Any], keys: Collection[str]
 ) -> None:
-  """Records persisted state_delta keys for active trackers of session_state."""
+  """Records persisted state_delta keys for the active tracker of session_state.
+
+  Only updates the topmost (most recent) tracker in the ContextVar stack,
+  which corresponds to the currently-completing child node. Earlier trackers
+  in the stack belong to previously-handled children and their keys have
+  already been processed via _drop_superseded_deltas.
+
+  Args:
+    session_state: The session state dict being tracked.
+    keys: The state_delta keys from the just-appended event.
+  """
   if not keys:
     return
-  for state, tracked_keys in _STATE_WRITE_TRACKERS.get():
-    if state is session_state:
-      tracked_keys.update(keys)
+  # Only update the topmost tracker - it corresponds to the child that just
+  # finished. Earlier trackers have already been processed.
+  states_and_keys = _STATE_WRITE_TRACKERS.get()
+  if not states_and_keys:
+    return
+  # Topmost tracker is the last entry (most recently pushed)
+  top_state, top_keys = states_and_keys[-1]
+  if top_state is session_state:
+    # Update the topmost tracker's keyset in place so the caller's yielded set
+    # is also updated (it's the same object).
+    top_keys.update(keys)
