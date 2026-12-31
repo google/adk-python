@@ -416,6 +416,7 @@ class NodeRunner:
       # A dynamic child interrupted via ctx.run_node().
       # Tool calls have their own Context, so copy their interrupt IDs too.
       ctx._interrupt_ids.update(exc.interrupt_ids)
+      ctx._unfinished = True
       return
     # A use_as_output child's output stands in when the node set none.
     if (

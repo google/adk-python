@@ -150,6 +150,13 @@ class _LoopState(DynamicNodeState):
     moves nodes to RUNNING
   """
 
+  def has_unfinished_run(self) -> bool:
+    """Whether a graph node's latest run, or any dynamic run, is unfinished."""
+    dynamic_runs = [run for run in self.runs.values() if not run.is_static]
+    return any(
+        run.unfinished for run in (*self.static_runs.values(), *dynamic_runs)
+    )
+
 
 # ---------------------------------------------------------------------------
 # Workflow
@@ -426,10 +433,12 @@ class Workflow(BaseNode):
     # _finalize and _emit_end_of_agent: that would let a resumable session
     # record the aborted run as completed.
     if loop_state.error_shut_down or ctx._invocation_context.is_aborted is True:
+      ctx._unfinished = True
       return
 
     # Collect remaining interrupts from WAITING nodes
     self._collect_remaining_interrupts(loop_state)
+    ctx._unfinished = loop_state.has_unfinished_run()
 
     # --- FINALIZE ---
     # Terminal node output already has output_for including this

@@ -89,6 +89,9 @@ class DynamicNodeRun:
   is_static: bool = False
   """Whether this run was scheduled as a static graph node."""
 
+  unfinished: bool = False
+  """Whether the node, or a node below it, still waits for input."""
+
   def record_outcome(
       self,
       child_ctx: Context,
@@ -120,6 +123,9 @@ class DynamicNodeRun:
       if state.resume_inputs:
         state.resume_inputs.clear()
       self.output = child_ctx.output
+    self.unfinished = (
+        child_ctx._unfinished or state.status == NodeStatus.WAITING
+    )
 
 
 @dataclass(kw_only=True)
@@ -876,8 +882,9 @@ async def run_node_internal(
       raise NodeInterruptedError(interrupt_ids=child_ctx.interrupt_ids)
     if raise_on_wait and child_ctx.output is None and not transfer_to_agent:
       executed_node = child_ctx.node
-      if isinstance(executed_node, Workflow) or getattr(
-          executed_node, 'wait_for_output', False
+      # A workflow can be done without output, so having none is not enough.
+      if getattr(executed_node, 'wait_for_output', False) or (
+          isinstance(executed_node, Workflow) and child_ctx._unfinished
       ):
         raise NodeInterruptedError()
 
