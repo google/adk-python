@@ -1138,6 +1138,54 @@ async def test_run_async_parses_iso_8601_date_and_time_args(mock_tool_context):
   }
 
 
+async def test_run_async_parses_iso_8601_lists(mock_tool_context):
+  """A scheduling tool receives typed dates and times, in input order."""
+
+  def schedule(
+      days: list[datetime.date],
+      times: list[datetime.time],
+      starts: list[datetime.datetime],
+      lengths: list[datetime.timedelta] | None = None,
+  ):
+    return days, times, starts, lengths
+
+  args = {
+      "days": ["2028-02-29", "2028-03-01"],
+      "times": ["09:30:00"],
+      "starts": ["2028-02-29T09:30:00Z"],
+      "lengths": ["PT15M", "PT1H"],
+  }
+  tool = FunctionTool(schedule)
+  result = await tool.run_async(args=args, tool_context=mock_tool_context)
+  assert result == (
+      [datetime.date(2028, 2, 29), datetime.date(2028, 3, 1)],
+      [datetime.time(9, 30)],
+      [datetime.datetime(2028, 2, 29, 9, 30, tzinfo=datetime.timezone.utc)],
+      [datetime.timedelta(minutes=15), datetime.timedelta(hours=1)],
+  )
+  assert args["days"] == ["2028-02-29", "2028-03-01"]
+
+
+async def test_run_async_keeps_invalid_date_list_items(
+    mock_tool_context, caplog
+):
+  """Best-effort conversion preserves invalid items and existing Python dates."""
+
+  def schedule(days: list[datetime.date], times: list[datetime.time] | None):
+    return days, times
+
+  existing = datetime.date(2026, 3, 1)
+  with temporary_feature_override(
+      FeatureName.FUNCTION_TOOL_ARG_VALIDATION, False
+  ):
+    result = await FunctionTool(schedule).run_async(
+        args={"days": [existing, "2026-03-02", "invalid", 42], "times": None},
+        tool_context=mock_tool_context,
+    )
+  assert result == ([existing, datetime.date(2026, 3, 2), "invalid", 42], None)
+  assert "1 item(s) of argument 'days'" in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_run_async_passes_through_invalid_date_arg(
     mock_tool_context, caplog
