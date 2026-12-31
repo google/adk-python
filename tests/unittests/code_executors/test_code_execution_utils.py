@@ -19,6 +19,7 @@ import traceback
 
 from google.adk.code_executors import code_execution_utils
 from google.genai import types
+import pytest
 
 # The extraction itself must finish promptly. The join budget is far looser
 # because it also covers spawning the child and importing this module there.
@@ -240,22 +241,31 @@ def test_get_encoded_file_content_encodes_payload_with_invalid_padding():
   assert encoded == b"aGVsbG8="
 
 
-def test_get_encoded_file_content_leaves_already_encoded_bytes_unchanged():
-  """Double-encoding would corrupt the file for the executor that decodes it."""
-  already_encoded = base64.b64encode(b"file,contents\n1,2\n")
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"user",
+        b"12345678",
+        b"AAEC",
+        base64.b64encode(b"file,contents\n1,2\n"),
+    ],
+)
+def test_get_encoded_file_content_encodes_base64_like_raw_bytes(raw):
+  """Raw bytes that happen to be valid base64 are still base64-encoded."""
   encoded = code_execution_utils.CodeExecutionUtils.get_encoded_file_content(
-      already_encoded
+      raw
   )
-  assert encoded == already_encoded
-  assert base64.b64decode(encoded) == b"file,contents\n1,2\n"
+  assert encoded == base64.b64encode(raw)
+  assert base64.b64decode(encoded) == raw
 
 
-def test_get_encoded_file_content_is_idempotent():
-  once = code_execution_utils.CodeExecutionUtils.get_encoded_file_content(
-      b"\x00\x01\x02"
+def test_get_encoded_file_content_encodes_empty_bytes():
+  """Empty file content encodes to empty bytes and round-trips cleanly."""
+  encoded = code_execution_utils.CodeExecutionUtils.get_encoded_file_content(
+      b""
   )
-  twice = code_execution_utils.CodeExecutionUtils.get_encoded_file_content(once)
-  assert twice == once
+  assert encoded == b""
+  assert base64.b64decode(encoded) == b""
 
 
 def test_build_executable_code_part_carries_code_and_python_language():

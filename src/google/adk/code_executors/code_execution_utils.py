@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import copy
 import dataclasses
 from typing import TYPE_CHECKING
@@ -97,22 +96,15 @@ class CodeExecutionUtils:
 
   @staticmethod
   def get_encoded_file_content(data: bytes) -> bytes:
-    """Gets the file content as a base64-encoded bytes.
+    """Gets the file content as base64-encoded bytes.
 
     Args:
-      data: The file content bytes.
+      data: The raw file content bytes.
 
     Returns:
-      The file content as a base64-encoded bytes.
+      The file content as base64-encoded bytes.
     """
-
-    def _is_base64_encoded(data: bytes) -> bool:
-      try:
-        return base64.b64encode(base64.b64decode(data)) == data
-      except binascii.Error:
-        return False
-
-    return data if _is_base64_encoded(data) else base64.b64encode(data)
+    return base64.b64encode(data)
 
   @staticmethod
   def extract_code_and_truncate_content(
