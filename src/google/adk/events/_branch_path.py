@@ -170,12 +170,16 @@ class BranchPath:
     Returns:
       True if the branch belongs to a tool message rather than to the node.
     """
-    segments = cls.from_string(branch).segments
-    if not segments:
+    if not branch or not tool_call_ids:
       return False
-    leaf_name, separator, trailing_id = segments[-1].rpartition("@")
-    if not separator or trailing_id not in tool_call_ids:
+    at = branch.rfind("@")
+    if at == -1:
       return False
+    trailing_id = branch[at + 1 :]
+    if trailing_id not in tool_call_ids:
+      return False
+    seg_start = branch.rfind(".", 0, at) + 1
+    leaf_name = branch[seg_start:at]
     return leaf_name != node_name
 
   @staticmethod
@@ -233,11 +237,28 @@ class BranchPath:
       sub_path = path[len(base) + 1 :]
     else:
       sub_path = path
-    for segment in sub_path.split("."):
-      leaf_name, separator, trailing_id = segment.rpartition("@")
-      if separator and trailing_id in tool_call_ids and leaf_name != node_name:
-        return True
-    return False
+    search_from = 0
+    while True:
+      at = sub_path.find("@", search_from)
+      if at == -1:
+        return False
+      seg_start = sub_path.rfind(".", 0, at) + 1
+      leaf_name = sub_path[seg_start:at]
+      if leaf_name != node_name:
+        # A function call id may itself contain dots (e.g. "functions.report:0"),
+        # so check every dot-terminated prefix after "@" as well as the tail.
+        pos = at + 1
+        while True:
+          dot = sub_path.find(".", pos)
+          candidate_id = (
+              sub_path[at + 1 :] if dot == -1 else sub_path[at + 1 : dot]
+          )
+          if candidate_id in tool_call_ids:
+            return True
+          if dot == -1:
+            break
+          pos = dot + 1
+      search_from = at + 1
 
   @classmethod
   def create_sub_branch(

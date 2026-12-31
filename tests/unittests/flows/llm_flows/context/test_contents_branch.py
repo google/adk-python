@@ -507,3 +507,69 @@ async def test_root_agent_still_sees_legacy_child_agent_events():
     pass
 
   assert "Child response" in str(llm_request.contents)
+
+
+@pytest.mark.asyncio
+async def test_branch_filtering_excludes_tool_progress_with_dotted_call_id():
+  """Progress events from a generator tool are excluded when call id has dots."""
+  agent = Agent(model="gemini-2.5-flash", name="root_agent")
+  llm_request = LlmRequest(model="gemini-2.5-flash")
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.branch = None
+
+  call_id = "functions.report:0"
+  invocation_context.session.events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Run report"),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="root_agent",
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          id=call_id, name="report", args={}
+                      )
+                  )
+              ],
+          ),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="root_agent",
+          branch=f"report@{call_id}",
+          content=types.ModelContent("50% done"),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="root_agent",
+          content=types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id=call_id, name="report", response={"ok": True}
+                      )
+                  )
+              ],
+          ),
+      ),
+  ]
+
+  async for _ in request_processor.run_async(invocation_context, llm_request):
+    pass
+
+  rendered_texts = [
+      part.text
+      for content in llm_request.contents
+      for part in (content.parts or [])
+      if part.text
+  ]
+  assert "50% done" not in rendered_texts
+  assert "Run report" in rendered_texts
