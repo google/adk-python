@@ -2053,9 +2053,17 @@ class Runner:
       The invocation context for the new invocation.
     """
     # Step 1: Create invocation context in memory.
+    # If this invocation already has a user message in the session (e.g. a
+    # non-resumable app receiving a confirmation or LRO function response under
+    # the original invocation id, or a retry), preserve it as user_content.
+    existing_user_content = (
+        self._find_user_message_for_invocation(session.events, invocation_id)
+        if invocation_id
+        else None
+    )
     invocation_context = self._new_invocation_context(
         session,
-        new_message=new_message,
+        new_message=existing_user_content or new_message,
         run_config=run_config,
         invocation_id=invocation_id,
     )
@@ -2067,7 +2075,7 @@ class Runner:
     # Step 2: Handle new message, by running callbacks and appending to
     # session.
     async with notify_run_error_on_exception(invocation_context):
-      await self._handle_new_message(
+      handled_message = await self._handle_new_message(
           new_message=new_message,
           invocation_context=invocation_context,
           run_config=run_config,
@@ -2081,7 +2089,7 @@ class Runner:
     if invocation_context.agent and invocation_context.agent is not root_agent:
       fr_invocation_id = self._resolve_invocation_id_from_fr(
           invocation_context.session,
-          invocation_context.user_content or new_message,
+          handled_message or invocation_context.user_content or new_message,
           strict=False,
       )
       self._restore_branch_from_history(
@@ -2122,9 +2130,12 @@ class Runner:
     if not session.events:
       raise ValueError(f'Session {session.id} has no events to resume.')
 
-    # Step 1: Maybe retrieve a previous user message for the invocation.
-    user_message = new_message or self._find_user_message_for_invocation(
-        session.events, invocation_id
+    # Step 1: Prefer the original user message that started the invocation over
+    # the resume payload (e.g. a confirmation or LRO function response) so
+    # `invocation_context.user_content` matches the node-runner path.
+    user_message = (
+        self._find_user_message_for_invocation(session.events, invocation_id)
+        or new_message
     )
     if not user_message:
       raise ValueError(
@@ -2145,7 +2156,7 @@ class Runner:
     async with notify_run_error_on_exception(invocation_context):
       if new_message:
         await self._handle_new_message(
-            new_message=user_message,
+            new_message=new_message,
             invocation_context=invocation_context,
             run_config=run_config,
             state_delta=state_delta,
@@ -2257,7 +2268,7 @@ class Runner:
       invocation_context: InvocationContext,
       run_config: RunConfig,
       state_delta: dict[str, Any] | None,
-  ) -> None:
+  ) -> types.Content:
     """Handles a new message by running callbacks and appending to session.
 
     The session is reached through ``invocation_context.session``.
@@ -2268,15 +2279,19 @@ class Runner:
         handling.
       run_config: The run config of the agent.
       state_delta: Optional state changes to apply to the session.
+
+    Returns:
+      The effective message after any plugin modification.
     """
     is_function_response = bool(
         new_message.parts
         and any(p.function_response for p in new_message.parts)
     )
-    if not is_function_response and self._find_user_message_for_invocation(
+    existing_user_content = self._find_user_message_for_invocation(
         invocation_context.session.events, invocation_context.invocation_id
-    ):
-      return
+    )
+    if not is_function_response and existing_user_content:
+      return new_message
 
     modified_user_message = (
         await invocation_context.plugin_manager.run_on_user_message_callback(
@@ -2285,7 +2300,12 @@ class Runner:
     )
     if modified_user_message is not None:
       new_message = modified_user_message
-      invocation_context.user_content = new_message
+      modified_is_fr = bool(
+          new_message.parts
+          and any(p.function_response for p in new_message.parts)
+      )
+      if not (modified_is_fr and existing_user_content):
+        invocation_context.user_content = new_message
 
     if new_message:
       deprecated_save_blobs = False
@@ -2298,6 +2318,7 @@ class Runner:
           save_input_blobs_as_artifacts=deprecated_save_blobs,
           state_delta=state_delta,
       )
+    return new_message
 
   def _collect_toolset(
       self, root: BaseNode, visited: set[int] | None = None
