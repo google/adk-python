@@ -1202,6 +1202,11 @@ class LlmAgent(BaseAgent, abc.ABC):
         if part.text and not part.thought
     )
     if not text:
+      if (
+          accumulator
+          and event.actions.state_delta.get(self.output_key) == ''
+      ):
+        del event.actions.state_delta[self.output_key]
       return accumulator
 
     accumulator += text
