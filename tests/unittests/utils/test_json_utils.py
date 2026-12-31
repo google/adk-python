@@ -14,6 +14,7 @@
 
 """Tests for JSON utility functions."""
 
+from google.adk.utils._json_utils import json_values_equal
 from google.adk.utils._json_utils import safe_json_loads
 import pytest
 
@@ -107,3 +108,31 @@ def test_context_none_no_suffix():
 def test_unicode_content():
   result = safe_json_loads('{"emoji": "🎉", "chinese": "你好"}')
   assert result == {'emoji': '🎉', 'chinese': '你好'}
+
+
+@pytest.mark.parametrize(
+    'left,right',
+    [
+        (True, 1),
+        (False, 0),
+        ({'quantity': 1}, {'quantity': True}),
+        ({'quantity': 0}, {'quantity': False}),
+        ({'items': [{'quantity': 0}]}, {'items': [{'quantity': False}]}),
+        ({'a': [1, 2]}, {'a': [1]}),
+        ({'flag': True}, {'flag': 'True'}),
+    ],
+)
+def test_json_values_equal_rejects_type_confusion(left, right):
+  assert not json_values_equal(left, right)
+
+
+@pytest.mark.parametrize(
+    'left,right',
+    [
+        (1, 1.0),
+        ({'b': 2, 'a': [1, True, None]}, {'a': [1, True, None], 'b': 2}),
+        ([], []),
+    ],
+)
+def test_json_values_equal_accepts_equal_json(left, right):
+  assert json_values_equal(left, right)

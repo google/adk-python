@@ -21,6 +21,7 @@ from google.genai import types as genai_types
 from pydantic import ValidationError
 from typing_extensions import override
 
+from ..utils._json_utils import json_values_equal
 from .eval_case import ConversationScenario
 from .eval_case import get_all_tool_calls
 from .eval_case import Invocation
@@ -286,8 +287,8 @@ class TrajectoryEvaluator(Evaluator):
     """
     if actual_tool_call.name != expected_tool_call.name:
       return False
-    return self._ignore_args or (actual_tool_call.args or {}) == (
-        expected_tool_call.args or {}
+    return self._ignore_args or json_values_equal(
+        actual_tool_call.args or {}, expected_tool_call.args or {}
     )
 
   def _get_eval_status(self, score: float) -> EvalStatus:

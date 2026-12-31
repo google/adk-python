@@ -37,6 +37,7 @@ from typing_extensions import override
 from ...models.base_llm import BaseLlm
 from ...models.llm_request import LlmRequest
 from ...models.registry import LLMRegistry
+from ...utils._json_utils import json_values_equal
 from ...utils.context_utils import Aclosing
 from ...utils.model_name_utils import _with_gemini_4_thinking_level
 from ._tool_args_matcher import ArgMatchResult
@@ -141,7 +142,7 @@ class SemanticArgMatcher(BaseArgMatcher):
       expected: object,
       actual: object,
   ) -> ArgMatchResult:
-    if expected == actual:
+    if json_values_equal(expected, actual):
       return ArgMatchResult(matched=True, reason='The values are equal.')
 
     expected_json = self._to_prompt_json(expected)

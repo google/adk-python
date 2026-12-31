@@ -846,3 +846,83 @@ def test_ignore_args_with_camel_case_dict_config():
   )
   result = ev.evaluate_invocations([actual], [expected])
   assert result.overall_score == 1.0
+
+
+@pytest.mark.parametrize("match_type", list(ToolTrajectoryCriterion.MatchType))
+@pytest.mark.parametrize(
+    "expected_args, actual_args",
+    [
+        ({"quantity": 1}, {"quantity": True}),
+        ({"quantity": 0}, {"quantity": False}),
+        ({"items": [{"quantity": 0}]}, {"items": [{"quantity": False}]}),
+    ],
+)
+def test_booleans_do_not_match_numbers_in_tool_args(
+    match_type, expected_args, actual_args
+):
+  """A boolean argument does not satisfy an integer expectation."""
+  ev = TrajectoryEvaluator(
+      eval_metric=EvalMetric(
+          metric_name=PrebuiltMetrics.TOOL_TRAJECTORY_AVG_SCORE.value,
+          criterion=ToolTrajectoryCriterion(
+              threshold=1.0,
+              match_type=match_type,
+          ),
+      )
+  )
+  actual = Invocation(
+      user_content=_USER_CONTENT,
+      intermediate_data=IntermediateData(
+          tool_uses=[
+              genai_types.FunctionCall(name="reserve_stock", args=actual_args)
+          ]
+      ),
+  )
+  expected = Invocation(
+      user_content=_USER_CONTENT,
+      intermediate_data=IntermediateData(
+          tool_uses=[
+              genai_types.FunctionCall(name="reserve_stock", args=expected_args)
+          ]
+      ),
+  )
+  result = ev.evaluate_invocations([actual], [expected])
+  assert result.overall_score == 0.0
+  assert result.overall_eval_status == EvalStatus.FAILED
+
+
+@pytest.mark.parametrize("match_type", list(ToolTrajectoryCriterion.MatchType))
+def test_tool_args_keep_numeric_equality(match_type):
+  """Integer and floating-point spellings of the same number still match."""
+  ev = TrajectoryEvaluator(
+      eval_metric=EvalMetric(
+          metric_name=PrebuiltMetrics.TOOL_TRAJECTORY_AVG_SCORE.value,
+          criterion=ToolTrajectoryCriterion(
+              threshold=1.0,
+              match_type=match_type,
+          ),
+      )
+  )
+  actual = Invocation(
+      user_content=_USER_CONTENT,
+      intermediate_data=IntermediateData(
+          tool_uses=[
+              genai_types.FunctionCall(
+                  name="reserve_stock", args={"quantity": 1.0}
+              )
+          ]
+      ),
+  )
+  expected = Invocation(
+      user_content=_USER_CONTENT,
+      intermediate_data=IntermediateData(
+          tool_uses=[
+              genai_types.FunctionCall(
+                  name="reserve_stock", args={"quantity": 1}
+              )
+          ]
+      ),
+  )
+  result = ev.evaluate_invocations([actual], [expected])
+  assert result.overall_score == 1.0
+  assert result.overall_eval_status == EvalStatus.PASSED

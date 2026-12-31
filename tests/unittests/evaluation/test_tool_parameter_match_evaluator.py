@@ -86,6 +86,23 @@ async def test_call_without_expected_arguments_receives_full_credit():
   assert result.overall_score == 1.0
 
 
+async def test_default_matcher_keeps_booleans_distinct_from_numbers():
+  """A boolean argument does not satisfy an integer expectation."""
+  actual = _invocation(
+      genai_types.FunctionCall(
+          name="search", args={"filters": {"active": True}}
+      )
+  )
+  expected = _invocation(
+      genai_types.FunctionCall(name="search", args={"filters": {"active": 1}})
+  )
+
+  result = await _evaluate([actual], [expected])
+
+  assert result.overall_score == 0.0
+  assert result.overall_eval_status == EvalStatus.FAILED
+
+
 async def test_aligns_repeated_calls_by_name_in_order():
   """Extra calls do not displace later expected calls with matching names."""
   actual = _invocation(
