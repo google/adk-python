@@ -53,6 +53,7 @@ from .core._utils import as_llm_agent as _as_llm_agent
 from .core._utils import copy_http_options
 from .core._utils import require_run_config as _require_run_config
 from .core._utils import supplies_model as _supplies_model
+from .extensions._code_execution import is_model_code_event
 from .prompt import _dynamic_instructions
 from .prompt import _schema as _output_schema_processor
 from .tools import _agent_tools
@@ -475,14 +476,37 @@ class BaseLlmFlow(ABC):
     apply_empty_response_policy(invocation_context, llm_response)
 
     # Runs processors.
+    response_emitted = False
     async with Aclosing(
         self._postprocess_run_processors_async(invocation_context, llm_response)
     ) as agen:
       async for event in agen:
+        # The code executor emits the model's response itself and then clears
+        # its content, so no model response event follows. Finalize that event
+        # here, or the call's usage metadata and the state its callbacks wrote
+        # never reach the session. An error or interruption still gets its own
+        # event below, which carries both.
+        if (
+            is_model_code_event(event, llm_response)
+            and not llm_response.error_code
+            and not llm_response.interrupted
+        ):
+          response_emitted = True
+          model_response_event.timestamp = platform_time.get_time()
+          # Function calls next to the code are not run. Leave the content out
+          # while finalizing, so that they don't get ids and look pending.
+          event = self._finalize_model_response_event(
+              llm_request,
+              llm_response.model_copy(update={'content': None}),
+              model_response_event,
+          )
+          event.content = llm_response.content
         yield event
 
+    if response_emitted and not llm_response.content:
+      return
+
     # Skip the model response event if there is no content and no error code.
-    # This is needed for the code executor to trigger another loop.
     if (
         not llm_response.content
         and not llm_response.error_code
