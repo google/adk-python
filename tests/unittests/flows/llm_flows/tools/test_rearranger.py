@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from google.adk.events.event import Event
@@ -123,6 +124,39 @@ def test_drop_orphaned_responses_removes_event_when_all_parts_orphaned():
   result = drop_orphaned_function_responses(events)
 
   assert result == [call]
+
+
+def test_drop_orphaned_responses_warns_only_for_unknown_call_ids(caplog):
+  """Responses to calls made elsewhere are dropped without a warning."""
+  call = _call_event("c1")
+  other_branch_resp = _resp_event("other_branch_call")
+  orphan_resp = _resp_event("orphan_99")
+  events = [call, other_branch_resp, orphan_resp]
+
+  with caplog.at_level(logging.WARNING, logger="google_adk"):
+    result = drop_orphaned_function_responses(
+        events, known_call_ids={"c1", "other_branch_call"}
+    )
+
+  assert result == [call]
+  assert [r.getMessage() for r in caplog.records] == [
+      "Dropping function responses with no matching function call:"
+      " ['orphan_99']"
+  ]
+
+
+def test_drop_orphaned_responses_no_warning_when_all_ids_known(caplog):
+  """Nothing is logged when every dropped response has a known call id."""
+  call = _call_event("c1")
+  other_branch_resp = _resp_event("other_branch_call")
+
+  with caplog.at_level(logging.WARNING, logger="google_adk"):
+    result = drop_orphaned_function_responses(
+        [call, other_branch_resp], known_call_ids={"other_branch_call"}
+    )
+
+  assert result == [call]
+  assert not caplog.records
 
 
 def test_drop_orphaned_calls_prunes_unpaired_and_preserves_valid():
