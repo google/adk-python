@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import re
+import shutil
+import xml.etree.ElementTree as ET
 
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.loop_agent import LoopAgent
@@ -42,6 +44,12 @@ _ATTR_RE = re.compile(r'(\w+)=("[^"]*"|[^\s\]]+)')
 
 # Graph-level defaults, not agent/tool nodes.
 _DOT_KEYWORDS = frozenset({'graph', 'node', 'edge'})
+
+_EMPTY_WORKFLOW_AGENTS = [
+    (SequentialAgent, 'cluster_shell (Sequential Agent)'),
+    (LoopAgent, 'cluster_shell (Loop Agent)'),
+    (ParallelAgent, 'cluster_shell (Parallel Agent)'),
+]
 
 
 def _unquote(value: str) -> str:
@@ -171,6 +179,97 @@ async def test_build_graph_loop_agent_closes_the_cycle_to_the_first_sub_agent():
   # Last step loops back to the first one.
   assert set(edges) == {('first', 'second'), ('second', 'first')}
   assert 'subgraph "cluster_looper (Loop Agent)"' in graph.source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('agent_type', 'cluster_name'), _EMPTY_WORKFLOW_AGENTS)
+async def test_build_graph_empty_workflow_agent_as_root_draws_an_empty_cluster(
+    agent_type, cluster_name
+):
+  graph = await get_agent_graph(agent_type(name='shell'), [])
+
+  nodes, edges = _parse(graph.source)
+  # The invisible anchor retains the cluster label in Graphviz's layout.
+  anchor = cluster_name.removeprefix('cluster_')
+  assert set(nodes) == {anchor}
+  assert nodes[anchor]['style'] == 'invis'
+  assert nodes[anchor]['label'] == ''
+  assert edges == {}
+  assert f'subgraph "{cluster_name}"' in graph.source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('agent_type', 'cluster_name'), _EMPTY_WORKFLOW_AGENTS)
+async def test_build_graph_empty_workflow_agent_as_child_draws_no_edges(
+    agent_type, cluster_name
+):
+  root = LlmAgent(
+      name='root',
+      model='gemini-2.0-flash',
+      sub_agents=[agent_type(name='shell')],
+  )
+
+  graph = await get_agent_graph(root, [])
+
+  nodes, edges = _parse(graph.source)
+  anchor = cluster_name.removeprefix('cluster_')
+  assert set(nodes) == {'root', anchor}
+  assert nodes[anchor]['style'] == 'invis'
+  # The parent has no first step to point at, so it draws no edge into the
+  # empty cluster.
+  assert edges == {}
+  assert f'subgraph "{cluster_name}"' in graph.source
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    shutil.which('dot') is None, reason='Graphviz dot is required'
+)
+@pytest.mark.parametrize(('agent_type', 'cluster_name'), _EMPTY_WORKFLOW_AGENTS)
+@pytest.mark.parametrize('as_child', [False, True])
+async def test_empty_workflow_cluster_label_is_visible_in_rendered_svg(
+    agent_type, cluster_name, as_child
+):
+  agent = agent_type(name='shell')
+  if as_child:
+    agent = LlmAgent(name='root', model='gemini-2.0-flash', sub_agents=[agent])
+
+  graph = await get_agent_graph(agent, [])
+  svg = ET.fromstring(graph.pipe(format='svg'))
+  texts = [node.text for node in svg.iter('{http://www.w3.org/2000/svg}text')]
+
+  assert cluster_name.removeprefix('cluster_') in texts
+  if as_child:
+    assert any('root' in (text or '') for text in texts)
+  assert not any(
+      node.get('class') == 'edge'
+      for node in svg.iter('{http://www.w3.org/2000/svg}g')
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    shutil.which('dot') is None, reason='Graphviz dot is required'
+)
+async def test_empty_sibling_workflow_clusters_have_distinct_visible_labels():
+  root = LlmAgent(
+      name='root',
+      model='gemini-2.0-flash',
+      sub_agents=[
+          SequentialAgent(name='first'),
+          SequentialAgent(name='second'),
+      ],
+  )
+
+  graph = await get_agent_graph(root, [])
+  svg = ET.fromstring(graph.pipe(format='svg'))
+  texts = [node.text for node in svg.iter('{http://www.w3.org/2000/svg}text')]
+  assert 'first (Sequential Agent)' in texts
+  assert 'second (Sequential Agent)' in texts
+  assert not any(
+      node.get('class') == 'edge'
+      for node in svg.iter('{http://www.w3.org/2000/svg}g')
+  )
 
 
 @pytest.mark.asyncio
