@@ -1090,3 +1090,111 @@ async def test_oversized_plain_bare_list_clips_without_preserved_media():
   assert "_preserved_media" not in clipped_plain
   assert isinstance(clipped_plain["result"], list)
   assert len(json.dumps(clipped_plain)) <= 250
+
+
+class TestPerToolMaxChars:
+  """Tests per-tool character budget overrides."""
+
+  def test_invalid_per_tool_max_chars_raises(self):
+    with pytest.raises(TypeError, match="per_tool_max_chars"):
+      ToolOutputClippingPlugin(per_tool_max_chars=[("a", 100)])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="per_tool_max_chars keys"):
+      ToolOutputClippingPlugin(per_tool_max_chars={1: 100})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="non-empty"):
+      ToolOutputClippingPlugin(per_tool_max_chars={"": 100})
+    with pytest.raises(TypeError, match="per_tool_max_chars\\['a'\\]"):
+      ToolOutputClippingPlugin(per_tool_max_chars={"a": True})
+    with pytest.raises(TypeError, match="per_tool_max_chars\\['a'\\]"):
+      ToolOutputClippingPlugin(per_tool_max_chars={"a": 12.5})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="per_tool_max_chars\\['a'\\]"):
+      ToolOutputClippingPlugin(per_tool_max_chars={"a": 0})
+    with pytest.raises(ValueError, match="per_tool_max_chars\\['a'\\]"):
+      ToolOutputClippingPlugin(per_tool_max_chars={"a": -5})
+
+  @pytest.mark.asyncio
+  async def test_per_tool_tighter_and_looser_budgets(self):
+    plugin = ToolOutputClippingPlugin(
+        max_chars=300,
+        per_tool_max_chars={"noisy_search": 120, "read_source": 1000},
+    )
+    payload = {"text": "x" * 500}
+
+    noisy_clipped = await plugin.after_tool_callback(
+        tool=_make_tool("noisy_search"),
+        tool_args={},
+        tool_context=_make_tool_context(),
+        result=dict(payload),
+    )
+    assert noisy_clipped is not None
+    assert len(json.dumps(noisy_clipped)) <= 120
+
+    generous_result = await plugin.after_tool_callback(
+        tool=_make_tool("read_source"),
+        tool_args={},
+        tool_context=_make_tool_context(),
+        result=dict(payload),
+    )
+    assert generous_result is None
+
+    default_clipped = await plugin.after_tool_callback(
+        tool=_make_tool("other_tool"),
+        tool_args={},
+        tool_context=_make_tool_context(),
+        result=dict(payload),
+    )
+    assert default_clipped is not None
+    assert len(json.dumps(default_clipped)) <= 300
+
+  @pytest.mark.asyncio
+  async def test_per_tool_precedence_with_allowlist_and_denylist(self):
+    plugin = ToolOutputClippingPlugin(
+        max_chars=500,
+        tool_names=["listed_only"],
+        excluded_tool_names=["blocked_tool"],
+        per_tool_max_chars={"opted_in": 120, "blocked_tool": 120},
+    )
+    payload = {"text": "x" * 600}
+
+    assert (
+        await plugin.after_tool_callback(
+            tool=_make_tool("opted_in"),
+            tool_args={},
+            tool_context=_make_tool_context(),
+            result=dict(payload),
+        )
+        is not None
+    )
+    assert (
+        await plugin.after_tool_callback(
+            tool=_make_tool("blocked_tool"),
+            tool_args={},
+            tool_context=_make_tool_context(),
+            result=dict(payload),
+        )
+        is None
+    )
+    assert (
+        await plugin.after_tool_callback(
+            tool=_make_tool("unlisted_tool"),
+            tool_args={},
+            tool_context=_make_tool_context(),
+            result=dict(payload),
+        )
+        is None
+    )
+
+  @pytest.mark.asyncio
+  async def test_per_tool_explicit_load_artifacts_override(self):
+    plugin = ToolOutputClippingPlugin(
+        max_chars=500,
+        save_to_artifact=True,
+        per_tool_max_chars={"load_artifacts": 350},
+    )
+    clipped = await plugin.after_tool_callback(
+        tool=_make_tool("load_artifacts"),
+        tool_args={},
+        tool_context=_make_tool_context(),
+        result={"text": "x" * 600},
+    )
+    assert clipped is not None
+    assert len(json.dumps(clipped)) <= 350
