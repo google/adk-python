@@ -23,8 +23,11 @@ from google.adk.flows.llm_flows.context._contents import request_processor
 from google.adk.flows.llm_flows.extensions import _planning as _nl_planning
 from google.adk.flows.llm_flows.tools._functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from google.adk.flows.llm_flows.tools._functions import REQUEST_EUC_FUNCTION_CALL_NAME
+from google.adk.integrations.openai import OpenAILlm
 from google.adk.integrations.openai import OpenAIResponsesLlm
+from google.adk.models import FallbackModel
 from google.adk.models.anthropic_llm import AnthropicLlm
+from google.adk.models.apigee_llm import ApigeeLlm
 from google.adk.models.google_llm import Gemini
 from google.adk.models.llm_request import LlmRequest
 from google.genai import types
@@ -1949,6 +1952,255 @@ async def test_adk_function_call_ids_preserved_for_openai_responses_model():
   user_fr_part = llm_request.contents[2].parts[0]
   assert user_fr_part.function_response is not None
   assert user_fr_part.function_response.id == function_call_id
+
+
+@pytest.mark.asyncio
+async def test_adk_function_call_ids_preserved_for_openai_chat_completions_model():
+  """OpenAILlm pairs tool calls with results by id, so adk-* ids must survive."""
+  agent = Agent(
+      model=OpenAILlm(model="gpt-4o"),
+      name="test_agent",
+  )
+  llm_request = LlmRequest(model="gpt-4o")
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+
+  function_call_id = "adk-test-call-id"
+  invocation_context.session.events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Call the tool"),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="test_agent",
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          id=function_call_id,
+                          name="test_tool",
+                          args={"x": 1},
+                      )
+                  )
+              ],
+          ),
+      ),
+      Event(
+          invocation_id="inv3",
+          author="test_agent",
+          content=types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id=function_call_id,
+                          name="test_tool",
+                          response={"result": 2},
+                      )
+                  )
+              ],
+          ),
+      ),
+  ]
+
+  async for _ in contents.request_processor.run_async(
+      invocation_context, llm_request
+  ):
+    pass
+
+  model_fc_part = llm_request.contents[1].parts[0]
+  assert model_fc_part.function_call is not None
+  assert model_fc_part.function_call.id == function_call_id
+
+  user_fr_part = llm_request.contents[2].parts[0]
+  assert user_fr_part.function_response is not None
+  assert user_fr_part.function_response.id == function_call_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "expect_preserved"),
+    [
+        (ApigeeLlm(model="apigee/openai/gpt-4o"), True),
+        (
+            ApigeeLlm(
+                model="apigee/gemini/v1/gemini-2.5-flash",
+                api_type=ApigeeLlm.ApiType.CHAT_COMPLETIONS,
+            ),
+            True,
+        ),
+        (ApigeeLlm(model="apigee/gemini/v1/gemini-2.5-flash"), False),
+    ],
+)
+async def test_adk_function_call_ids_for_apigee_api_types(
+    model: ApigeeLlm, expect_preserved: bool
+):
+  """ApigeeLlm preserves adk-* ids in Chat Completions mode, strips in GenAI."""
+  agent = Agent(model=model, name="test_agent")
+  llm_request = LlmRequest(model=model.model)
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+
+  function_call_id = "adk-test-call-id"
+  invocation_context.session.events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Call the tool"),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="test_agent",
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          id=function_call_id,
+                          name="test_tool",
+                          args={"x": 1},
+                      )
+                  )
+              ],
+          ),
+      ),
+      Event(
+          invocation_id="inv3",
+          author="test_agent",
+          content=types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id=function_call_id,
+                          name="test_tool",
+                          response={"result": 2},
+                      )
+                  )
+              ],
+          ),
+      ),
+  ]
+
+  async for _ in contents.request_processor.run_async(
+      invocation_context, llm_request
+  ):
+    pass
+
+  expected_id = function_call_id if expect_preserved else None
+  model_fc_part = llm_request.contents[1].parts[0]
+  assert model_fc_part.function_call is not None
+  assert model_fc_part.function_call.id == expected_id
+
+  user_fr_part = llm_request.contents[2].parts[0]
+  assert user_fr_part.function_response is not None
+  assert user_fr_part.function_response.id == expected_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("models", "expect_preserved"),
+    [
+        (
+            [
+                AnthropicLlm(model="claude-sonnet-4-20250514"),
+                OpenAILlm(model="gpt-4o"),
+            ],
+            True,
+        ),
+        (
+            [
+                Gemini(model="gemini-2.5-flash"),
+                AnthropicLlm(model="claude-sonnet-4-20250514"),
+            ],
+            True,
+        ),
+        (
+            [
+                Gemini(model="gemini-2.5-flash", use_interactions_api=True),
+                Gemini(model="gemini-2.5-flash"),
+            ],
+            True,
+        ),
+        (
+            [
+                Gemini(model="gemini-2.5-pro"),
+                Gemini(model="gemini-2.5-flash"),
+            ],
+            False,
+        ),
+    ],
+)
+async def test_adk_function_call_ids_for_fallback_model(
+    models: list[object], expect_preserved: bool
+):
+  """FallbackModel preserves adk-* ids whenever any candidate requires them."""
+  fallback = FallbackModel(models=models)
+  agent = Agent(model=fallback, name="test_agent")
+  llm_request = LlmRequest(model=fallback.model)
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+
+  function_call_id = "adk-test-call-id"
+  invocation_context.session.events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Call the tool"),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="test_agent",
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          id=function_call_id,
+                          name="test_tool",
+                          args={"x": 1},
+                      )
+                  )
+              ],
+          ),
+      ),
+      Event(
+          invocation_id="inv3",
+          author="test_agent",
+          content=types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id=function_call_id,
+                          name="test_tool",
+                          response={"result": 2},
+                      )
+                  )
+              ],
+          ),
+      ),
+  ]
+
+  async for _ in contents.request_processor.run_async(
+      invocation_context, llm_request
+  ):
+    pass
+
+  expected_id = function_call_id if expect_preserved else None
+  model_fc_part = llm_request.contents[1].parts[0]
+  assert model_fc_part.function_call is not None
+  assert model_fc_part.function_call.id == expected_id
+
+  user_fr_part = llm_request.contents[2].parts[0]
+  assert user_fr_part.function_response is not None
+  assert user_fr_part.function_response.id == expected_id
 
 
 def test_id_pairing_model_types_probes_optional_providers_once():

@@ -1164,6 +1164,21 @@ class OpenAIResponsesLlm(BaseLlm):
   def supported_models(cls) -> list[str]:
     return []
 
+  @classmethod
+  @override
+  def _preserves_function_call_ids_for_model(cls, model: str) -> bool | None:
+    del model
+    if (
+        cls._preserves_function_call_ids
+        is OpenAIResponsesLlm._preserves_function_call_ids
+    ):
+      return True
+    return None
+
+  @override
+  def _preserves_function_call_ids(self) -> bool:
+    return True
+
   @override
   async def generate_content_async(
       self, llm_request: LlmRequest, stream: bool = False

@@ -258,6 +258,26 @@ class ApigeeLlm(Gemini):
         retry_options=self.retry_options,
     )
 
+  @classmethod
+  @override
+  def _preserves_function_call_ids_for_model(cls, model: str) -> bool | None:
+    if (
+        cls._preserves_function_call_ids
+        is ApigeeLlm._preserves_function_call_ids
+    ):
+      if model.startswith('apigee/openai/'):
+        return True
+      default = cls.model_fields['use_interactions_api'].default
+      return default if isinstance(default, bool) else None
+    return None
+
+  @override
+  def _preserves_function_call_ids(self) -> bool:
+    return (
+        self._api_type == ApigeeLlm.ApiType.CHAT_COMPLETIONS
+        or self.use_interactions_api
+    )
+
   @override
   def _exclude_runtime_tag(self) -> bool:
     # The proxy URL is the customer's, not a Google API endpoint.

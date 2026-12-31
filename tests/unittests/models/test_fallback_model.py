@@ -23,6 +23,7 @@ import threading
 from typing import AsyncGenerator
 from unittest import mock
 
+from google.adk.integrations.openai import OpenAILlm
 from google.adk.models import FallbackModel
 from google.adk.models import registry as llm_registry
 from google.adk.models._capabilities import LlmCapabilities
@@ -31,6 +32,7 @@ from google.adk.models._fallback_model import _status_code
 from google.adk.models._fallback_model import _UNSNAPSHOTTED_PRIVATE
 from google.adk.models._transient_user_content import append_tool_content
 from google.adk.models._transient_user_content import is_tool_appended_content
+from google.adk.models.apigee_llm import ApigeeLlm
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.base_llm_connection import BaseLlmConnection
 from google.adk.models.google_llm import Gemini
@@ -1125,3 +1127,291 @@ def test_supports_dynamic_instruction_routing_requires_all_delegates():
       )._supports_dynamic_instruction_routing()
     finally:
       LLMRegistry.resolve.cache_clear()
+
+
+def test_preserves_function_call_ids_checks_delegates_lazily():
+  assert not FallbackModel(
+      models=[Gemini(model='gemini-2.5-pro'), Gemini(model='gemini-2.5-flash')]
+  )._preserves_function_call_ids()
+  assert FallbackModel(
+      models=[Gemini(model='gemini-2.5-flash'), LiteLlm(model='openai/gpt-4o')]
+  )._preserves_function_call_ids()
+  assert FallbackModel(
+      models=[Gemini(model='gemini-2.5-flash'), OpenAILlm(model='gpt-4o')]
+  )._preserves_function_call_ids()
+  assert FallbackModel(
+      models=[
+          Gemini(model='gemini-2.5-flash'),
+          ApigeeLlm(model='apigee/openai/gpt-4o'),
+      ]
+  )._preserves_function_call_ids()
+  assert not FallbackModel(
+      models=[
+          Gemini(model='gemini-2.5-flash'),
+          ApigeeLlm(model='apigee/gemini/v1/gemini-2.5-flash'),
+      ]
+  )._preserves_function_call_ids()
+
+  resolved_override = FallbackModel(models=['gemini-2.5-flash'])
+  resolved_override._resolved['gemini-2.5-flash'] = Gemini(
+      model='gemini-2.5-flash', use_interactions_api=True
+  )
+  assert resolved_override._preserves_function_call_ids()
+
+  class _DefaultIdsLlm(_FakeLlm):
+
+    def __init__(self, **kwargs):
+      del kwargs
+      raise AssertionError('must not instantiate default-id BaseLlm')
+
+  class _CustomIdsLlm(_FakeLlm):
+
+    def _preserves_function_call_ids(self) -> bool:
+      return self.model.endswith('-keep')
+
+  class _BrokenIdsLlm(_FakeLlm):
+
+    def __init__(self, **kwargs):
+      del kwargs
+      raise RuntimeError('missing env')
+
+    def _preserves_function_call_ids(self) -> bool:
+      return True
+
+  extra_registry = {
+      r'default-ids-.*': _DefaultIdsLlm,
+      r'custom-ids-.*': _CustomIdsLlm,
+      r'broken-ids-.*': _BrokenIdsLlm,
+  }
+  with mock.patch.dict(llm_registry._llm_registry_dict, extra_registry):
+    LLMRegistry.resolve.cache_clear()
+    try:
+      with (
+          mock.patch.object(
+              Gemini, '__init__', side_effect=AssertionError('no Gemini init')
+          ),
+          mock.patch.object(
+              LiteLlm, '__init__', side_effect=AssertionError('no LiteLlm init')
+          ),
+          mock.patch.object(
+              ApigeeLlm,
+              '__init__',
+              side_effect=AssertionError('no ApigeeLlm init'),
+          ),
+      ):
+        string_no_ids = FallbackModel(
+            models=[
+                'gemini-2.5-flash',
+                'apigee/gemini/v1/gemini-2.5-flash',
+                'default-ids-1',
+            ]
+        )
+        string_with_litellm = FallbackModel(
+            models=['gemini-2.5-flash', 'openai/gpt-4o']
+        )
+        string_with_apigee_openai = FallbackModel(
+            models=['gemini-2.5-flash', 'apigee/openai/gpt-4o']
+        )
+        typo_backup = FallbackModel(
+            models=['gemini-2.5-flash', 'gemni-2.5-flash']
+        )
+        assert not string_no_ids._preserves_function_call_ids()
+        assert string_with_litellm._preserves_function_call_ids()
+        assert string_with_apigee_openai._preserves_function_call_ids()
+        assert not typo_backup._preserves_function_call_ids()
+        assert not string_no_ids._resolved
+        assert not string_with_litellm._resolved
+        assert not string_with_apigee_openai._resolved
+        assert not typo_backup._resolved
+
+      assert FallbackModel(
+          models=['custom-ids-keep']
+      )._preserves_function_call_ids()
+      assert not FallbackModel(
+          models=['custom-ids-strip']
+      )._preserves_function_call_ids()
+      assert not FallbackModel(
+          models=['broken-ids-1']
+      )._preserves_function_call_ids()
+    finally:
+      LLMRegistry.resolve.cache_clear()
+
+
+class _RecordingIdsLlm(_FakeLlm):
+  """Records function call/response IDs received in `llm_request.contents`."""
+
+  keep_ids: bool = False
+  seen_ids: list[list[tuple[str, str | None]]] = pydantic.Field(
+      default_factory=list
+  )
+
+  def _preserves_function_call_ids(self) -> bool:
+    return self.keep_ids
+
+  async def generate_content_async(
+      self, llm_request: LlmRequest, stream: bool = False
+  ) -> AsyncGenerator[LlmResponse, None]:
+    recorded: list[tuple[str, str | None]] = []
+    for content in llm_request.contents:
+      for part in content.parts or []:
+        if part.function_call:
+          recorded.append(('fc', part.function_call.id))
+        if part.function_response:
+          recorded.append(('fr', part.function_response.id))
+    self.seen_ids.append(recorded)
+    async for response in super().generate_content_async(llm_request, stream):
+      yield response
+
+
+def _request_with_adk_and_provider_ids() -> LlmRequest:
+  return LlmRequest(
+      model='primary',
+      contents=[
+          types.Content(
+              role='model',
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          id='adk-call-1', name='tool_a', args={}
+                      )
+                  ),
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          id='call_provider_2', name='tool_b', args={}
+                      )
+                  ),
+              ],
+          ),
+          types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id='adk-call-1', name='tool_a', response={'ok': 1}
+                      )
+                  ),
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id='call_provider_2',
+                          name='tool_b',
+                          response={'ok': 2},
+                      )
+                  ),
+              ],
+          ),
+      ],
+  )
+
+
+@pytest.mark.asyncio
+async def test_fallback_strips_adk_ids_for_non_preserving_primary_and_keeps_for_backup():
+  primary = _RecordingIdsLlm(
+      model='gemini-primary',
+      keep_ids=False,
+      error=genai_errors.ServerError(503, {'error': {'message': 'overloaded'}}),
+  )
+  backup = _RecordingIdsLlm(
+      model='claude-backup',
+      keep_ids=True,
+  )
+  fallback = FallbackModel(models=[primary, backup])
+  request = _request_with_adk_and_provider_ids()
+  original_fc = request.contents[0].parts[0].function_call
+  original_fr = request.contents[1].parts[0].function_response
+
+  responses = await _collect(fallback, request)
+
+  assert [r.content.parts[0].text for r in responses] == ['claude-backup']
+  # Non-preserving primary has adk-* IDs stripped while provider IDs remain.
+  assert primary.seen_ids == [[
+      ('fc', None),
+      ('fc', 'call_provider_2'),
+      ('fr', None),
+      ('fr', 'call_provider_2'),
+  ]]
+  # Preserving backup receives the restored request with adk-* IDs intact.
+  assert backup.seen_ids == [[
+      ('fc', 'adk-call-1'),
+      ('fc', 'call_provider_2'),
+      ('fr', 'adk-call-1'),
+      ('fr', 'call_provider_2'),
+  ]]
+  # Caller-owned FunctionCall / FunctionResponse objects were not mutated.
+  assert original_fc.id == 'adk-call-1'
+  assert original_fr.id == 'adk-call-1'
+
+
+@pytest.mark.asyncio
+async def test_fallback_keeps_adk_ids_for_preserving_primary_and_strips_for_backup():
+  primary = _RecordingIdsLlm(
+      model='claude-primary',
+      keep_ids=True,
+      error=genai_errors.ServerError(529, {'error': {'message': 'overloaded'}}),
+  )
+  backup = _RecordingIdsLlm(
+      model='gemini-backup',
+      keep_ids=False,
+  )
+  fallback = FallbackModel(models=[primary, backup])
+  request = _request_with_adk_and_provider_ids()
+  original_fc = request.contents[0].parts[0].function_call
+  original_fr = request.contents[1].parts[0].function_response
+
+  responses = await _collect(fallback, request)
+
+  assert [r.content.parts[0].text for r in responses] == ['gemini-backup']
+  assert primary.seen_ids == [[
+      ('fc', 'adk-call-1'),
+      ('fc', 'call_provider_2'),
+      ('fr', 'adk-call-1'),
+      ('fr', 'call_provider_2'),
+  ]]
+  assert backup.seen_ids == [[
+      ('fc', None),
+      ('fc', 'call_provider_2'),
+      ('fr', None),
+      ('fr', 'call_provider_2'),
+  ]]
+  # Even on the final delegate (no snapshot), caller objects are not mutated.
+  assert original_fc.id == 'adk-call-1'
+  assert original_fr.id == 'adk-call-1'
+
+
+@pytest.mark.asyncio
+async def test_nested_fallback_model_strips_and_preserves_adk_ids_per_delegate():
+  inner_primary = _RecordingIdsLlm(
+      model='inner-gemini', keep_ids=False, error=_rate_limited()
+  )
+  inner_backup = _RecordingIdsLlm(
+      model='inner-claude',
+      keep_ids=True,
+      error=genai_errors.ServerError(503, {'error': {'message': 'overloaded'}}),
+  )
+  outer_backup = _RecordingIdsLlm(model='outer-gemini', keep_ids=False)
+  outer = FallbackModel(
+      models=[FallbackModel(models=[inner_primary, inner_backup]), outer_backup]
+  )
+  assert outer._preserves_function_call_ids()
+
+  request = _request_with_adk_and_provider_ids()
+  responses = await _collect(outer, request)
+
+  assert [r.content.parts[0].text for r in responses] == ['outer-gemini']
+  assert inner_primary.seen_ids == [[
+      ('fc', None),
+      ('fc', 'call_provider_2'),
+      ('fr', None),
+      ('fr', 'call_provider_2'),
+  ]]
+  assert inner_backup.seen_ids == [[
+      ('fc', 'adk-call-1'),
+      ('fc', 'call_provider_2'),
+      ('fr', 'adk-call-1'),
+      ('fr', 'call_provider_2'),
+  ]]
+  assert outer_backup.seen_ids == [[
+      ('fc', None),
+      ('fc', 'call_provider_2'),
+      ('fr', None),
+      ('fr', 'call_provider_2'),
+  ]]

@@ -237,6 +237,18 @@ class BaseLlm(BaseModel):
     yield  # AsyncGenerator requires a yield statement in function body.
 
   @classmethod
+  def _preserves_function_call_ids_for_model(cls, model: str) -> bool | None:
+    """Returns ID-preservation need for a model name, or None if an instance is needed."""
+    del model
+    if cls._preserves_function_call_ids is BaseLlm._preserves_function_call_ids:
+      return False
+    return None
+
+  def _preserves_function_call_ids(self) -> bool:
+    """Returns whether client-generated ``adk-*`` function call IDs must be kept."""
+    return False
+
+  @classmethod
   def _supports_dynamic_instruction_routing_for_model(
       cls, model: str
   ) -> bool | None:

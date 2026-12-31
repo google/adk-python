@@ -105,3 +105,30 @@ def test_supports_dynamic_instruction_routing_delegates_to_inner_llm():
 
   assert supported._supports_dynamic_instruction_routing()
   assert not unsupported._supports_dynamic_instruction_routing()
+
+
+def test_preserves_function_call_ids_delegates_to_inner_llm():
+  class _IdPairingReasoner(ScriptedReasoner):
+
+    def _preserves_function_call_ids(self) -> bool:
+      return True
+
+  stripped = CascadeLive(
+      model=Gemini(model='gemini-2.5-flash'),
+      stt=FakeStt(),
+      tts=FakeTts(),
+  )
+  interactions = CascadeLive(
+      model=Gemini(model='gemini-2.5-flash', use_interactions_api=True),
+      stt=FakeStt(),
+      tts=FakeTts(),
+  )
+  id_pairing = CascadeLive(
+      model=_IdPairingReasoner(),
+      stt=FakeStt(),
+      tts=FakeTts(),
+  )
+
+  assert not stripped._preserves_function_call_ids()
+  assert interactions._preserves_function_call_ids()
+  assert id_pairing._preserves_function_call_ids()
