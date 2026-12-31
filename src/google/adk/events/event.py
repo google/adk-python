@@ -24,6 +24,7 @@ from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import field_serializer
 from pydantic import model_validator
+from pydantic import PrivateAttr
 
 from ..models.llm_response import LlmResponse
 from ..utils import _model_copy
@@ -182,6 +183,12 @@ class Event(LlmResponse):
   ### END_GENERATED_CODE: Event
 
   __deepcopy__ = _model_copy.deep_copy_model
+
+  _is_node_exception: bool = PrivateAttr(default=False)
+  """Whether a node raised this error instead of reporting it.
+
+  Set by the node runner. It is not serialized.
+  """
 
   @field_serializer('long_running_tool_ids')
   def _serialize_long_running_tool_ids(
