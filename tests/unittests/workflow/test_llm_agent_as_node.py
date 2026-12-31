@@ -325,6 +325,21 @@ async def test_single_turn_input_event_inherits_branch_and_scope(
 
 
 @pytest.mark.asyncio
+async def test_single_turn_preparation_clears_stale_restored_input(
+    request: pytest.FixtureRequest,
+) -> None:
+  agent = _make_agent(mode='single_turn')
+  ic = await create_parent_invocation_context(request.function.__name__, agent)
+  ctx = Context(invocation_context=ic, node_path='root@1/test_agent@1')
+  restored_input = Event(author='user')
+  restored_input.node_info.path = ctx.node_path
+  ic._restored_node_input = restored_input
+
+  assert agent_wrapper.prepare_llm_agent_input(agent, ctx, None) is None
+  assert ic._restored_node_input is None
+
+
+@pytest.mark.asyncio
 async def test_single_turn_input_skipped_when_resuming(
     request: pytest.FixtureRequest,
 ):
