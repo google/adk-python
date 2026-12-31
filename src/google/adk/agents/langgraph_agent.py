@@ -30,6 +30,7 @@ from typing_extensions import override
 from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..sessions._session_util import derive_scoped_session_id
+from ..utils.content_utils import extract_text_from_content
 from .base_agent import BaseAgent
 from .invocation_context import InvocationContext
 
@@ -57,6 +58,23 @@ def _get_thread_id(app_name: str, user_id: str, session_id: str) -> str:
   return derive_scoped_session_id(app_name, user_id, session_id)
 
 
+def _to_human_message(event: Event) -> HumanMessage | None:
+  """Converts a user event to a message with the text of all its parts.
+
+  Args:
+    event: the user event
+
+  Returns:
+    the message, or None if the event only answers a tool call. A message
+    without text, such as an image alone, is kept as an empty message so that an
+    earlier message is not mistaken for the latest one.
+  """
+  text = extract_text_from_content(event.content, splitter=' ')
+  if not text and event.get_function_responses():
+    return None
+  return HumanMessage(content=text)
+
+
 def _get_last_human_messages(
     events: list[Event],
 ) -> list[HumanMessage | AIMessage]:
@@ -73,7 +91,8 @@ def _get_last_human_messages(
     if messages and event.author != 'user':
       break
     if event.author == 'user' and event.content and event.content.parts:
-      messages.append(HumanMessage(content=event.content.parts[0].text))
+      if (message := _to_human_message(event)) is not None:
+        messages.append(message)
   return list(reversed(messages))
 
 
@@ -90,6 +109,9 @@ class LangGraphAgent(BaseAgent):
   (app name, user id) pair. Checkpoints written by earlier releases, which
   keyed the thread on the session id alone, are not reused: with a persistent
   checkpointer the first turn after upgrading resumes from empty graph state.
+
+  The graph receives the text of each message. Images and other media are not
+  passed on.
 
   Events undone by a session rewind are left out of the messages sent to the
   graph. Without a checkpointer that drops the rewound turns entirely. With
@@ -198,7 +220,10 @@ class LangGraphAgent(BaseAgent):
       if not event.content or not event.content.parts:
         continue
       if event.author == 'user':
-        messages.append(HumanMessage(content=event.content.parts[0].text))
+        if (message := _to_human_message(event)) is not None:
+          messages.append(message)
       elif event.author == self.name:
-        messages.append(AIMessage(content=event.content.parts[0].text))
+        messages.append(
+            AIMessage(content=extract_text_from_content(event.content))
+        )
     return messages

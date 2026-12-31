@@ -22,16 +22,22 @@ pytest.importorskip("langgraph", reason="LangGraph dependencies not available")
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.langgraph_agent import _get_thread_id
 from google.adk.agents.langgraph_agent import LangGraphAgent
+from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.sequential_agent import SequentialAgent
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.plugins.plugin_manager import PluginManager
+from google.adk.tools.long_running_tool import LongRunningFunctionTool
 from google.genai import types
 from langchain_core.messages import AIMessage
 from langchain_core.messages import HumanMessage
 from langchain_core.messages import SystemMessage
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import MessagesState
 from langgraph.graph import StateGraph
 from langgraph.graph.state import CompiledStateGraph
+
+from .. import testing_utils
 
 
 @pytest.mark.parametrize(
@@ -367,6 +373,106 @@ async def test_langgraph_agent_reads_text_from_content_blocks():
 
   assert len(events) == 1
   assert events[0].content.parts[0].text == "Sunny today."
+
+
+def _recording_agent(
+    checkpointer: MemorySaver | None = None,
+) -> tuple[LangGraphAgent, list[list[tuple[str, str]]]]:
+  """Returns an agent and the messages its graph sees, one list per run."""
+  runs = []
+
+  def respond(state: MessagesState) -> dict[str, list[AIMessage]]:
+    runs.append([(m.type, m.content) for m in state["messages"]])
+    return {"messages": [AIMessage(content="reply")]}
+
+  graph_builder = StateGraph(MessagesState)
+  graph_builder.add_node("respond", respond)
+  graph_builder.set_entry_point("respond")
+  graph_builder.set_finish_point("respond")
+  graph = graph_builder.compile(checkpointer=checkpointer)
+  return LangGraphAgent(name="graph_agent", graph=graph), runs
+
+
+_IMAGE_PART = types.Part.from_bytes(data=b"png", mime_type="image/png")
+
+
+@pytest.mark.parametrize("with_checkpointer", [False, True])
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [types.Part(text="Summarize this:"), types.Part(text="Sales fell.")],
+        [
+            _IMAGE_PART,
+            types.Part(text="Summarize this:"),
+            types.Part(text="Sales fell."),
+        ],
+    ],
+    ids=["text_parts", "image_first"],
+)
+async def test_langgraph_agent_sends_text_of_all_parts(
+    parts, with_checkpointer
+):
+  """The graph receives all the text of a message, wherever the text is."""
+  agent, runs = _recording_agent(MemorySaver() if with_checkpointer else None)
+
+  await testing_utils.InMemoryRunner(root_agent=agent).run_async(
+      types.Content(role="user", parts=parts)
+  )
+
+  assert runs == [[("human", "Summarize this: Sales fell.")]]
+
+
+async def test_langgraph_agent_does_not_repeat_question_for_image_message():
+  """With a checkpointer, a message without text is not replaced by an old one."""
+  agent, runs = _recording_agent(MemorySaver())
+  runner = testing_utils.InMemoryRunner(root_agent=agent)
+
+  await runner.run_async("question")
+  await runner.run_async(types.Content(role="user", parts=[_IMAGE_PART]))
+
+  assert runs[1] == [("human", "question"), ("ai", "reply"), ("human", "")]
+
+
+async def test_langgraph_agent_skips_tool_responses_from_the_user():
+  """A user's answer to another agent's tool is not a message for the graph.
+
+  Setup: an agent with a long-running tool runs before the graph agent.
+  Act: the user answers the tool call, then sends another message.
+  Assert: the graph runs and sees only what the user wrote.
+  """
+
+  def ask_approval() -> None:
+    """Asks a human for approval."""
+
+  call = types.FunctionCall(id="call_1", name="ask_approval", args={})
+  asker = LlmAgent(
+      name="asker",
+      model=testing_utils.MockModel.create(
+          [types.Part(function_call=call), "approved", "done"]
+      ),
+      tools=[LongRunningFunctionTool(ask_approval)],
+  )
+  agent, runs = _recording_agent()
+  runner = testing_utils.InMemoryRunner(
+      root_agent=SequentialAgent(name="root", sub_agents=[asker, agent])
+  )
+
+  await runner.run_async("Book the trip")
+  await runner.run_async(
+      types.Content(
+          role="user",
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      id="call_1", name="ask_approval", response={"ok": True}
+                  )
+              )
+          ],
+      )
+  )
+  await runner.run_async("Summarize it")
+
+  assert runs == [[("human", "Book the trip"), ("human", "Summarize it")]]
 
 
 def test_get_thread_id_is_stable_across_processes():
