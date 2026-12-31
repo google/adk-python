@@ -53,10 +53,15 @@ class GetSessionConfig(BaseModel):
 class ListSessionsResponse(BaseModel):
   """The response of listing sessions.
 
-  The events and states are not set within each Session object.
+  Events are not set within each Session object.
+
+  Attributes:
+    sessions: The sessions of this page, in the requested order.
+    next_page_token: An opaque token to use for fetching the next page of results.
   """
 
   sessions: list[Session] = Field(default_factory=list)
+  next_page_token: str | None = None
 
 
 class BaseSessionService(abc.ABC):
@@ -100,20 +105,47 @@ class BaseSessionService(abc.ABC):
 
   @abc.abstractmethod
   async def list_sessions(
-      self, *, app_name: str, user_id: str | None = None
+      self,
+      *,
+      app_name: str,
+      user_id: str | None = None,
+      page_size: int | None = None,
+      page_token: str | None = None,
+      descending: bool = False,
   ) -> ListSessionsResponse:
-    """Lists all the sessions for a user.
+    """Lists the sessions for a user, optionally one page at a time.
 
     Sessions are ordered by last update time, oldest first, so the last session
-    is the most recently active one.
+    is the most recently active one; ``descending=True`` reverses the order.
+    Sessions with equal update times are ordered by user ID and then session ID,
+    so the order is deterministic.
+
+    Without ``page_size`` and ``page_token``, every session is returned.
+    To page, pass ``page_size`` to limit the number of sessions returned,
+    and pass the ``next_page_token`` from the previous response to get the next
+    page. The token resumes after the last returned sort key; it does not
+    represent a snapshot. Each page reflects the data when it is fetched.
+    Sessions created after the cursor in the requested order may appear on
+    later pages; sessions created before it will not. Deleted sessions are
+    omitted. If a session's update time changes, it can move across the cursor
+    and be returned again or skipped.
 
     Args:
       app_name: The name of the app.
       user_id: The ID of the user. If not provided, lists all sessions for all
         users.
+      page_size: The maximum number of sessions to return per page.
+      page_token: An opaque token to use for fetching the next page of results.
+      descending: Order sessions by last update time in descending order.
 
     Returns:
-      A ListSessionsResponse containing the sessions.
+      A ListSessionsResponse containing the sessions, and the token of the next
+      page if there are more sessions.
+
+    Raises:
+      ValueError: If ``page_size`` is not a positive integer, or
+      ``page_token`` is malformed or was issued for a
+      different ``app_name``, ``user_id``, or ``descending``.
     """
 
   @abc.abstractmethod

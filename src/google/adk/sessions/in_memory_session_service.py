@@ -21,6 +21,7 @@ from google.adk.platform import time as platform_time
 from google.adk.platform import uuid as platform_uuid
 from typing_extensions import override
 
+from . import _pagination
 from . import _session_util
 from ..errors.already_exists_error import AlreadyExistsError
 from ..errors.session_not_found_error import SessionNotFoundError
@@ -316,47 +317,95 @@ class InMemorySessionService(BaseSessionService):
 
   @override
   async def list_sessions(
-      self, *, app_name: str, user_id: str | None = None
+      self,
+      *,
+      app_name: str,
+      user_id: str | None = None,
+      page_size: int | None = None,
+      page_token: str | None = None,
+      descending: bool = False,
   ) -> ListSessionsResponse:
-    return self._list_sessions_impl(app_name=app_name, user_id=user_id)
+    return self._list_sessions_impl(
+        app_name=app_name,
+        user_id=user_id,
+        page_size=page_size,
+        page_token=page_token,
+        descending=descending,
+    )
 
   def list_sessions_sync(
-      self, *, app_name: str, user_id: str | None = None
+      self,
+      *,
+      app_name: str,
+      user_id: str | None = None,
+      page_size: int | None = None,
+      page_token: str | None = None,
+      descending: bool = False,
   ) -> ListSessionsResponse:
     logger.warning('Deprecated. Please migrate to the async method.')
-    return self._list_sessions_impl(app_name=app_name, user_id=user_id)
+    return self._list_sessions_impl(
+        app_name=app_name,
+        user_id=user_id,
+        page_size=page_size,
+        page_token=page_token,
+        descending=descending,
+    )
 
   def _list_sessions_impl(
-      self, *, app_name: str, user_id: str | None = None
+      self,
+      *,
+      app_name: str,
+      user_id: str | None = None,
+      page_size: int | None = None,
+      page_token: str | None = None,
+      descending: bool = False,
   ) -> ListSessionsResponse:
+    # Validate first so bad arguments fail the same way for an empty app.
+    _pagination.validate_list_arguments(
+        app_name=app_name,
+        user_id=user_id,
+        page_size=page_size,
+        page_token=page_token,
+        descending=descending,
+    )
+
     empty_response = ListSessionsResponse()
     if app_name not in self.sessions:
       return empty_response
     if user_id is not None and user_id not in self.sessions[app_name]:
       return empty_response
 
-    sessions_without_events = []
-
-    if user_id is None:
-      for uid in list(self.sessions[app_name].keys()):
-        for session in list(self.sessions[app_name][uid].values()):
-          copied_session = _copy_session(
-              session.model_copy(update={'events': []})
-          )
-          copied_session = self._merge_state(app_name, uid, copied_session)
-          sessions_without_events.append(copied_session)
-    else:
-      for session in list(self.sessions[app_name][user_id].values()):
-        copied_session = _copy_session(
-            session.model_copy(update={'events': []})
-        )
-        copied_session = self._merge_state(app_name, user_id, copied_session)
-        sessions_without_events.append(copied_session)
-
-    sessions_without_events.sort(
-        key=lambda s: (s.last_update_time, s.user_id, s.id)
+    user_ids = (
+        list(self.sessions[app_name].keys()) if user_id is None else [user_id]
     )
-    return ListSessionsResponse(sessions=sessions_without_events)
+    stored_sessions: list[Session] = [
+        session
+        for user_id in user_ids
+        for session in self.sessions[app_name][user_id].values()
+    ]
+    stored_sessions.sort(key=_pagination.session_sort_key)
+    # Page before copying so only the returned sessions are copied.
+    page, next_page_token = _pagination.paginate_sorted_sessions(
+        stored_sessions,
+        app_name=app_name,
+        user_id=user_id,
+        page_size=page_size,
+        page_token=page_token,
+        descending=descending,
+    )
+
+    sessions_without_events = []
+    for session in page:
+      update: dict[str, Any] = {'events': []}
+
+      copied_session = _copy_session(session.model_copy(update=update))
+      merged_session = self._merge_state(
+          app_name, session.user_id, copied_session
+      )
+      sessions_without_events.append(merged_session)
+    return ListSessionsResponse(
+        sessions=sessions_without_events, next_page_token=next_page_token
+    )
 
   @override
   async def delete_session(

@@ -974,6 +974,7 @@ async def test_database_session_service_list_sessions_uses_read_only_factory():
   read_only_session = mock.AsyncMock()
   empty_result = mock.Mock()
   empty_result.scalars.return_value.all.return_value = []
+  empty_result.all.return_value = []
   read_only_session.execute = mock.AsyncMock(return_value=empty_result)
   read_only_session.get = mock.AsyncMock(return_value=None)
 

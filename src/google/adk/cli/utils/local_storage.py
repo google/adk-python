@@ -220,9 +220,18 @@ class PerAgentDatabaseSessionService(BaseSessionService):
       *,
       app_name: str,
       user_id: str | None = None,
+      page_size: int | None = None,
+      page_token: str | None = None,
+      descending: bool = False,
   ) -> ListSessionsResponse:
     service = await self._get_service(app_name)
-    return await service.list_sessions(app_name=app_name, user_id=user_id)
+    return await service.list_sessions(
+        app_name=app_name,
+        user_id=user_id,
+        page_size=page_size,
+        page_token=page_token,
+        descending=descending,
+    )
 
   @override
   async def delete_session(

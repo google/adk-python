@@ -34,6 +34,7 @@ from google.adk.platform import uuid as platform_uuid
 from google.adk.utils import _json_utils
 from typing_extensions import override
 
+from . import _pagination
 from . import _session_util
 from ..errors._stale_session_error import StaleSessionError
 from ..errors.already_exists_error import AlreadyExistsError
@@ -50,6 +51,10 @@ logger = logging.getLogger("google_adk." + __name__)
 PRAGMA_FOREIGN_KEYS = "PRAGMA foreign_keys = ON"
 
 _BUSY_TIMEOUT_SECONDS = 30.0
+
+# The most user IDs a paged list_sessions filters user state by; a page with
+# more falls back to loading the app's user state.
+_MAX_USER_ID_FILTER = 500
 
 # Merges {delta} into {state} with dict.update() semantics: keys in the delta
 # always win with their delta value (including SQL NULL / JSON null), unlike
@@ -126,6 +131,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     update_time REAL NOT NULL,
     PRIMARY KEY (app_name, user_id, id)
 );
+CREATE INDEX IF NOT EXISTS idx_sessions_app_user_update_time_id
+    ON sessions (app_name, user_id, update_time, id);
 """
 
 EVENTS_TABLE_SCHEMA = """
@@ -392,22 +399,77 @@ class SqliteSessionService(BaseSessionService):
 
   @override
   async def list_sessions(
-      self, *, app_name: str, user_id: str | None = None
+      self,
+      *,
+      app_name: str,
+      user_id: str | None = None,
+      page_size: int | None = None,
+      page_token: str | None = None,
+      descending: bool = False,
   ) -> ListSessionsResponse:
+    cursor = _pagination.validate_list_arguments(
+        app_name=app_name,
+        user_id=user_id,
+        page_size=page_size,
+        page_token=page_token,
+        descending=descending,
+    )
+
     sessions_list = []
+    next_page_token = None
     async with self._read_transaction() as db:
       # Fetch sessions
+      columns = "id, user_id, state, update_time"
+
+      query = f"SELECT {columns} FROM sessions WHERE app_name=?"
+      params: list[Any] = [app_name]
       if user_id is not None:
-        session_rows = await db.execute_fetchall(
-            "SELECT id, user_id, state, update_time FROM sessions WHERE"
-            " app_name=? AND user_id=? ORDER BY update_time, user_id, id",
-            (app_name, user_id),
+        query += " AND user_id=?"
+        params.append(user_id)
+
+      # Fixed SQL fragments only; every value is a bound parameter.
+      after, direction = ("<", "DESC") if descending else (">", "ASC")
+      if cursor is not None:
+        # Keyset condition for "comes after the cursor" in this direction.
+        # The first bound is redundant, but lets the index seek to the cursor.
+        query += (
+            f" AND update_time {after}= ? AND (update_time {after} ? OR"
+            f" (update_time = ? AND (user_id {after} ? OR (user_id = ? AND id"
+            f" {after} ?))))"
         )
-      else:
-        session_rows = await db.execute_fetchall(
-            "SELECT id, user_id, state, update_time FROM sessions WHERE"
-            " app_name=? ORDER BY update_time, user_id, id",
-            (app_name,),
+        params += [
+            cursor.last_update_time,
+            cursor.last_update_time,
+            cursor.last_update_time,
+            cursor.user_id,
+            cursor.user_id,
+            cursor.session_id,
+        ]
+
+      query += (
+          f" ORDER BY update_time {direction}, user_id {direction}, id"
+          f" {direction}"
+      )
+
+      if page_size is not None:
+        # One extra row tells whether another page follows.
+        query += " LIMIT ?"
+        params.append(page_size + 1)
+
+      session_rows = list(await db.execute_fetchall(query, params))
+      if page_size is not None and len(session_rows) > page_size:
+        session_rows = session_rows[:page_size]
+        last_row = session_rows[-1]
+        next_page_token = _pagination.encode_page_token(
+            app_name=app_name,
+            user_id=user_id,
+            last_session=Session(
+                app_name=app_name,
+                user_id=last_row["user_id"],
+                id=last_row["id"],
+                last_update_time=last_row["update_time"],
+            ),
+            descending=descending,
         )
 
       # Fetch app state
@@ -419,12 +481,23 @@ class SqliteSessionService(BaseSessionService):
         user_state = await self._get_user_state(db, app_name, user_id)
         if user_state:
           user_states_map[user_id] = user_state
-      else:
+      elif session_rows:
+        user_state_query = (
+            "SELECT user_id, state FROM user_states WHERE app_name=?"
+        )
+        user_state_params: list[Any] = [app_name]
+        page_user_ids = sorted({row["user_id"] for row in session_rows})
+        if page_size is not None and len(page_user_ids) <= _MAX_USER_ID_FILTER:
+          # Only the users on this page need their state.
+          user_state_query += (
+              f" AND user_id IN ({','.join('?' * len(page_user_ids))})"
+          )
+          user_state_params += page_user_ids
+
         async with db.execute(
-            "SELECT user_id, state FROM user_states WHERE app_name=?",
-            (app_name,),
-        ) as cursor:
-          async for row in cursor:
+            user_state_query, user_state_params
+        ) as user_state_cursor:
+          async for row in user_state_cursor:
             user_states_map[row["user_id"]] = _decode_state(
                 row["state"], context="user state"
             )
@@ -445,7 +518,9 @@ class SqliteSessionService(BaseSessionService):
               last_update_time=row["update_time"],
           )
       )
-    return ListSessionsResponse(sessions=sessions_list)
+    return ListSessionsResponse(
+        sessions=sessions_list, next_page_token=next_page_token
+    )
 
   @override
   async def delete_session(

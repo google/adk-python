@@ -88,7 +88,8 @@ required on every read.
 `AlreadyExistsError` (from `google.adk.errors.already_exists_error`) when you
 pass one that is already taken. `get_session` returns `None` for a missing
 session rather than raising. `list_sessions` returns a `ListSessionsResponse`
-ordered by `last_update_time`, oldest first, with the event history omitted.
+ordered by `last_update_time`, oldest first by default, with the event history
+omitted.
 
 `append_event` is where the two copies of a session meet. The base
 implementation applies the event's `actions.state_delta` to the in-memory
@@ -100,6 +101,43 @@ the history. Appending to a session that storage does not know about raises
 and `SqliteSessionService`, while `VertexAiSessionService` surfaces the
 underlying API `ClientError`, so a deleted or never-created session fails
 loudly instead of dropping the event.
+
+### Listing sessions
+
+Use `page_size` to limit a response and `next_page_token` to continue from its
+last sort key. Pass the same app, user filter, and sort direction on every call.
+The following example collects all matching sessions in pages of 20, newest
+first:
+
+```python
+page = await session_service.list_sessions(
+    app_name=APP_NAME,
+    user_id=USER_ID,
+    page_size=20,
+    descending=True,
+)
+sessions = list(page.sessions)
+
+while page.next_page_token is not None:
+  page = await session_service.list_sessions(
+      app_name=APP_NAME,
+      user_id=USER_ID,
+      page_size=20,
+      page_token=page.next_page_token,
+      descending=True,
+  )
+  sessions.extend(page.sessions)
+```
+
+The order is deterministic for sessions with the same update time: user ID and
+then session ID break ties. A page token marks a position, not
+a snapshot, and each page reflects the data when it is fetched. Sessions created
+after the cursor in the requested order may appear on later pages; sessions
+created before it will not. Deleted sessions are omitted. If a session's update
+time changes between calls, it can move across the cursor and be repeated or
+skipped. The REST sessions endpoint accepts `page_size`, `page_token`, and
+`order` query parameters, and returns the next token in the
+`X-Next-Page-Token` response header.
 
 ### State scoping
 
@@ -222,3 +260,7 @@ separate agent engine per application when you need isolation.
 *   **`list_sessions` returns partial sessions**: the event history is dropped,
     and how much of `state` is populated depends on the backend. Load what you
     need with `get_session`.
+*   **Paging does not reduce every backend's storage work**: Firestore,
+    MongoDB, Redis, and Vertex AI load and sort all matching sessions on each
+    call before returning a page. SQLAlchemy and SQLite apply the page limit in
+    their queries.

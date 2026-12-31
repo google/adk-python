@@ -31,6 +31,7 @@ from typing_extensions import override
 if TYPE_CHECKING:
   import agentplatform
 
+from . import _pagination
 from . import _session_util
 from ..events.event import Event
 from ..events.event_actions import EventActions
@@ -367,8 +368,30 @@ class VertexAiSessionService(BaseSessionService):
 
   @override
   async def list_sessions(
-      self, *, app_name: str, user_id: str | None = None
+      self,
+      *,
+      app_name: str,
+      user_id: str | None = None,
+      page_size: int | None = None,
+      page_token: str | None = None,
+      descending: bool = False,
   ) -> ListSessionsResponse:
+    """Lists sessions, oldest last update first unless ``descending``.
+
+    The Agent Engine API cannot order sessions by update time, so every
+    matching session is fetched and sorted here, and ``page_size`` and
+    ``page_token`` only slice that sorted list. Paging keeps the order stable
+    across pages but does not reduce the work of each call.
+    """
+    # Fail before any API call on bad arguments.
+    _pagination.validate_list_arguments(
+        app_name=app_name,
+        user_id=user_id,
+        page_size=page_size,
+        page_token=page_token,
+        descending=descending,
+    )
+
     reasoning_engine_id = self._get_reasoning_engine_id(app_name)
 
     api_client = self._get_api_client()
@@ -392,8 +415,16 @@ class VertexAiSessionService(BaseSessionService):
           )
       )
 
-    sessions.sort(key=lambda s: (s.last_update_time, s.user_id, s.id))
-    return ListSessionsResponse(sessions=sessions)
+    sessions.sort(key=_pagination.session_sort_key)
+    page, next_page_token = _pagination.paginate_sorted_sessions(
+        sessions,
+        app_name=app_name,
+        user_id=user_id,
+        page_size=page_size,
+        page_token=page_token,
+        descending=descending,
+    )
+    return ListSessionsResponse(sessions=page, next_page_token=next_page_token)
 
   async def delete_session(
       self, *, app_name: str, user_id: str, session_id: str

@@ -122,6 +122,16 @@ class StorageSession(Base):
   """Represents a session stored in the database."""
 
   __tablename__ = "sessions"
+  __table_args__ = (
+      # Serves list_sessions: filter by app and user, page by update time.
+      Index(
+          "idx_sessions_app_user_update_time_id",
+          "app_name",
+          "user_id",
+          "update_time",
+          "id",
+      ),
+  )
 
   app_name: Mapped[str] = mapped_column(
       _KeyString(DEFAULT_MAX_KEY_LENGTH), primary_key=True
