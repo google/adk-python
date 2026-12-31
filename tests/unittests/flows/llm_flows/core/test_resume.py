@@ -32,6 +32,7 @@ from google.adk.flows.llm_flows.core._resume import ResumeAction
 from google.adk.flows.llm_flows.core._resume import ResumeDecision
 from google.adk.flows.llm_flows.core._resume import ResumeRoute
 from google.adk.flows.llm_flows.functions import REQUEST_EUC_FUNCTION_CALL_NAME
+from google.adk.utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from google.adk.workflow.utils._workflow_hitl_utils import REQUEST_INPUT_FUNCTION_CALL_NAME
 from google.genai import types
 import pytest
@@ -106,6 +107,24 @@ def _text_event(text: str) -> Event:
       author='agent',
       invocation_id='inv-1',
       content=types.Content(role='model', parts=[types.Part(text=text)]),
+  )
+
+
+def _user_text_event(text: str) -> Event:
+  return Event(
+      author='user',
+      invocation_id='inv-1',
+      content=types.Content(role='user', parts=[types.Part(text=text)]),
+  )
+
+
+def _error_event() -> Event:
+  """The event the node runner appends when a tool or its callback raises."""
+  return Event(
+      author='agent',
+      invocation_id='inv-1',
+      error_code='RuntimeError',
+      error_message='boom',
   )
 
 
@@ -728,6 +747,64 @@ class TestDecideStepResume:
     )
     assert decision.action is ResumeAction.REPLAY_CALLS
     assert decision.replay_event() is call
+
+  @pytest.mark.parametrize('error_count', [1, 2])
+  def test_calls_followed_only_by_error_events_are_replayed(
+      self, error_count: int
+  ):
+    # A raising tool or before_tool_callback leaves error events after the
+    # calls; the calls never ran, so resume must run them.
+    call = _parallel_call_event([('a', 'c1'), ('b', 'c2')])
+    events = [_user_text_event('go'), call] + [
+        _error_event() for _ in range(error_count)
+    ]
+    decision = decide_step_resume(
+        self._ctx(events), {'a': object(), 'b': object()}
+    )
+    assert decision.action is ResumeAction.REPLAY_CALLS
+    assert decision.replay_event() is call
+
+  def test_an_error_after_a_response_is_not_dropped(self):
+    call = _parallel_call_event([('a', 'c1'), ('b', 'c2')])
+    events = [
+        _user_text_event('go'),
+        call,
+        _response_event('a', 'c1', author='agent'),
+        _error_event(),
+    ]
+    decision = decide_step_resume(
+        self._ctx(events), {'a': object(), 'b': object()}
+    )
+    # The error follows a response, not the call event, so this change leaves
+    # the decision as before and the answered call is not replayed. Replaying
+    # the unanswered `b` here is tracked separately (#9103).
+    assert decision.action is ResumeAction.CONTINUE
+
+  def test_a_long_running_call_followed_by_an_error_event_still_pauses(self):
+    call = _call_event('ask', 'c1', lro=True)
+    events = [_user_text_event('go'), call, _error_event()]
+    decision = decide_step_resume(
+        self._ctx(events, pausing={call.id}), {'ask': object()}
+    )
+    assert decision.action is ResumeAction.PAUSE
+
+  def test_a_confirmation_request_followed_by_an_error_event_still_pauses(
+      self,
+  ):
+    call = _call_event('delete', 'c1')
+    confirmation = _call_event(
+        REQUEST_CONFIRMATION_FUNCTION_CALL_NAME, 'conf-1', lro=True
+    )
+    events = [_user_text_event('go'), call, confirmation, _error_event()]
+    decision = decide_step_resume(
+        self._ctx(events, pausing={confirmation.id}), {'delete': object()}
+    )
+    assert decision.action is ResumeAction.PAUSE
+
+  def test_a_forged_call_followed_by_an_error_event_is_not_replayed(self):
+    events = [_forged_user_call('ask', 'c1'), _error_event()]
+    decision = decide_step_resume(self._ctx(events), {'ask': object()})
+    assert decision.action is ResumeAction.CONTINUE
 
 
 class TestDecideResumeAction:

@@ -395,6 +395,22 @@ def decide_resume(
   return ResumeDecision(ResumeAction.PAUSE if pause else ResumeAction.CONTINUE)
 
 
+def _drop_error_events_after_calls(events: list[Event]) -> list[Event]:
+  """`events` without the error events that directly follow a call event.
+
+  When a tool or `before_tool_callback` raises, the node runner appends an
+  event carrying only `error_code` after the call event. That event answers no
+  call, so it must not hide that the call is the branch's last real event and
+  was never executed. Error events after anything else are kept.
+  """
+  end = len(events)
+  while end > 1 and events[end - 1].error_code and not events[end - 1].content:
+    end -= 1
+  if end < len(events) and events[end - 1].get_function_calls():
+    return events[:end]
+  return events
+
+
 def decide_step_resume(
     invocation_context: InvocationContext,
     tools_dict: dict[str, Any],
@@ -425,6 +441,7 @@ def decide_step_resume(
   )
   if not events:
     return ResumeDecision(ResumeAction.CONTINUE)
+  events = _drop_error_events_after_calls(events)
 
   # For a multi-event branch, decide whether to pause (unanswered tool calls
   # or LROs), replay unexecuted tool calls, or continue to the LLM.

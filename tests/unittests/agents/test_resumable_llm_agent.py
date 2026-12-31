@@ -29,6 +29,8 @@ from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
 from google.adk.events.event import Event
+from google.adk.tools.function_tool import FunctionTool
+from google.adk.tools.long_running_tool import LongRunningFunctionTool
 from google.genai import types
 from google.genai.types import Part
 import pytest
@@ -430,3 +432,120 @@ async def test_resume_after_disallowed_transfer_does_not_run_target():
     await runner.run_async(invocation_id=invocation_id)
 
   assert not secret_model.requests
+
+
+def _parallel_calls() -> list[Part]:
+  return [
+      Part(function_call=types.FunctionCall(id=f"call-{name}", name=name))
+      for name in ("a", "b")
+  ]
+
+
+def _resumable_runner(model, tools, **agent_kwargs):
+  agent = LlmAgent(name="agent", model=model, tools=tools, **agent_kwargs)
+  return testing_utils.InMemoryRunner(
+      app=App(
+          name="test_app",
+          root_agent=agent,
+          resumability_config=ResumabilityConfig(is_resumable=True),
+      )
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raise_in", ["before_tool_callback", "tool"])
+async def test_resume_runs_calls_interrupted_by_an_error(raise_in: str):
+  """Calls a raising tool or callback never ran are run on resume."""
+  failing = True
+  ran = []
+
+  def a() -> str:
+    if raise_in == "tool" and failing:
+      raise RuntimeError("tool failed")
+    ran.append("a")
+    return "a acted"
+
+  def b() -> str:
+    if raise_in == "tool" and failing:
+      raise RuntimeError("tool failed")
+    ran.append("b")
+    return "b acted"
+
+  def before_tool(tool, args, tool_context):
+    if raise_in == "before_tool_callback" and failing:
+      raise RuntimeError("callback failed")
+
+  model = testing_utils.MockModel.create(responses=[_parallel_calls(), "done"])
+  runner = _resumable_runner(model, [a, b], before_tool_callback=before_tool)
+
+  with pytest.raises(RuntimeError):
+    await runner.run_async("go")
+  invocation_id = runner.session.events[-1].invocation_id
+  assert runner.session.events[-1].error_code == "RuntimeError"
+  assert not ran
+
+  failing = False
+  events = await runner.run_async(invocation_id=invocation_id)
+
+  assert sorted(ran) == ["a", "b"]
+  assert [
+      p.text for e in events if e.content for p in e.content.parts if p.text
+  ] == ["done"]
+  answered = {
+      p.function_response.id
+      for p in model.requests[-1].contents[-1].parts
+      if p.function_response
+  }
+  assert answered == {"call-a", "call-b"}
+
+
+@pytest.mark.asyncio
+async def test_resume_without_an_answer_keeps_a_long_running_call_paused():
+  ran = []
+
+  def ask() -> None:
+    ran.append("ask")
+    return None
+
+  model = testing_utils.MockModel.create(
+      responses=[[Part(function_call=types.FunctionCall(id="c1", name="ask"))]]
+  )
+  runner = _resumable_runner(model, [LongRunningFunctionTool(ask)])
+
+  await runner.run_async("go")
+  invocation_id = runner.session.events[-1].invocation_id
+  requests_before = len(model.requests)
+
+  events = await runner.run_async(invocation_id=invocation_id)
+
+  assert ran == ["ask"]
+  assert len(model.requests) == requests_before
+  assert not [e for e in events if e.content]
+
+
+@pytest.mark.asyncio
+async def test_resume_without_an_answer_keeps_a_confirmation_paused():
+  ran = []
+
+  def delete() -> str:
+    ran.append("delete")
+    return "deleted"
+
+  model = testing_utils.MockModel.create(
+      responses=[
+          [Part(function_call=types.FunctionCall(id="c1", name="delete"))]
+      ]
+  )
+  runner = _resumable_runner(
+      model, [FunctionTool(delete, require_confirmation=True)]
+  )
+
+  await runner.run_async("go")
+  invocation_id = runner.session.events[-1].invocation_id
+  requests_before = len(model.requests)
+
+  events = await runner.run_async(invocation_id=invocation_id)
+
+  assert not ran
+  assert len(model.requests) == requests_before
+  assert not [e for e in events if e.content]
