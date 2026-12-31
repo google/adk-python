@@ -2716,6 +2716,41 @@ def test_execute_sql_no_truncation():
     assert "result_is_likely_truncated" not in result
 
 
+@pytest.mark.parametrize(
+    ("total_rows", "expected_truncated"),
+    [
+        pytest.param(10, False, id="exactly_max_rows"),
+        pytest.param(11, True, id="more_than_max_rows"),
+    ],
+)
+def test_execute_sql_truncation_uses_total_rows(total_rows, expected_truncated):
+  """Test execute_sql uses the iterator's total_rows to detect truncation."""
+  project = "my_project"
+  query = "SELECT 123 AS num"
+  credentials = mock.create_autospec(Credentials, instance=True)
+  tool_config = BigQueryToolConfig(max_query_result_rows=10)
+  tool_context = mock.create_autospec(ToolContext, instance=True)
+
+  row_iterator = mock.create_autospec(bigquery.table.RowIterator, instance=True)
+  row_iterator.__iter__.return_value = iter([{"num": i} for i in range(10)])
+  row_iterator.total_rows = total_rows
+
+  with mock.patch.object(bigquery, "Client", autospec=True) as Client:
+    bq_client = Client.return_value
+    query_job = mock.create_autospec(bigquery.QueryJob)
+    query_job.statement_type = "SELECT"
+    bq_client.query.return_value = query_job
+    bq_client.query_and_wait.return_value = row_iterator
+
+    result = query_tool.execute_sql(
+        project, query, credentials, tool_config, tool_context
+    )
+
+    assert result["status"] == "SUCCESS"
+    assert len(result["rows"]) == 10
+    assert result.get("result_is_likely_truncated", False) is expected_truncated
+
+
 def test_execute_sql_maximum_bytes_billed_config():
   """Test execute_sql tool respects maximum_bytes_billed from config."""
   project = "my_project"
