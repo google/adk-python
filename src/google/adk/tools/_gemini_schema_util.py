@@ -156,7 +156,7 @@ _MAX_SCHEMA_REF_DEPTH = 32
 _MAX_SCHEMA_EXPANSIONS = 2048
 
 
-def _dereference_schema(
+def dereference_schema(
     schema: dict[str, Any],
     *,
     max_depth: int = _MAX_SCHEMA_REF_DEPTH,
@@ -269,6 +269,10 @@ def _dereference_schema(
   return dereferenced_schema
 
 
+# Temporary backward-compatibility alias; remove once callers migrate.
+_dereference_schema = dereference_schema
+
+
 def sanitize_schema_formats_for_gemini(
     schema: Any, preserve_null_type: bool = False
 ) -> Any:
@@ -361,7 +365,7 @@ def _to_gemini_schema(openapi_schema: dict[str, Any]) -> Schema:
   if not isinstance(openapi_schema, dict):
     raise TypeError("openapi_schema must be a dictionary")
 
-  dereferenced_schema = _dereference_schema(openapi_schema)
+  dereferenced_schema = dereference_schema(openapi_schema)
   sanitized_schema = sanitize_schema_formats_for_gemini(dereferenced_schema)
   variant = get_google_llm_variant()
   api_option: Literal["VERTEX_AI", "GEMINI_API"] = (

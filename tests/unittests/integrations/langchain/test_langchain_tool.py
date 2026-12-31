@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+from enum import Enum
+from typing import Annotated
 from unittest.mock import MagicMock
 
 from google.adk.events.event_actions import EventActions
 from google.adk.integrations.langchain import LangchainTool
 from google.adk.tools.tool_configs import ToolArgsConfig
+from langchain_core.tools import InjectedToolArg
 from langchain_core.tools import Tool
 from langchain_core.tools import tool
 from langchain_core.tools.structured import StructuredTool
@@ -371,3 +375,82 @@ def test_from_config_overrides_only_the_description_it_sets():
 
   assert langchain_tool.name == "sync_add_with_annotation"
   assert langchain_tool.description == "Adds"
+
+
+def test_declaration_resolves_nested_model_and_enum_arguments():
+  """Nested models, lists of them and enums are declared in full."""
+
+  class Priority(str, Enum):
+    LOW = "low"
+    HIGH = "high"
+
+  class Address(BaseModel):
+    city: str
+
+  class ShipArgs(BaseModel):
+    address: Address
+    stops: list[Address] = []
+    priority: Priority = Priority.LOW
+    user_id: Annotated[str, InjectedToolArg]
+
+  langchain_tool = StructuredTool.from_function(
+      lambda **kwargs: None,
+      name="ship",
+      description="Ships",
+      args_schema=ShipArgs,
+  )
+
+  parameters = LangchainTool(langchain_tool)._get_declaration().parameters
+
+  properties = parameters.properties
+  assert set(properties) == {"address", "stops", "priority"}
+  assert properties["address"].properties["city"].type == "STRING"
+  assert properties["stops"].items.properties["city"].type == "STRING"
+  assert properties["priority"].enum == ["low", "high"]
+  assert parameters.required == ["address"]
+
+
+def test_declaration_resolves_dict_args_schema_without_changing_it():
+  """A dict args_schema has its references resolved and is left unchanged."""
+  args_schema = {
+      "type": "object",
+      "properties": {"address": {"$ref": "#/$defs/Address"}},
+      "$defs": {
+          "Address": {
+              "type": "object",
+              "properties": {"city": {"type": "string"}},
+          }
+      },
+  }
+  original = copy.deepcopy(args_schema)
+  langchain_tool = LangchainTool(
+      StructuredTool.from_function(
+          lambda **kwargs: None,
+          name="ship",
+          description="Ships",
+          args_schema=args_schema,
+      )
+  )
+
+  first = langchain_tool._get_declaration()
+
+  address = first.parameters.properties["address"]
+  assert address.properties["city"].type == "STRING"
+  assert langchain_tool._get_declaration() == first
+  assert args_schema == original
+
+
+def test_declaration_accepts_dict_args_schema_without_properties():
+  """A dict args_schema with no properties declares a tool with no parameters."""
+  langchain_tool = StructuredTool.from_function(
+      lambda **kwargs: None,
+      name="ping",
+      description="Pings",
+      args_schema={"type": "object"},
+  )
+
+  declaration = LangchainTool(langchain_tool)._get_declaration()
+
+  assert declaration.name == "ping"
+  assert declaration.description == "Pings"
+  assert declaration.parameters is None
