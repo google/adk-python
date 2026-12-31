@@ -128,7 +128,8 @@ class ContextFilterPlugin(BasePlugin):
       custom_filter: A function to filter the context.
       name: The name of the plugin instance.
       remove_amount: The number of invocations to remove when the context
-        exceeds the limit.
+        exceeds the limit. Up to `num_invocations_to_keep + remove_amount - 1`
+        invocations are sent between removals.
     """
     if remove_amount < 1:
       raise ValueError("remove_amount must be at least 1")
@@ -151,11 +152,11 @@ class ContextFilterPlugin(BasePlugin):
         invocation_start_indices = _get_invocation_start_indices(
             contents, llm_request=llm_request
         )
-        if (
-            len(invocation_start_indices)
-            >= self._num_invocations_to_keep + self._remove_amount
-        ):
-          split_index = invocation_start_indices[-self._num_invocations_to_keep]
+        # Remove whole batches so the context start stays put between removals.
+        excess = len(invocation_start_indices) - self._num_invocations_to_keep
+        num_to_remove = excess - excess % self._remove_amount
+        if num_to_remove > 0:
+          split_index = invocation_start_indices[num_to_remove]
 
           # Adjust split_index to avoid orphaned function_responses.
           split_index = (
