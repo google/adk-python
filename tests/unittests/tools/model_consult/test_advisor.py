@@ -24,6 +24,8 @@ from unittest import mock
 
 from google.adk import version
 from google.adk.models.base_llm import BaseLlm
+from google.adk.models.lite_llm import LiteLlm
+from google.adk.models.lite_llm import LiteLLMClient
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.models.registry import LLMRegistry
@@ -41,6 +43,7 @@ from google.adk.utils._client_labels_utils import EVAL_CLIENT_LABEL
 from google.adk.utils._client_labels_utils import get_client_labels
 from google.adk.utils._client_labels_utils import MODEL_CONSULT_CLIENT_LABEL
 from google.genai import types
+from litellm.types.utils import ModelResponse
 from pydantic import Field
 import pytest
 
@@ -829,6 +832,59 @@ async def test_call_advisor_skips_native_telemetry_when_genai_instrumented(
     mock_duration.assert_called_once()
     mock_tokens.assert_called_once()
     mock_inference_tokens.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_call_advisor_records_a_gemini_model_served_by_litellm(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """The instrumentor only sees SDK calls, whatever the model is named."""
+  monkeypatch.setenv(
+      'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
+  )
+  # A util-genai that records the inference token metrics for SDK calls.
+  real_version = metadata.version
+  monkeypatch.setattr(
+      metadata,
+      'version',
+      lambda name: (
+          '1.4b0' if name == 'opentelemetry-util-genai' else real_version(name)
+      ),
+  )
+  response = ModelResponse(
+      choices=[{
+          'message': {'role': 'assistant', 'content': 'Advice.'},
+          'finish_reason': 'stop',
+      }],
+      usage={'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15},
+  )
+
+  with (
+      mock.patch.object(
+          LiteLLMClient, 'acompletion', autospec=True, return_value=response
+      ),
+      mock.patch.object(
+          _genai_instrumentor, 'is_instrumented', return_value=True
+      ),
+      mock.patch.object(
+          _metrics, 'record_client_operation_duration', autospec=True
+      ) as mock_duration,
+      mock.patch.object(
+          _metrics, 'record_client_token_usage', autospec=True
+      ) as mock_tokens,
+      mock.patch.object(
+          _metrics, 'record_inference_token_usage', autospec=True
+      ) as mock_inference_tokens,
+  ):
+    await call_advisor(
+        LiteLlm(model='openai/gemini-2.5-flash'),
+        _sample_contents(),
+        system_instruction='Advisor system prompt.',
+    )
+
+  mock_duration.assert_called_once()
+  mock_tokens.assert_called_once()
+  mock_inference_tokens.assert_called_once()
 
 
 @pytest.mark.asyncio
