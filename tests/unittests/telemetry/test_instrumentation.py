@@ -283,6 +283,13 @@ _TELEMETRY_ENV_VARS = (
     "GOOGLE_GENAI_USE_VERTEXAI",
 )
 
+# What the `gen_ai.invoke_agent.*` metrics record for one invocation of
+# `root_agent` that succeeded.
+_INVOKE_AGENT_ATTRIBUTES = {
+    "gen_ai.operation.name": "invoke_agent",
+    "gen_ai.agent.name": "root_agent",
+}
+
 
 class _Telemetry:
   """Reader over the in-memory span/metric sinks installed for one test."""
@@ -451,7 +458,7 @@ async def test_record_agent_invocation_closes_span_and_labels_the_error(
   assert span.end_time is not None
   assert span.status.status_code is StatusCode.ERROR
   assert telemetry.point_attributes("gen_ai.invoke_agent.duration") == [
-      {"gen_ai.agent.name": "root_agent", "error.type": "ValueError"}
+      {**_INVOKE_AGENT_ATTRIBUTES, "error.type": "ValueError"}
   ]
 
 
@@ -461,7 +468,7 @@ async def test_record_agent_invocation_flushes_inference_and_tool_counts(
 ):
   """The per-invocation counters are flushed to their own instruments on exit,
 
-  each keyed only by agent name.
+  each keyed by operation and agent name.
   """
   agent = _agent()
   ctx = await _invocation_context(agent)
@@ -471,10 +478,10 @@ async def test_record_agent_invocation_flushes_inference_and_tool_counts(
     scope.tool_call_count += 1
 
   assert telemetry.points("gen_ai.invoke_agent.inference_calls") == [
-      ({"gen_ai.agent.name": "root_agent"}, 2)
+      (_INVOKE_AGENT_ATTRIBUTES, 2)
   ]
   assert telemetry.points("gen_ai.invoke_agent.tool_calls") == [
-      ({"gen_ai.agent.name": "root_agent"}, 1)
+      (_INVOKE_AGENT_ATTRIBUTES, 1)
   ]
 
 
@@ -492,7 +499,7 @@ async def test_record_agent_invocation_flushes_counts_even_when_body_fails(
       raise ValueError("agent blew up")
 
   assert telemetry.points("gen_ai.invoke_agent.tool_calls") == [
-      ({"gen_ai.agent.name": "root_agent"}, 1)
+      (_INVOKE_AGENT_ATTRIBUTES, 1)
   ]
 
 
@@ -511,7 +518,7 @@ async def test_record_agent_invocation_without_the_opt_in_emits_no_tokens(
   assert not telemetry.points("adk.experimental.invoke_agent.total_tokens")
   # The call counts are stable, so they report regardless.
   assert telemetry.points("gen_ai.invoke_agent.inference_calls") == [
-      ({"gen_ai.agent.name": "root_agent"}, 0)
+      (_INVOKE_AGENT_ATTRIBUTES, 0)
   ]
 
 
@@ -554,7 +561,7 @@ async def test_record_agent_invocation_counts_a_nested_tool_execution(
         pass
 
   assert telemetry.points("gen_ai.invoke_agent.tool_calls") == [
-      ({"gen_ai.agent.name": "root_agent"}, 1)
+      (_INVOKE_AGENT_ATTRIBUTES, 1)
   ]
 
 
@@ -602,7 +609,7 @@ async def test_record_agent_invocation_reads_nothing_off_the_context(
 
   assert telemetry.only_span().name == "invoke_agent root_agent"
   assert telemetry.points("gen_ai.invoke_agent.inference_calls") == [
-      ({"gen_ai.agent.name": "root_agent"}, 0)
+      (_INVOKE_AGENT_ATTRIBUTES, 0)
   ]
 
 
@@ -1197,7 +1204,7 @@ async def test_invoke_agent_skill_loads_is_not_recorded_without_the_opt_in(
   assert telemetry.points(_INVOKE_AGENT_SKILL_LOADS) == []
   # The stable per-invocation counts are unaffected by the opt-in.
   assert telemetry.points("gen_ai.invoke_agent.tool_calls") == [
-      ({"gen_ai.agent.name": "root_agent"}, 1)
+      (_INVOKE_AGENT_ATTRIBUTES, 1)
   ]
 
 

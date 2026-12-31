@@ -52,6 +52,7 @@
                 "event_name": "gen_ai.client.inference.operation.details",
                 "body": null,
                 "attributes": {
+                  "gen_ai.operation.name": "generate_content",
                   "gen_ai.agent.name": "some_delegating_agent",
                   "gen_ai.conversation.id": "PRESENT",
                   "gcp.vertex.agent.event_id": "PRESENT",
@@ -135,6 +136,7 @@
                             "event_name": "gen_ai.client.inference.operation.details",
                             "body": null,
                             "attributes": {
+                              "gen_ai.operation.name": "generate_content",
                               "gen_ai.agent.name": "some_delegate_agent",
                               "gen_ai.conversation.id": "PRESENT",
                               "gcp.vertex.agent.event_id": "PRESENT",
@@ -193,6 +195,7 @@
                 "event_name": "gen_ai.client.inference.operation.details",
                 "body": null,
                 "attributes": {
+                  "gen_ai.operation.name": "generate_content",
                   "gen_ai.agent.name": "some_delegating_agent",
                   "gen_ai.conversation.id": "PRESENT",
                   "gcp.vertex.agent.event_id": "PRESENT",
@@ -665,12 +668,14 @@
     "gen_ai.invoke_agent.duration": [
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_delegate_agent"
         },
         "value": "PRESENT"
       },
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_delegating_agent"
         },
         "value": "PRESENT"
@@ -679,12 +684,14 @@
     "gen_ai.invoke_agent.inference_calls": [
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_delegate_agent"
         },
         "value": 1
       },
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_delegating_agent"
         },
         "value": 2
@@ -693,12 +700,14 @@
     "gen_ai.invoke_agent.tool_calls": [
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_delegate_agent"
         },
         "value": 0
       },
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_delegating_agent"
         },
         "value": 1
