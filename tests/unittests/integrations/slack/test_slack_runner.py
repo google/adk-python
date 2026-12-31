@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 from collections.abc import AsyncIterator
 import os
 import unittest
@@ -342,6 +343,57 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
           )
 
         runner.run_async.assert_called_once()
+
+  async def _handle_together(self, *events: dict[str, str]) -> list[str]:
+    """Handles messages at the same time and returns how their runs went."""
+    log: list[str] = []
+
+    async def mock_run_async(
+        *, new_message: types.Content, **kwargs: object
+    ) -> AsyncIterator[Event]:
+      log.append(f"{new_message.parts[0].text} started")
+      await asyncio.sleep(0)
+      log.append(f"{new_message.parts[0].text} finished")
+      return
+      yield
+
+    self.mock_runner.run_async.side_effect = mock_run_async
+    say = AsyncMock(return_value={})
+    await asyncio.gather(
+        *(self.slack_runner._handle_message(event, say) for event in events)
+    )
+    return log
+
+  async def test_messages_in_same_session_run_one_at_a_time(self) -> None:
+    log = await self._handle_together(
+        {**_make_thread_event("100.1"), "text": "first"},
+        {**_make_thread_event("100.2"), "text": "second"},
+    )
+
+    self.assertEqual(
+        log,
+        [
+            "first started",
+            "first finished",
+            "second started",
+            "second finished",
+        ],
+    )
+
+  async def test_messages_in_different_sessions_run_at_the_same_time(
+      self,
+  ) -> None:
+    for channel, other in (
+        ("C1", {"user": "U99999"}),
+        ("C2", {"thread_ts": "1234567891.000001"}),
+    ):
+      with self.subTest(other=other):
+        log = await self._handle_together(
+            {**_make_thread_event("100.1", channel), "text": "first"},
+            {**_make_thread_event("100.2", channel), "text": "second", **other},
+        )
+
+        self.assertEqual(log[:2], ["first started", "second started"])
 
   async def test_processed_events_expire_by_ttl_and_capacity(self) -> None:
     self.mock_runner.run_async.side_effect = _empty_run_async

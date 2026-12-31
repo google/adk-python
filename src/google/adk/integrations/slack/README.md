@@ -80,3 +80,6 @@ thread context.
 - **App Mentions**: If not in a thread, the message timestamp (`ts`) is used
 with the `channel_id` to start a new threaded session if the user replies
 in-thread.
+
+Within one process, messages from one person in the same thread run one at a
+time: each waits for the run before it to finish.
