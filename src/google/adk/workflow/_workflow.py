@@ -333,7 +333,7 @@ class Workflow(BaseNode):
     return graph
 
   def _validate_state_schema(self) -> None:
-    """Raises when FunctionNode params don't match state_schema fields."""
+    """Checks that the schema declares each state-bound parameter."""
     if not self.state_schema or not self.graph:
       return
 
@@ -346,8 +346,13 @@ class Workflow(BaseNode):
       if not isinstance(graph_node, FunctionNode):
         continue
 
-      for param_name in graph_node._sig.parameters:
-        if param_name in ("ctx", "node_input", "self"):
+      if graph_node.parameter_binding != "state":
+        continue
+
+      for param_name, param in graph_node._sig.parameters.items():
+        if param_name in (graph_node._context_param_name, "node_input"):
+          continue
+        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
           continue
 
         if param_name not in schema_fields:
