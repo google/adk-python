@@ -14,10 +14,12 @@
 
 from __future__ import annotations
 
+from concurrent import futures
 import datetime
 import decimal
 import os
 import textwrap
+import threading
 from unittest import mock
 import uuid
 
@@ -1236,6 +1238,59 @@ def test_execute_sql_write_protected_reuses_bq_session_of_same_session():
       assert mock_kwargs["job_config"].connection_properties[0].value == (
           "test-bq-session-id"
       )
+
+
+def test_execute_sql_write_protected_parallel_first_calls_share_bq_session():
+  """Test parallel first calls of a session use the same BigQuery session."""
+  project = "my_project"
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
+  tool_settings = BigQueryToolConfig(write_mode=WriteMode.PROTECTED)
+  tool_context = mock.create_autospec(ToolContext, instance=True)
+  tool_context.session = Session(
+      id="session-parallel", app_name="test_app", user_id="test_user"
+  )
+
+  def create_job(name):
+    job = mock.create_autospec(bigquery.QueryJob)
+    job.session_info.session_id = f"bq-session-{name}"
+    job.destination.dataset_id = f"_anonymous_dataset_{name}"
+    return job
+
+  session_creator_jobs = [create_job("a"), create_job("b")]
+  query_job = mock.create_autospec(bigquery.QueryJob)
+  query_job.statement_type = "SELECT"
+  # Neither call gets its BigQuery session before both have asked for one.
+  both_creating = threading.Barrier(2)
+
+  def query(sql, **kwargs):
+    if sql != "SELECT 1":
+      return query_job
+    both_creating.wait(timeout=10)
+    return session_creator_jobs.pop()
+
+  with mock.patch.object(bigquery, "Client", autospec=True) as Client:
+    bq_client = Client.return_value
+    bq_client.query.side_effect = query
+    bq_client.query_and_wait.return_value = []
+
+    with futures.ThreadPoolExecutor(max_workers=2) as executor:
+      results = list(
+          executor.map(
+              lambda sql: query_tool.execute_sql(
+                  project, sql, credentials, tool_settings, tool_context
+              ),
+              ["SELECT 123 AS num", "SELECT 456 AS num"],
+          )
+      )
+
+    assert [result["status"] for result in results] == ["SUCCESS", "SUCCESS"]
+    used_sessions = {
+        call.kwargs["job_config"].connection_properties[0].value
+        for call in bq_client.query_and_wait.call_args_list
+    }
+    assert len(used_sessions) == 1
 
 
 def test_execute_sql_dry_run_true():
