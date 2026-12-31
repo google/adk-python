@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 import uuid
 
 from a2a.server.agent_execution import RequestContext
@@ -24,6 +25,7 @@ from google.genai import types as genai_types
 
 from .. import _compat
 from ...events.event import Event
+from ...utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from .part_converter import A2A_DATA_PART_METADATA_IS_LONG_RUNNING_KEY
 from .part_converter import A2A_DATA_PART_METADATA_TYPE_FUNCTION_CALL
@@ -154,6 +156,142 @@ class LongRunningFunctions:
         self._task_state = _compat.TS_AUTH_REQUIRED
       else:
         self._task_state = _compat.TS_INPUT_REQUIRED
+
+
+def long_running_calls(message: Message | None) -> dict[str, A2APart]:
+  """Returns the long-running calls in an agent's message, by call id."""
+  calls = _adk_data_parts(message, A2A_DATA_PART_METADATA_TYPE_FUNCTION_CALL)
+  long_running_key = _get_adk_metadata_key(
+      A2A_DATA_PART_METADATA_IS_LONG_RUNNING_KEY
+  )
+  return {
+      call_id: part
+      for call_id, part in calls.items()
+      if _compat.part_metadata(part).get(long_running_key)
+  }
+
+
+def keep_open_calls(
+    final_event: TaskStatusUpdateEvent,
+    context: RequestContext,
+    run_calls: dict[str, A2APart],
+) -> TaskStatusUpdateEvent:
+  """Keeps a task paused until the caller has answered all of its calls.
+
+  A run only reports the calls it makes itself, but the caller can answer the
+  calls of one pause over several messages.
+
+  Args:
+    final_event: The status update the run ends with.
+    context: The request the run served.
+    run_calls: The long-running calls the run made, by call id.
+
+  Returns:
+    `final_event`, or one with a paused status that adds the calls it lacks.
+  """
+  if final_event.status.state not in (
+      _compat.TS_COMPLETED,
+      _compat.TS_INPUT_REQUIRED,
+      _compat.TS_AUTH_REQUIRED,
+  ):
+    return final_event
+
+  open_calls = _open_calls(context, run_calls)
+  message = _compat.normalize_message(final_event.status.message)
+  listed = long_running_calls(message)
+  missing = [part for id_, part in open_calls.items() if id_ not in listed]
+  if not missing:
+    return final_event
+
+  needs_auth = any(
+      _compat.data_part_dict(part).get("name") == REQUEST_EUC_FUNCTION_CALL_NAME
+      for part in open_calls.values()
+  )
+  return _compat.make_task_status_update_event(
+      task_id=final_event.task_id,
+      context_id=final_event.context_id,
+      status=_compat.make_task_status(
+          _compat.TS_AUTH_REQUIRED if needs_auth else _compat.TS_INPUT_REQUIRED,
+          message=Message(
+              message_id=str(uuid.uuid4()),
+              role=_compat.ROLE_AGENT,
+              parts=[*(message.parts if message else ()), *missing],
+          ),
+      ),
+      final=True,
+      metadata=final_event.metadata,
+  )
+
+
+def _open_calls(
+    context: RequestContext, run_calls: dict[str, A2APart]
+) -> dict[str, A2APart]:
+  """Returns the calls the caller still has to answer after a run, by id."""
+  task = context.current_task
+  if not task:
+    return run_calls
+
+  unanswered: dict[str, A2APart] = {}
+  answers: dict[str, A2APart] = {}
+  for message in (*(task.history or ()), task.status.message, context.message):
+    message = _compat.normalize_message(message)
+    if message and message.role == _compat.ROLE_USER:
+      answers = _adk_data_parts(
+          message, A2A_DATA_PART_METADATA_TYPE_FUNCTION_RESPONSE
+      )
+      for call_id in answers:
+        unanswered.pop(call_id, None)
+    elif calls := long_running_calls(message):
+      # The status that pauses a task lists every call that is still open.
+      unanswered = calls
+
+  if answers:
+    # A model can ask again for what is not confirmed yet. Listing both requests
+    # would let the caller confirm the same action twice.
+    asked_again = [_call_to_confirm(part) for part in run_calls.values()]
+    kept = {
+        call_id: part
+        for call_id, part in unanswered.items()
+        if (call := _call_to_confirm(part)) is None or call not in asked_again
+    }
+    return kept | run_calls
+
+  # The agent has read the caller's text, so what it asks now replaces what it
+  # asked before. If it asks nothing the text can have been the answer, but not
+  # to these two requests: only a function response settles them.
+  return run_calls or {
+      call_id: part
+      for call_id, part in unanswered.items()
+      if _compat.data_part_dict(part).get("name")
+      in (
+          REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+          REQUEST_EUC_FUNCTION_CALL_NAME,
+      )
+  }
+
+
+def _call_to_confirm(part: A2APart) -> tuple[Any, Any] | None:
+  """Returns the tool name and arguments a confirmation request is about."""
+  args = _compat.data_part_dict(part).get("args") or {}
+  call = args.get("originalFunctionCall")
+  return (call.get("name"), call.get("args")) if call else None
+
+
+def _adk_data_parts(
+    message: Message | None, part_type: str
+) -> dict[str, A2APart]:
+  """Returns the data parts of an ADK type in a message, by function call id."""
+  message = _compat.normalize_message(message)
+  type_key = _get_adk_metadata_key(A2A_DATA_PART_METADATA_TYPE_KEY)
+  parts: dict[str, A2APart] = {}
+  for part in message.parts if message else ():
+    if (
+        _compat.is_data_part(part)
+        and _compat.part_metadata(part).get(type_key) == part_type
+        and (call_id := _compat.data_part_dict(part).get("id"))
+    ):
+      parts[call_id] = part
+  return parts
 
 
 def handle_user_input(

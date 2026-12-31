@@ -25,6 +25,7 @@ from a2a.server.agent_execution import RequestContext
 from a2a.server.events.event_queue import EventQueue
 from a2a.types import Artifact
 from a2a.types import Message
+from a2a.types import Part as A2APart
 from a2a.types import TaskArtifactUpdateEvent
 from a2a.types import TaskStatusUpdateEvent
 from google.adk.platform import uuid as platform_uuid
@@ -39,6 +40,8 @@ from ...utils._error_reporting import report_error
 from ..agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from ..converters._file_uri_policy import DisallowedFileUriError
 from ..converters._user_parts import DisallowedUserPartError
+from ..converters.long_running_functions import keep_open_calls
+from ..converters.long_running_functions import long_running_calls
 from ..converters.request_converter import AgentRunRequest
 from ..converters.utils import _get_adk_metadata_key
 from .a2a_agent_executor_impl import _A2aAgentExecutor as ExecutorImpl
@@ -272,6 +275,7 @@ class A2aAgentExecutor(AgentExecutor):
     # reports. A failure reported for a non-error event (source None) cannot be
     # recovered from.
     failures: list[tuple[Event | None, Message | None]] = []
+    run_calls: dict[str, A2APart] = {}
     last_adk_event: Event | None = None
     abort_signal = (
         active_run.abort_signal if active_run is not None else asyncio.Event()
@@ -311,6 +315,9 @@ class A2aAgentExecutor(AgentExecutor):
             failures.append(
                 (adk_event if is_error_event else None, e.status.message)
             )
+          # The calls of a partial event get new ids in the complete event.
+          elif isinstance(e, TaskStatusUpdateEvent) and not adk_event.partial:
+            run_calls.update(long_running_calls(e.status.message))
           task_result_aggregator.process_event(e)
           await event_queue.enqueue_event(e)
 
@@ -396,6 +403,7 @@ class A2aAgentExecutor(AgentExecutor):
           metadata=final_metadata,
       )
 
+    final_event = keep_open_calls(final_event, context, run_calls)
     final_event = await execute_after_agent_interceptors(
         executor_context,
         final_event,

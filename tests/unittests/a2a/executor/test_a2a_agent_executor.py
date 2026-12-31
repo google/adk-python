@@ -43,14 +43,18 @@ from google.adk.agents.parallel_agent import ParallelAgent
 from google.adk.agents.sequential_agent import SequentialAgent
 from google.adk.artifacts import InMemoryArtifactService
 from google.adk.events.event import Event
+from google.adk.events.request_input import RequestInput
 from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import RunConfig
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
+from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.long_running_tool import LongRunningFunctionTool
 from google.adk.utils._error_reporting import ENV_DEBUG_ERRORS
 from google.adk.workflow import BaseNode
+from google.adk.workflow import JoinNode
 from google.adk.workflow import RetryConfig
 from google.adk.workflow import START
 from google.adk.workflow import Workflow
@@ -374,7 +378,11 @@ class TestA2aAgentExecutor:
   @pytest.mark.asyncio
   async def test_execute_existing_task(self):
     """Test execution with existing task (no submitted event)."""
-    self.mock_context.current_task = Mock()
+    self.mock_context.current_task = _compat.make_task(
+        id="existing-task-id",
+        context_id="test-context-id",
+        status=_compat.make_task_status(_compat.TS_WORKING),
+    )
     self.mock_context.task_id = "existing-task-id"
 
     self.mock_request_converter.return_value = AgentRunRequest(
@@ -520,7 +528,11 @@ class TestA2aAgentExecutor:
         side_effect=lambda context, a2a_event, event: a2a_event
     )
     self.mock_config.execute_interceptors = [interceptor]
-    self.mock_context.current_task = Mock()
+    self.mock_context.current_task = _compat.make_task(
+        id="existing-task-id",
+        context_id="test-context-id",
+        status=_compat.make_task_status(_compat.TS_WORKING),
+    )
 
     with patch(
         "google.adk.a2a.executor.a2a_agent_executor.TaskResultAggregator"
@@ -1327,7 +1339,11 @@ class TestA2aAgentExecutor:
     # Ensure current_task is set so we skip the initial
     # submitted event creation logic
     # which might complicate this specific test if we don't care about it.
-    self.mock_context.current_task = Mock()
+    self.mock_context.current_task = _compat.make_task(
+        id="existing-task-id",
+        context_id="test-context-id",
+        status=_compat.make_task_status(_compat.TS_WORKING),
+    )
 
     # Mock runner.run_async to yield our ADK event
     async def mock_run_async(**kwargs):
@@ -2328,3 +2344,286 @@ async def test_function_call_from_request_converter_is_invalid_params(
     )
 
   assert not agent.model.requests
+
+
+class _PausedTask:
+  """One A2A task whose caller answers it over several messages.
+
+  Keeps the task's history the way the A2A SDK does: the caller's messages and
+  the messages of the status updates, in order.
+  """
+
+  def __init__(
+      self,
+      *,
+      force_new_version: bool = False,
+      agent: BaseAgent | None = None,
+      node: Workflow | None = None,
+  ):
+    self._executor = A2aAgentExecutor(
+        runner=Runner(
+            app_name="test-app",
+            agent=agent,
+            node=node,
+            session_service=InMemorySessionService(),
+        ),
+        force_new_version=force_new_version,
+    )
+    self._history: list[Message] = []
+    self._context = Mock(spec=RequestContext)
+    self._context.task_id = "task-1"
+    self._context.context_id = "ctx-1"
+    self._context.current_task = None
+    self._context.call_context = None
+    self._context.metadata = None
+    self._context.requested_extensions = []
+    self.events: list[A2AEvent] = []
+
+  async def send(self, *parts: Any) -> TaskStatusUpdateEvent:
+    """Sends one message to the task and returns the status it ends with."""
+    message = Message(
+        message_id=f"msg-{len(self._history)}",
+        role=_compat.ROLE_USER,
+        parts=[
+            _compat.make_text_part(p) if isinstance(p, str) else p
+            for p in parts
+        ],
+    )
+    self._history.append(message)
+    self._context.message = message
+    self.events = []
+    event_queue = Mock(spec=EventQueue)
+    event_queue.enqueue_event = AsyncMock(side_effect=self.events.append)
+
+    await self._executor.execute(self._context, event_queue)
+
+    self._history.extend(
+        e.status.message
+        for e in self.events
+        if isinstance(e, TaskStatusUpdateEvent)
+        and _compat.normalize_message(e.status.message)
+    )
+    self._context.current_task = _compat.make_task(
+        id="task-1",
+        context_id="ctx-1",
+        status=self.events[-1].status,
+        history=self._history,
+    )
+    return self.events[-1]
+
+
+def _requested_calls(event: TaskStatusUpdateEvent) -> list[dict[str, Any]]:
+  """Returns the function calls the caller is asked to answer."""
+  message = _compat.normalize_message(event.status.message)
+  return [
+      _compat.data_part_dict(part)
+      for part in (message.parts if message else [])
+      if _compat.is_data_part(part)
+      and _compat.part_metadata(part).get("adk_type") == "function_call"
+  ]
+
+
+def _answer(call: dict[str, Any], response: dict[str, Any]) -> Any:
+  """Builds the function response part that answers `call`."""
+  return _compat.make_data_part(
+      data={"id": call["id"], "name": call["name"], "response": response},
+      metadata={"adk_type": "function_response"},
+  )
+
+
+@_EXECUTOR_VERSIONS
+async def test_task_waits_until_every_confirmation_is_answered(
+    force_new_version: bool,
+) -> None:
+  """A caller can approve the calls of one turn one message at a time.
+
+  Setup: the model calls a tool that needs confirmation twice in one turn.
+  Act: approve the first call, then the second.
+  Assert: the task still asks for the second approval after the first one, and
+    completes once both transfers are made.
+  """
+  paid: list[str] = []
+
+  def transfer(to: str) -> dict[str, str]:
+    """Sends money."""
+    paid.append(to)
+    return {"status": "sent"}
+
+  both = _call_response("transfer", {"to": "Ann"})
+  both.content.parts.append(
+      Part.from_function_call(name="transfer", args={"to": "Bob"})
+  )
+  task = _PausedTask(
+      force_new_version=force_new_version,
+      agent=_agent(
+          "bank",
+          both,
+          _text_response("Ann is paid. Bob still needs your approval."),
+          _text_response("Bob is paid."),
+          tools=[FunctionTool(transfer, require_confirmation=True)],
+      ),
+  )
+  first, second = _requested_calls(await task.send("Pay Ann and Bob"))
+
+  after_first = await task.send(_answer(first, {"confirmed": True}))
+
+  assert after_first.status.state == _compat.TS_INPUT_REQUIRED
+  assert [c["id"] for c in _requested_calls(after_first)] == [second["id"]]
+  assert _artifact_texts(task.events) == [
+      "Ann is paid. Bob still needs your approval."
+  ]
+  assert paid == ["Ann"]
+
+  after_second = await task.send(_answer(second, {"confirmed": True}))
+
+  assert after_second.status.state == _compat.TS_COMPLETED
+  assert paid == ["Ann", "Bob"]
+
+
+async def test_task_waits_when_the_caller_writes_text_before_answering() -> (
+    None
+):
+  """Asking about a pending approval does not end the task."""
+  paid: list[str] = []
+
+  def transfer(to: str) -> dict[str, str]:
+    """Sends money."""
+    paid.append(to)
+    return {"status": "sent"}
+
+  task = _PausedTask(
+      agent=_agent(
+          "bank",
+          _call_response("transfer", {"to": "Ann"}),
+          _text_response("There is no fee."),
+          _text_response("Ann is paid."),
+          tools=[FunctionTool(transfer, require_confirmation=True)],
+      ),
+  )
+  (call,) = _requested_calls(await task.send("Pay Ann"))
+
+  after_question = await task.send("Is there a fee?")
+
+  assert after_question.status.state == _compat.TS_INPUT_REQUIRED
+  assert [c["id"] for c in _requested_calls(after_question)] == [call["id"]]
+  assert _artifact_texts(task.events) == ["There is no fee."]
+
+  after_approval = await task.send(_answer(call, {"confirmed": True}))
+
+  assert after_approval.status.state == _compat.TS_COMPLETED
+  assert paid == ["Ann"]
+
+
+@_EXECUTOR_VERSIONS
+async def test_questions_of_parallel_nodes_are_all_asked(
+    force_new_version: bool,
+) -> None:
+  """A workflow that asks two questions at once waits for both answers."""
+
+  def start_order(node_input: str) -> str:
+    return node_input
+
+  def ask_size():
+    yield RequestInput(message="Which size?")
+
+  def ask_address():
+    yield RequestInput(message="Which address?")
+
+  def ship(node_input: dict[str, str]):
+    yield Event(
+        message=f"{node_input['ask_size']} to {node_input['ask_address']}"
+    )
+
+  join = JoinNode(name="join")
+  task = _PausedTask(
+      force_new_version=force_new_version,
+      node=Workflow(
+          name="orders",
+          edges=[
+              (START, start_order),
+              (start_order, ask_size, join),
+              (start_order, ask_address, join),
+              (join, ship),
+          ],
+      ),
+  )
+
+  calls = {
+      call["args"]["message"]: call
+      for call in _requested_calls(await task.send("One mug"))
+  }
+  assert set(calls) == {"Which size?", "Which address?"}
+
+  after_size = await task.send(
+      _answer(calls["Which size?"], {"result": "Large"})
+  )
+  assert after_size.status.state == _compat.TS_INPUT_REQUIRED
+  assert [c["args"]["message"] for c in _requested_calls(after_size)] == [
+      "Which address?"
+  ]
+
+  after_address = await task.send(
+      _answer(calls["Which address?"], {"result": "10 Main St"})
+  )
+  assert after_address.status.state == _compat.TS_COMPLETED
+  assert _artifact_texts(task.events) == ["Large to 10 Main St"]
+
+
+async def test_text_answers_a_question_the_model_asked() -> None:
+  """A model can read the answer to its own long-running call from text."""
+
+  def ask_address() -> None:
+    """Asks a person."""
+
+  task = _PausedTask(
+      agent=_agent(
+          "shop",
+          _call_response("ask_address", {}),
+          _text_response("Shipped to 10 Main St."),
+          tools=[LongRunningFunctionTool(ask_address)],
+      ),
+  )
+  assert _requested_calls(await task.send("One mug"))
+
+  after_text = await task.send("10 Main St")
+
+  assert after_text.status.state == _compat.TS_COMPLETED
+  assert _artifact_texts(task.events) == ["Shipped to 10 Main St."]
+
+
+async def test_task_does_not_wait_for_calls_of_partial_events() -> None:
+  """A streamed call is asked once, under the id of the complete event."""
+
+  def ask_address() -> None:
+    """Asks a person."""
+
+  complete = _call_response("ask_address", {})
+  partial = complete.model_copy(update={"partial": True}, deep=True)
+
+  class _StreamingLlm(BaseLlm):
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      if any(
+          part.function_response
+          for content in llm_request.contents
+          for part in content.parts
+      ):
+        yield _text_response("Shipped to 10 Main St.")
+      else:
+        yield partial.model_copy(deep=True)
+        yield complete.model_copy(deep=True)
+
+  task = _PausedTask(
+      agent=LlmAgent(
+          name="shop",
+          model=_StreamingLlm(model="streaming"),
+          tools=[LongRunningFunctionTool(ask_address)],
+      ),
+  )
+  (call,) = _requested_calls(await task.send("One mug"))
+
+  after_answer = await task.send(_answer(call, {"result": "10 Main St"}))
+
+  assert after_answer.status.state == _compat.TS_COMPLETED
