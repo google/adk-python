@@ -25,13 +25,16 @@ from a2a.server.agent_execution.context import RequestContext
 from a2a.server.events import Event as A2AEvent
 from a2a.server.events.event_queue import EventQueue
 from a2a.types import Message
+from a2a.types import TaskStatus
 from a2a.types import TaskStatusUpdateEvent
 
+from . import A2aTaskRejectedError
 from .. import _compat
 from ...events._abort_events import _INVOCATION_ABORTED
 from ...events._branch_path import _BranchPath
 from ...events._node_path_builder import NodePathBuilder
 from ...events.event import Event
+from ...platform import uuid as platform_uuid
 from ...utils.context_utils import Aclosing
 from .config import ExecuteInterceptor
 from .executor_context import ExecutorContext
@@ -103,10 +106,10 @@ async def _consume_runner_with_abort(
     run_request: AgentRunRequest,
     abort_signal: asyncio.Event,
     on_event: Callable[[Event], Awaitable[None]],
-) -> None:
-  """Drives ``run_async_fn`` in one task and cancels it on ``abort_signal``."""
+) -> TaskStatus | None:
+  """Drives the runner until completion, cancellation or explicit rejection."""
   if abort_signal.is_set():
-    return
+    return None
   run_kwargs = dict(vars(run_request))
   params = inspect.signature(run_async_fn).parameters
   if 'abort_signal' in params or any(
@@ -128,6 +131,16 @@ async def _consume_runner_with_abort(
     if abort_signal.is_set() and not drive_task.done():
       drive_task.cancel()
     await drive_task
+  except A2aTaskRejectedError as rejection:
+    status: TaskStatus = _compat.make_task_status(
+        _compat.TS_REJECTED,
+        message=Message(
+            message_id=platform_uuid.new_uuid(),
+            role=_compat.ROLE_AGENT,
+            parts=[_compat.make_text_part(rejection.reason)],
+        ),
+    )
+    return status
   except asyncio.CancelledError:
     curr = asyncio.current_task()
     abort_triggered = abort_signal.is_set()
@@ -139,6 +152,7 @@ async def _consume_runner_with_abort(
   finally:
     abort_task.cancel()
     await asyncio.gather(abort_task, return_exceptions=True)
+  return None
 
 
 async def _enqueue_canceled_task_event(
