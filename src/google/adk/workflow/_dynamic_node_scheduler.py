@@ -849,15 +849,20 @@ async def run_node_internal(
       resume_inputs=resume_inputs,
   )
 
-  if (
-      use_as_output
-      and not isinstance(ctx.node, Workflow)
-      and child_ctx
-      and child_ctx.output is not None
-      and not child_ctx.error
-      and not child_ctx.interrupt_ids
-  ):
-    ctx._delegated_output = child_ctx.output
+  if use_as_output and not isinstance(ctx.node, Workflow) and child_ctx:
+    if (
+        child_ctx.output is not None
+        and not child_ctx.error
+        and not child_ctx.interrupt_ids
+    ):
+      ctx._delegated_output = child_ctx.output
+    elif child_ctx.error:
+      # A failed delegate produced no valid output, even if it yielded a
+      # partial value before failing. Void the delegation so a fallback
+      # output the caller emits after catching DynamicNodeFailError is
+      # persisted as its only output instead of being suppressed.
+      ctx._output_delegation_void = True
+      ctx._delegated_output = None
 
   transfer_to_agent = child_ctx.actions.transfer_to_agent if child_ctx else None
   if child_ctx and child_ctx.actions.skip_summarization:
