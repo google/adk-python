@@ -85,3 +85,4 @@ class ExtendedOAuth2(OAuth2):
   """OAuth2 scheme that incorporates auto-discovery for endpoints."""
 
   issuer_url: str | None = None  # Used for endpoint-discovery
+  resource_url: str | None = None  # Used for RFC 9728 resource discovery
