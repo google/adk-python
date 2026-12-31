@@ -34,6 +34,7 @@ from google.adk.agents.run_config import StreamingMode
 from google.adk.cli import cli_tools_click
 from google.adk.cli.deployers import DeployerFactory
 from google.adk.cli.utils import gcp_utils
+from google.adk.errors.not_found_error import NotFoundError
 from google.adk.evaluation.base_eval_service import EvaluateConfig
 from google.adk.evaluation.base_eval_service import InferenceConfig
 from google.adk.evaluation.eval_case import EvalCase
@@ -196,6 +197,37 @@ def test_resolve_eval_config_file_path_returns_none_for_multiple_eval_files(
   )
 
   assert resolved_path is None
+
+
+# cli eval
+@pytest.mark.unmute_click
+def test_cli_eval_fails_on_unknown_eval_case_id(tmp_path: Path) -> None:
+  """`adk eval` must not report success when a requested case did not run."""
+  agent_dir = tmp_path / "unknown_case_id_agent"
+  agent_dir.mkdir()
+  (agent_dir / "__init__.py").write_text("from . import agent\n")
+  (agent_dir / "agent.py").write_text(
+      "from google.adk.agents import LlmAgent\n"
+      "root_agent = LlmAgent(name='root', model='gemini-2.5-flash')\n"
+  )
+  eval_set_file = tmp_path / "set.evalset.json"
+  eval_set_file.write_text(
+      json.dumps({
+          "eval_set_id": "my_set",
+          "eval_cases": [{"eval_id": "smoke", "conversation": []}],
+      })
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      ["eval", str(agent_dir), f"{eval_set_file}:typo"],
+  )
+
+  assert result.exit_code == 1, (result.output, repr(result.exception))
+  assert isinstance(result.exception, NotFoundError)
+  assert result.exception.message == (
+      "Eval case ids not found in eval set my_set: ['typo']"
+  )
 
 
 # cli create

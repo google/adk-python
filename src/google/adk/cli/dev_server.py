@@ -1156,6 +1156,8 @@ class DevServer(ApiServer):
         raise HTTPException(
             status_code=400, detail=MISSING_EVAL_DEPENDENCIES_MESSAGE
         ) from e
+      except NotFoundError as nfe:
+        raise HTTPException(status_code=404, detail=str(nfe)) from nfe
 
       run_eval_results = []
       for eval_case_result in eval_case_results:
