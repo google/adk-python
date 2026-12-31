@@ -1393,12 +1393,7 @@ def test_execute_sql_no_default_auth(
                     "end": datetime.date(2023, 1, 31),
                 }
             }],
-            [{
-                "x": (
-                    "{'start': datetime.date(2023, 1, 1), 'end':"
-                    " datetime.date(2023, 1, 31)}"
-                )
-            }],
+            [{"x": {"start": "2023-01-01", "end": "2023-01-31"}}],
             id="RANGE",
         ),
         pytest.param(
@@ -1409,6 +1404,48 @@ def test_execute_sql_no_default_auth(
             [{"x": {"name": "Alice", "age": 30}}],
             [{"x": {"name": "Alice", "age": 30}}],
             id="STRUCT",
+        ),
+        pytest.param(
+            (
+                "SELECT STRUCT(DATE '2025-07-21' AS placed, CAST(19.99 AS"
+                " NUMERIC) AS total) as x"
+            ),
+            [{
+                "x": {
+                    "placed": datetime.date(2025, 7, 21),
+                    "total": decimal.Decimal("19.99"),
+                }
+            }],
+            [{"x": {"placed": "2025-07-21", "total": "19.99"}}],
+            id="STRUCT_WITH_DATE_AND_NUMERIC",
+        ),
+        pytest.param(
+            (
+                "SELECT [TIMESTAMP '2025-07-21 10:30:45-07:00'] AS x,"
+                " [DATETIME '2025-07-21 14:30:45'] AS y"
+            ),
+            [{
+                "x": [
+                    datetime.datetime(
+                        2025, 7, 21, 17, 30, 45, tzinfo=datetime.timezone.utc
+                    )
+                ],
+                "y": [datetime.datetime(2025, 7, 21, 14, 30, 45)],
+            }],
+            [{
+                "x": ["2025-07-21 17:30:45+00:00"],
+                "y": ["2025-07-21 14:30:45"],
+            }],
+            id="ARRAY_OF_TIMESTAMP_AND_DATETIME",
+        ),
+        pytest.param(
+            (
+                "SELECT [STRUCT('Alice' AS name, DATE '2025-07-21' AS"
+                " joined)] AS x"
+            ),
+            [{"x": [{"name": "Alice", "joined": datetime.date(2025, 7, 21)}]}],
+            [{"x": [{"name": "Alice", "joined": "2025-07-21"}]}],
+            id="ARRAY_OF_STRUCT_WITH_DATE",
         ),
         pytest.param(
             "SELECT TIME '10:30:45' as x",
@@ -1491,6 +1528,39 @@ def test_execute_sql_result_dtype_circular_reference(
   assert result == {
       "status": "SUCCESS",
       "rows": [{"x": str(circular_value)}],
+  }
+
+
+@mock.patch.dict(os.environ, {}, clear=True)
+@mock.patch.object(bigquery.Client, "query_and_wait", autospec=True)
+@mock.patch.object(bigquery.Client, "query", autospec=True)
+def test_execute_sql_result_dtype_nested_circular_reference(
+    mock_query, mock_query_and_wait
+):
+  """Test execute_sql converts only the circular part of a nested value."""
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
+  tool_settings = BigQueryToolConfig()
+  tool_context = mock.create_autospec(ToolContext, instance=True)
+  query_job = mock.create_autospec(bigquery.QueryJob)
+  query_job.statement_type = "SELECT"
+  mock_query.return_value = query_job
+  circular_value = {"when": datetime.date(2026, 1, 1)}
+  circular_value["self"] = circular_value
+  tuple_value = (datetime.date(2026, 1, 2), "a")
+  mock_query_and_wait.return_value = [{"x": circular_value, "y": tuple_value}]
+
+  result = query_tool.execute_sql(
+      "my_project", "SELECT 1", credentials, tool_settings, tool_context
+  )
+
+  assert result == {
+      "status": "SUCCESS",
+      "rows": [{
+          "x": {"when": "2026-01-01", "self": str(circular_value)},
+          "y": ["2026-01-02", "a"],
+      }],
   }
 
 

@@ -166,6 +166,43 @@ def _validate_subquery(
     }
 
 
+def _to_json_serializable(
+    val: Any, _ancestors: frozenset[int] = frozenset()
+) -> Any:
+  """Converts a BigQuery result value into a JSON serializable value.
+
+  Values that are already JSON serializable are returned as is. Nested
+  values, such as STRUCT (dict), ARRAY (list) and RANGE (dict) values, are
+  converted recursively, so that only the leaves that are not JSON
+  serializable (e.g. DATE, DATETIME, TIMESTAMP, NUMERIC) are converted to
+  strings.
+
+  Args:
+    val: The value of a column in a BigQuery result row.
+    _ancestors: The ids of the containers enclosing `val`, used to detect
+      circular references.
+
+  Returns:
+    A JSON serializable representation of the value.
+  """
+  try:
+    # if the json serialization of the value succeeds, use it as is
+    json.dumps(val)
+    return val
+  except TypeError:
+    # some (possibly nested) value is not JSON serializable, convert below
+    pass
+  except (ValueError, OverflowError):
+    # e.g. circular references
+    return str(val)
+  if isinstance(val, (dict, list, tuple)) and id(val) not in _ancestors:
+    ancestors = _ancestors | {id(val)}
+    if isinstance(val, dict):
+      return {k: _to_json_serializable(v, ancestors) for k, v in val.items()}
+    return [_to_json_serializable(v, ancestors) for v in val]
+  return str(val)
+
+
 def _execute_sql(
     project_id: str,
     query: str,
@@ -342,12 +379,7 @@ def _execute_sql(
     for row in row_iterator:
       row_values = {}
       for key, val in row.items():
-        try:
-          # if the json serialization of the value succeeds, use it as is
-          json.dumps(val)
-        except (TypeError, ValueError, OverflowError):
-          val = str(val)
-        row_values[key] = val
+        row_values[key] = _to_json_serializable(val)
       rows.append(row_values)
 
     result: dict[str, Any] = {"status": "SUCCESS", "rows": rows}
