@@ -387,3 +387,118 @@ class TestLlmAgentOutputSave:
     # Assert key exists and value is empty string
     assert "result" in event.actions.state_delta
     assert not event.actions.state_delta["result"]
+
+  def test_accumulate_streaming_output_preserves_text_on_empty_final_chunk(
+      self,
+  ):
+    """Empty final text must not overwrite text accumulated earlier in the turn."""
+    agent = LlmAgent(name="test_agent", output_key="answer")
+
+    # Earlier non-partial event carrying text alongside a function_call.
+    first_event = Event(
+        invocation_id="inv_1",
+        author="test_agent",
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(text="the answer"),
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id="call_1", name="do_work", args={}
+                    )
+                ),
+            ],
+        ),
+    )
+    agent._LlmAgent__maybe_save_output_to_state(first_event)
+    accumulator = agent._LlmAgent__maybe_accumulate_streaming_output(
+        first_event, ""
+    )
+    assert accumulator == "the answer"
+    assert first_event.actions.state_delta["answer"] == "the answer"
+
+    # Subsequent final response whose text part is an empty string.
+    empty_final_event = Event(
+        invocation_id="inv_1",
+        author="test_agent",
+        content=types.Content(role="model", parts=[types.Part(text="")]),
+    )
+    agent._LlmAgent__maybe_save_output_to_state(empty_final_event)
+    assert empty_final_event.actions.state_delta["answer"] == ""
+
+    accumulator = agent._LlmAgent__maybe_accumulate_streaming_output(
+        empty_final_event, accumulator
+    )
+    assert accumulator == "the answer"
+    assert "answer" not in empty_final_event.actions.state_delta
+
+  @pytest.mark.asyncio
+  async def test_sse_streaming_empty_final_text_preserves_output_key(self):
+    """End-to-end SSE streaming run keeps accumulated output_key on empty final text."""
+    from google.adk.agents.run_config import RunConfig, StreamingMode
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_request import LlmRequest
+    from google.adk.models.llm_response import LlmResponse
+    from google.adk.runners import InMemoryRunner
+
+    def ping() -> dict[str, str]:
+      return {"status": "ok"}
+
+    class _ScriptedStreamingLlm(BaseLlm):
+      turn: int = 0
+
+      async def generate_content_async(
+          self, llm_request: LlmRequest, stream: bool = False
+      ):
+        self.turn += 1
+        if self.turn == 1:
+          yield LlmResponse(
+              content=types.Content(
+                  role="model",
+                  parts=[types.Part(text="the answer")],
+              ),
+              partial=True,
+          )
+          yield LlmResponse(
+              content=types.Content(
+                  role="model",
+                  parts=[
+                      types.Part(text="the answer"),
+                      types.Part(
+                          function_call=types.FunctionCall(
+                              id="call_1", name="ping", args={}
+                          )
+                      ),
+                  ],
+              ),
+              partial=False,
+          )
+        else:
+          yield LlmResponse(
+              content=types.Content(role="model", parts=[types.Part(text="")]),
+              partial=False,
+          )
+
+    agent = LlmAgent(
+        name="stream_agent",
+        model=_ScriptedStreamingLlm(model="scripted"),
+        tools=[ping],
+        output_key="answer",
+    )
+    runner = InMemoryRunner(agent=agent, app_name="test_app")
+    session = await runner.session_service.create_session(
+        app_name="test_app", user_id="u1"
+    )
+    async for _ in runner.run_async(
+        user_id="u1",
+        session_id=session.id,
+        new_message=types.UserContent("go"),
+        run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+    ):
+      pass
+
+    updated = await runner.session_service.get_session(
+        app_name="test_app", user_id="u1", session_id=session.id
+    )
+    assert updated is not None
+    assert updated.state["answer"] == "the answer"
