@@ -1206,6 +1206,65 @@ def _prompt(invocation_id):
   )
 
 
+@pytest.mark.parametrize("error_seal", [False, True])
+def test_multi_branch_reply_occurs_once_per_ancestor(error_seal: bool) -> None:
+  """Two nested calls share one response event in the invocation log."""
+  left = _node_ev("wf@1/left@1/ask@1", "inv", interrupt_ids=["a"])
+  right = _node_ev("wf@1/right@1/ask@1", "inv", interrupt_ids=["b"])
+  reply = Event(
+      author="node" if error_seal else "user",
+      invocation_id="inv",
+      error_code="INVOCATION_ABORTED" if error_seal else None,
+      content=types.Content(
+          role="user",
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      name="adk_request_input",
+                      id=call_id,
+                      response={"error": "aborted"} if error_seal else {"r": 1},
+                  )
+              )
+              for call_id in ("a", "b")
+          ],
+      ),
+  )
+  events = [left, right]
+  ctx = _ctx_over(events, "inv")
+  mgr = ReplayManager()
+  mgr.get_events_for_rehydration(ctx, "wf@1/left@1")
+  events.append(reply)
+
+  for manager in (mgr, ReplayManager()):
+    assert manager.get_events_for_rehydration(ctx, "wf@1/left@1") == events
+    assert manager.get_events_for_rehydration(ctx, "wf@1/left@1/ask@1") == [
+        left,
+        reply,
+    ]
+    assert manager.get_events_for_rehydration(ctx, "wf@1/right@1/ask@1") == [
+        right,
+        reply,
+    ]
+
+
+def test_direct_and_branch_routes_share_ancestors_only_within_one_event():
+  direct = _node_ev("wf@1/ask@1", "inv", interrupt_ids=["a"])
+  nested = _node_ev("wf@1/right@1/ask@1", "inv", interrupt_ids=["b"])
+  first = _user_reply("a", "inv", branch="wf@1.right@b")
+  second = first.model_copy(deep=True)
+  events = [direct, nested, first, second]
+  ctx = _ctx_over(events, "inv")
+  mgr = ReplayManager()
+
+  replay = mgr.get_events_for_rehydration(ctx, "wf@1/ask@1")
+  assert [id(e) for e in replay] == [id(e) for e in events]
+  assert mgr.get_events_for_rehydration(ctx, "wf@1/right@1/ask@1") == [
+      nested,
+      first,
+      second,
+  ]
+
+
 def _multi_invocation_history():
   """Interleaved invocations with nested paths, replies, branches and a rewind."""
   return [

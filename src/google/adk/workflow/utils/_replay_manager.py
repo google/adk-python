@@ -151,14 +151,14 @@ class ReplayManager:
     for event in events:
       if event.author == "user":
         if self._in_scope(event):
-          self._index_user_event(event, self._fc_to_parent)
+          self._index_response_event(event)
         continue
 
       path = (event.node_info.path if event.node_info else None) or ""
       if not path:
         if event.error_code is not None and self._in_scope(event):
           # Routes pathless error seals to the owning interrupt's parent.
-          self._index_event_by_response_ids(event, self._fc_to_parent)
+          self._index_response_event(event)
         continue
 
       parent_path = parent_node_path(path)
@@ -170,46 +170,34 @@ class ReplayManager:
       for fid in extract_event_interrupt_ids(event):
         self._fc_to_parent[fid] = parent_path
 
-  def _index_event_by_response_ids(
-      self, event: Event, fc_to_parent: dict[str, str]
-  ) -> set[str]:
-    """Indexes ``event`` under parents owning its FunctionResponse IDs."""
-    added_parents: set[str] = set()
-    if not event.content or not event.content.parts:
-      return added_parents
-    for part in event.content.parts:
-      fr = part.function_response
-      if fr and fr.id and fr.id in fc_to_parent:
-        parent = fc_to_parent[fr.id]
-        if parent not in added_parents:
-          self._add_event_to_index(parent, event)
-          added_parents.add(parent)
-    return added_parents
-
-  def _index_user_event(
-      self, event: Event, fc_to_parent: dict[str, str]
-  ) -> None:
-    """Routes user response events to parent path based on function call IDs."""
+  def _index_response_event(self, event: Event) -> None:
+    """Routes a user reply or pathless error seal to its owning parents."""
     if not event.content or not event.content.parts:
       return
-    added_parents = self._index_event_by_response_ids(event, fc_to_parent)
-    matched = bool(added_parents)
+    parents: set[str] = set()
+    for part in event.content.parts:
+      fr = part.function_response
+      if fr and fr.id and fr.id in self._fc_to_parent:
+        parents.add(self._fc_to_parent[fr.id])
 
-    if event.branch:
-      # Match the branch's run ids exactly. A substring test on the raw branch
-      # string indexes the event under a parent whose function-call id merely
-      # happens to be contained in another id.
-      branch_run_ids = _BranchPath.from_string(event.branch).run_ids
-      for fid, parent in fc_to_parent.items():
-        if fid in branch_run_ids and parent not in added_parents:
-          self._add_event_to_index(parent, event)
-          added_parents.add(parent)
-          matched = True
+    if event.author == "user":
+      if event.branch:
+        # Match whole run ids so one call id cannot match part of another.
+        branch_run_ids = _BranchPath.from_string(event.branch).run_ids
+        parents.update(
+            parent
+            for fid, parent in self._fc_to_parent.items()
+            if fid in branch_run_ids
+        )
+      if not parents:
+        # A general user prompt belongs at the root.
+        parents.add("")
 
-    if not matched:
-      # General user prompt event: add to root ("")
-      self._events_by_parent.setdefault("", []).append(event)
-      self._transitive_events_by_parent.setdefault("", []).append(event)
+    # A single reply can answer calls in several nested branches. Each direct
+    # owner needs it, but their common ancestors must see it only once.
+    visited: set[str] = set()
+    for parent in parents:
+      self._add_event_to_index(parent, event, visited=visited)
 
   def get_events_for_rehydration(
       self, ctx: Context, node_path: str
@@ -262,18 +250,20 @@ class ReplayManager:
       return None
     return self._ensure_index(ctx)
 
-  def _add_event_to_index(self, parent_path: str, event: Event) -> None:
-    """Indexes an event under its direct parent and all ancestor paths up to root."""
+  def _add_event_to_index(
+      self, parent_path: str, event: Event, *, visited: set[str] | None = None
+  ) -> None:
+    """Indexes an event under its direct parent and all ancestors up to root."""
     self._events_by_parent.setdefault(parent_path, []).append(event)
 
-    # Propagate event up through all ancestor paths so parent and grandparent nodes
-    # can query all sub-tree events in O(1) via _transitive_events_by_parent.
     curr = parent_path
-    while curr:
+    while visited is None or curr not in visited:
       self._transitive_events_by_parent.setdefault(curr, []).append(event)
+      if visited is not None:
+        visited.add(curr)
+      if not curr:
+        break
       curr = parent_node_path(curr)
-
-    self._transitive_events_by_parent.setdefault("", []).append(event)
 
   def _scan_sequence(
       self,
