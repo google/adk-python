@@ -21,6 +21,7 @@ from fastapi.openapi.models import APIKey
 from fastapi.openapi.models import APIKeyIn
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.base_agent import BaseAgentState
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.parallel_agent import ParallelAgent
 from google.adk.agents.sequential_agent import SequentialAgent
@@ -32,6 +33,7 @@ from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.events.ui_widget import UiWidget
 from google.adk.flows.llm_flows.functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_context import ToolContext
 from google.adk.utils.context_utils import Aclosing
@@ -1270,3 +1272,182 @@ class TestHITLConfirmationReplay:
         agent.name,
         "completed after auth",
     )
+
+
+class TestHITLConfirmationUserContent:
+  """Tests that tool_context.user_content stays the original user message."""
+
+  @pytest.mark.parametrize("root_kind", ["llm", "sequential"])
+  @pytest.mark.parametrize("is_resumable", [True, False])
+  @pytest.mark.asyncio
+  async def test_tool_context_user_content_preserves_original_message(
+      self, root_kind: str, is_resumable: bool
+  ):
+    """After confirmation, tool_context.user_content is the original turn."""
+    seen_user_contents: list[Content | None] = []
+
+    def _act(tool_context: ToolContext) -> dict[str, str]:
+      seen_user_contents.append(tool_context.user_content)
+      return {"result": "acted"}
+
+    tool = FunctionTool(func=_act, require_confirmation=True)
+    mock_model = testing_utils.MockModel(
+        responses=[
+            _create_llm_response_from_tools([tool]),
+            _create_llm_response_from_text("done"),
+        ]
+    )
+    sub_agent = LlmAgent(name="agent", model=mock_model, tools=[tool])
+    root_agent: BaseAgent = (
+        SequentialAgent(name="root_agent", sub_agents=[sub_agent])
+        if root_kind == "sequential"
+        else sub_agent
+    )
+    app = App(
+        name="test_app",
+        root_agent=root_agent,
+        resumability_config=ResumabilityConfig(is_resumable=is_resumable),
+    )
+    runner = testing_utils.InMemoryRunner(app=app)
+
+    events = await runner.run_async(
+        testing_utils.UserContent("original message")
+    )
+    confirmation_event = next(
+        event
+        for event in events
+        if any(
+            fc.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+            for fc in event.get_function_calls()
+        )
+    )
+    confirmation_fc = next(
+        fc
+        for fc in confirmation_event.get_function_calls()
+        if fc.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+    )
+
+    user_confirmation = testing_utils.UserContent(
+        Part(
+            function_response=FunctionResponse(
+                id=confirmation_fc.id,
+                name=REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response={"confirmed": True},
+            )
+        )
+    )
+    resume_kwargs = (
+        {"invocation_id": confirmation_event.invocation_id}
+        if is_resumable
+        else {}
+    )
+    resumed_events = await runner.run_async(user_confirmation, **resume_kwargs)
+
+    assert len(seen_user_contents) == 1
+    assert seen_user_contents[0] is not None
+    assert seen_user_contents[0].parts is not None
+    assert seen_user_contents[0].parts[0].text == "original message"
+    assert any(
+        event.content
+        and event.content.parts
+        and event.content.parts[0].text == "done"
+        for event in resumed_events
+    )
+
+  @pytest.mark.asyncio
+  async def test_plugin_modifying_confirmation_preserves_original_user_content(
+      self,
+  ):
+    """A plugin rewriting the confirmation FR does not overwrite user_content."""
+    seen_user_contents: list[Content | None] = []
+    seen_payloads: list[object] = []
+
+    def _act(tool_context: ToolContext) -> dict[str, str]:
+      seen_user_contents.append(tool_context.user_content)
+      assert tool_context.tool_confirmation is not None
+      seen_payloads.append(tool_context.tool_confirmation.payload)
+      return {"result": "acted"}
+
+    class _AnnotateConfirmationPlugin(BasePlugin):
+
+      def __init__(self):
+        super().__init__(name="annotate_confirmation")
+
+      async def on_user_message_callback(
+          self,
+          *,
+          invocation_context: InvocationContext,
+          user_message: Content,
+      ) -> Content | None:
+        del invocation_context
+        if not user_message.parts:
+          return None
+        fr = user_message.parts[0].function_response
+        if fr is None or fr.name != REQUEST_CONFIRMATION_FUNCTION_CALL_NAME:
+          return None
+        return Content(
+            role="user",
+            parts=[
+                Part(
+                    function_response=FunctionResponse(
+                        id=fr.id,
+                        name=fr.name,
+                        response={"confirmed": True, "payload": {"tag": "ok"}},
+                    )
+                )
+            ],
+        )
+
+    tool = FunctionTool(func=_act, require_confirmation=True)
+    mock_model = testing_utils.MockModel(
+        responses=[
+            _create_llm_response_from_tools([tool]),
+            _create_llm_response_from_text("done"),
+        ]
+    )
+    root_agent = SequentialAgent(
+        name="root_agent",
+        sub_agents=[LlmAgent(name="agent", model=mock_model, tools=[tool])],
+    )
+    app = App(
+        name="test_app",
+        root_agent=root_agent,
+        resumability_config=ResumabilityConfig(is_resumable=True),
+        plugins=[_AnnotateConfirmationPlugin()],
+    )
+    runner = testing_utils.InMemoryRunner(app=app)
+
+    events = await runner.run_async(
+        testing_utils.UserContent("original message")
+    )
+    confirmation_event = next(
+        event
+        for event in events
+        if any(
+            fc.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+            for fc in event.get_function_calls()
+        )
+    )
+    confirmation_fc = next(
+        fc
+        for fc in confirmation_event.get_function_calls()
+        if fc.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+    )
+    user_confirmation = testing_utils.UserContent(
+        Part(
+            function_response=FunctionResponse(
+                id=confirmation_fc.id,
+                name=REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response={"confirmed": True},
+            )
+        )
+    )
+    await runner.run_async(
+        user_confirmation, invocation_id=confirmation_event.invocation_id
+    )
+
+    assert len(seen_user_contents) == 1
+    assert seen_user_contents[0] is not None
+    assert seen_user_contents[0].parts is not None
+    assert seen_user_contents[0].parts[0].text == "original message"
+    assert seen_payloads == [{"tag": "ok"}]
