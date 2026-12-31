@@ -10745,3 +10745,84 @@ async def _capture_remote_a2a_request(
     await testing_utils.InMemoryRunner(agent).run_async("hello")
   assert len(captured) == 1
   return captured[0]
+
+
+@pytest.mark.asyncio
+async def test_stream_serializes_a2a_request_metadata_once_with_isolated_copies():
+  """Streaming N events serializes the invariant request once and isolates copies."""
+  from a2a.types import Message as A2AMessage
+
+  agent_card = _compat.build_agent_card(
+      name="stream_agent",
+      description="streams multiple messages",
+      version="0.0.1",
+      url="http://localhost:8000",
+      protocol_binding=_compat.TP_JSONRPC,
+      capabilities={"streaming": True, "push_notifications": False},
+  )
+  remote = RemoteA2aAgent(name="stream_remote", agent_card=agent_card)
+
+  streamed_messages = [
+      A2AMessage(
+          message_id=f"m-{i}",
+          role=_compat.ROLE_AGENT,
+          parts=[_compat.make_text_part(f"chunk-{i}")],
+      )
+      for i in range(4)
+  ]
+
+  async def fake_send_message(*args, **kwargs):
+    for msg in streamed_messages:
+      yield msg
+
+  mock_client = Mock()
+  mock_ctx = Mock()
+  mock_ctx.invocation_id = "inv-1"
+  mock_ctx.branch = None
+  mock_ctx.isolation_scope = None
+  mock_ctx.session = Mock()
+  mock_ctx.session.id = "sess-1"
+  mock_ctx.session.events = []
+  mock_ctx.session.state = {}
+  mock_ctx.user_content = genai_types.Content(
+      role="user", parts=[genai_types.Part(text="hello")]
+  )
+
+  real_a2a_to_dict = _compat.a2a_to_dict
+  request_calls = 0
+
+  def counting_a2a_to_dict(obj):
+    nonlocal request_calls
+    if isinstance(obj, A2AMessage) and obj.role == _compat.ROLE_USER:
+      request_calls += 1
+    return real_a2a_to_dict(obj)
+
+  with (
+      patch.object(
+          remote, "_ensure_resolved", new=AsyncMock(return_value=mock_client)
+      ),
+      patch.object(
+          remote,
+          "_create_a2a_request_for_user_function_response",
+          return_value=None,
+      ),
+      patch.object(
+          remote,
+          "_build_message_parts_for_request",
+          return_value=([_compat.make_text_part("hello")], "ctx-1"),
+      ),
+      patch.object(_compat, "make_stream_normalizer", return_value=lambda x: x),
+      patch.object(_compat, "send_message", side_effect=fake_send_message),
+      patch.object(_compat, "a2a_to_dict", side_effect=counting_a2a_to_dict),
+  ):
+    events = [ev async for ev in remote._run_async_impl(mock_ctx)]
+
+  assert len(events) == 4
+  assert request_calls == 1
+  req_key = A2A_METADATA_PREFIX + "request"
+  first = events[0].custom_metadata[req_key]
+  second = events[1].custom_metadata[req_key]
+  assert first == second
+  assert first is not second
+  first["mutated"] = True
+  assert "mutated" not in second
