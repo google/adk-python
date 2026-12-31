@@ -31,6 +31,7 @@ from google.adk.events.event import Event
 from google.adk.sessions.state import State
 from google.adk.sessions.state import StateSchemaError
 from google.adk.workflow import FunctionNode
+from google.adk.workflow import node
 from google.adk.workflow import START
 from google.adk.workflow._workflow import Workflow
 from pydantic import BaseModel
@@ -304,6 +305,21 @@ def test_startup_skips_ctx_and_node_input() -> None:
       edges=[(START, node_with_framework_params)],
       state_schema=_PipelineSchema,
   )
+
+
+def test_startup_skips_parameters_bound_from_node_input() -> None:
+  @node(parameter_binding='node_input')
+  def add(x: int, y: int, ctx: Context) -> int:
+    return x + y
+
+  Workflow(name='wf', edges=[(START, add)], state_schema=_PipelineSchema)
+
+
+def test_startup_skips_injected_context_and_variadic_parameters() -> None:
+  def read(context: Context, counter: int, *args, **kwargs) -> int:
+    return counter
+
+  Workflow(name='wf', edges=[(START, read)], state_schema=_PipelineSchema)
 
 
 def test_startup_no_validation_when_schema_none() -> None:
