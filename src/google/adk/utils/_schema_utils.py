@@ -928,8 +928,8 @@ def preprocess_args(
   signature expects a BaseModel subclass, an Optional or list of one, raw
   values to the member where it expects an Enum, Optional[Enum] or
   list[Enum], ISO 8601 strings to the value where it expects a datetime, date,
-  time or timedelta, and integral floats to int where it expects int or
-  list[int].
+  time or timedelta, integral floats to int where it expects int or list[int],
+  and lists to a set where it expects a set or frozenset.
 
   Args:
     args: The incoming argument dictionary to preprocess.
@@ -939,7 +939,7 @@ def preprocess_args(
 
   Returns:
     A copy of args with applicable values converted to Pydantic model
-    instances, Enum members, dates and times, or ints.
+    instances, Enum members, dates and times, ints or sets.
   """
   converted_args = args.copy()
   if signature is None:
@@ -1069,6 +1069,25 @@ def preprocess_args(
                 non_integral_items,
             )
           converted_args[param_name] = coerced_items
+          continue
+
+        # JSON has no set, so a set parameter is declared as an array and the
+        # model sends a list back.
+        if (get_origin(target_type) or target_type) in (
+            set,
+            frozenset,
+        ) and isinstance(args[param_name], list):
+          try:
+            converted_args[param_name] = TypeAdapter(
+                target_type
+            ).validate_python(args[param_name])
+          except Exception as e:
+            logger.warning(
+                "Failed to convert argument '%s' to %s: %s",
+                param_name,
+                target_type,
+                e,
+            )
           continue
 
         # The declaration lists an enum's values, so each element of a

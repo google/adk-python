@@ -1915,6 +1915,101 @@ async def test_run_async_leaves_untyped_list_param_alone(mock_tool_context):
   assert result == {"types": ["float"]}
 
 
+@pytest.mark.parametrize(
+    "annotation, value, expected",
+    [
+        (set[str], ["a", "b", "a"], {"a", "b"}),
+        (frozenset[str], ["a", "b", "a"], frozenset({"a", "b"})),
+        (set, ["a", 1], {"a", 1}),
+        (Optional[set[str]], ["a"], {"a"}),
+        (set[str] | None, None, None),
+        (set[str], [], set()),
+        (set[_Color], ["red", "green"], {_Color.RED, _Color.GREEN}),
+    ],
+    ids=[
+        "set",
+        "frozenset",
+        "bare_set",
+        "optional_set",
+        "none",
+        "empty",
+        "set_enum",
+    ],
+)
+async def test_run_async_converts_array_to_declared_set(
+    mock_tool_context, caplog, annotation, value, expected
+):
+  """JSON has no set, so the model sends an array for a set parameter."""
+
+  async def tool_with_set(items):
+    return {"items": items}
+
+  tool_with_set.__annotations__["items"] = annotation
+  tool = FunctionTool(tool_with_set)
+
+  with caplog.at_level(logging.WARNING, logger="google_adk"):
+    result = await tool.run_async(
+        args={"items": value}, tool_context=mock_tool_context
+    )
+
+  assert result == {"items": expected}
+  assert type(result["items"]) is type(expected)
+  assert "Failed to convert" not in caplog.text
+
+
+async def test_run_async_converts_integral_floats_in_set_int_param(
+    mock_tool_context,
+):
+  """A proto Struct round-trip can turn each element into a float."""
+
+  async def tool_with_set_int(ids: set[int]):
+    return {"ids": sorted(repr(i) for i in ids)}
+
+  tool = FunctionTool(tool_with_set_int)
+
+  result = await tool.run_async(
+      args={"ids": [1.0, 2]}, tool_context=mock_tool_context
+  )
+
+  assert result == {"ids": ["1", "2"]}
+
+
+async def test_run_async_passes_through_invalid_items_for_set_param(
+    mock_tool_context, caplog
+):
+  """Rejecting bad items stays the job of FUNCTION_TOOL_ARG_VALIDATION."""
+
+  async def tool_with_set_enum(colors: set[_Color]):
+    return {"got": colors}
+
+  tool = FunctionTool(tool_with_set_enum)
+
+  with caplog.at_level(logging.WARNING, logger="google_adk"):
+    result = await tool.run_async(
+        args={"colors": ["red", "purple"]}, tool_context=mock_tool_context
+    )
+
+  assert result == {"got": ["red", "purple"]}
+  assert "Failed to convert argument 'colors'" in caplog.text
+
+
+async def test_run_async_leaves_non_list_arg_for_set_param_alone(
+    mock_tool_context,
+):
+  """A string is not split into a set of its characters."""
+
+  async def tool_with_set(tags: set[str]):
+    return {"got": tags}
+
+  tool = FunctionTool(tool_with_set)
+
+  result = await tool.run_async(
+      args={"tags": "red"}, tool_context=mock_tool_context
+  )
+
+  assert result == {"got": "red"}
+
+
 class _Action(Enum):
   READ = "read"
   DELETE = "delete"
@@ -2007,6 +2102,32 @@ async def test_require_confirmation_callable_receives_raw_enum_values(
     assert all(isinstance(a, _Action) for a in result["action"])
   else:
     assert isinstance(result["action"], type(expected_action))
+
+
+async def test_require_confirmation_callable_receives_raw_set_enum_values():
+  """The callable gets a set of the values the model sent, not of members."""
+  seen = []
+
+  def needs_confirmation(actions: set[_Action]):
+    seen.append(actions)
+    return "delete" in actions
+
+  def tool_with_set_enum(actions: set[_Action]):
+    return {"actions": actions}
+
+  tool = FunctionTool(
+      tool_with_set_enum, require_confirmation=needs_confirmation
+  )
+  tool_context = _confirmation_tool_context()
+
+  result = await tool.run_async(
+      args={"actions": ["read", "delete"]}, tool_context=tool_context
+  )
+
+  assert result == {
+      "error": "This tool call requires confirmation, please approve or reject."
+  }
+  assert seen == [{"read", "delete"}]
 
 
 @pytest.mark.asyncio
