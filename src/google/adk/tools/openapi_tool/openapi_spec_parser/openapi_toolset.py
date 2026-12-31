@@ -250,7 +250,10 @@ class OpenAPIToolset(BaseToolset):
 
   def get_tool(self, tool_name: str) -> RestApiTool | None:
     """Get a tool by name."""
-    matching_tool = filter(lambda t: t.name == tool_name, self._tools)
+    matching_tool = filter(
+        lambda t: t.name == tool_name and self._is_tool_selected(t, None),
+        self._tools,
+    )
     return next(matching_tool, None)
 
   def _load_spec(
