@@ -80,6 +80,37 @@ async def test_built_in_planner_apply_thinking_config_called():
 
 
 @pytest.mark.asyncio
+async def test_built_in_planner_thinking_config_provider_called_via_processor():
+  """Test that _NlPlanningRequestProcessor calls apply_thinking_config_async."""
+  observed_models: list[str | None] = []
+
+  def provider(
+      ctx: ReadonlyContext, req: LlmRequest
+  ) -> types.ThinkingConfig | None:
+    del ctx
+    observed_models.append(req.model)
+    return types.ThinkingConfig(thinking_budget=512)
+
+  planner = BuiltInPlanner(
+      thinking_config=types.ThinkingConfig(),
+      thinking_config_provider=provider,
+  )
+  agent = Agent(name='test_agent', planner=planner)
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent, user_content='test message'
+  )
+  llm_request = LlmRequest(model='gemini-2.5-pro')
+
+  async for _ in request_processor.run_async(invocation_context, llm_request):
+    pass
+
+  assert observed_models == ['gemini-2.5-pro']
+  assert llm_request.config.thinking_config == types.ThinkingConfig(
+      thinking_budget=512
+  )
+
+
+@pytest.mark.asyncio
 async def test_plan_react_planner_instruction_appended():
   """Test that PlanReActPlanner appends planning instruction."""
   planner = PlanReActPlanner()

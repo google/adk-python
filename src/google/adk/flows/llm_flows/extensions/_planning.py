@@ -53,7 +53,9 @@ class _NlPlanningRequestProcessor(BaseLlmRequestProcessor):
       return
 
     if isinstance(planner, BuiltInPlanner):
-      planner.apply_thinking_config(llm_request)
+      await planner.apply_thinking_config_async(
+          ReadonlyContext(invocation_context), llm_request
+      )
     else:
       if planning_instruction := planner.build_planning_instruction(
           ReadonlyContext(invocation_context), llm_request
