@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import subprocess
 import tempfile
 from typing import TYPE_CHECKING
 
@@ -43,6 +44,8 @@ _TERMINATE_GRACE_SECONDS = 5
 
 _READ_CHUNK_SIZE = 64 * 1024
 
+_IS_WINDOWS = os.name == 'nt'
+
 
 def _signal_group(group: int, sig: int) -> None:
   """Signals every process left in a group, tolerating an empty one."""
@@ -52,6 +55,26 @@ def _signal_group(group: int, sig: int) -> None:
     os.killpg(group, sig)
   except OSError:
     logger.debug('Could not signal the command process group.')
+
+
+def _kill_windows_tree(pid: int) -> None:
+  """Kills a process and every descendant still linked to it, on Windows."""
+  try:
+    result = subprocess.run(
+        ['taskkill', '/PID', str(pid), '/T', '/F'],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=_TERMINATE_GRACE_SECONDS,
+        check=False,
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    logger.warning('Could not run taskkill for command %d.', pid)
+    return
+  if result.returncode:
+    logger.warning(
+        'taskkill exited with %d for command %d.', result.returncode, pid
+    )
 
 
 def _terminate(proc: asyncio.subprocess.Process) -> None:
@@ -142,7 +165,8 @@ class LocalEnvironment(BaseEnvironment):
         cwd=self._working_dir,
         env=proc_env,
         # Its own session, so a timeout can take down everything the command
-        # started and nothing else. Ignored on Windows, as `os.killpg` is.
+        # started and nothing else. Ignored on Windows, which kills the process
+        # tree instead.
         start_new_session=True,
     )
 
@@ -181,6 +205,13 @@ class LocalEnvironment(BaseEnvironment):
     # itself on the platforms that have no group to signal.
     group = proc.pid
 
+    if _IS_WINDOWS:
+      # The command is only the `cmd.exe` that runs it, so killing that alone
+      # leaves the real work running. This has to come first: once `cmd.exe` is
+      # gone, nothing links its children to it. In a thread, so a second
+      # cancellation cannot interrupt it halfway.
+      await asyncio.to_thread(_kill_windows_tree, proc.pid)
+
     # SIGTERM first, so the command and its children get a chance to exit
     # cleanly before anything is killed outright.
     _signal_group(group, signal.SIGTERM)
@@ -191,7 +222,8 @@ class LocalEnvironment(BaseEnvironment):
       # Escalate unconditionally: the command exiting says nothing about a
       # child of it that is ignoring SIGTERM, and such a child holds the
       # output pipes open besides.
-      _signal_group(group, signal.SIGKILL)
+      # Windows has no SIGKILL, and no group for `_signal_group` to signal.
+      _signal_group(group, getattr(signal, 'SIGKILL', signal.SIGTERM))
       _kill(proc)
       done, _ = await asyncio.wait([drain], timeout=_TERMINATE_GRACE_SECONDS)
 
