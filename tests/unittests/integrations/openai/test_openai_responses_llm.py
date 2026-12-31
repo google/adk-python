@@ -579,6 +579,63 @@ def test_content_mapping_sanitizes_function_call_ids_per_request():
   assert items[3]['call_id'] == 'call_adk_fallback_2'
 
 
+def test_idless_responses_match_calls_by_name_then_order():
+  """Parallel calls can return out of order across different tools."""
+  calls = types.Content(
+      role='model',
+      parts=[
+          types.Part.from_function_call(name='lookup', args={'n': 1}),
+          types.Part.from_function_call(name='weather', args={}),
+          types.Part.from_function_call(name='lookup', args={'n': 2}),
+      ],
+  )
+  results = types.Content(
+      role='tool',
+      parts=[
+          types.Part.from_function_response(name=name, response={'result': n})
+          for n, name in enumerate(['weather', 'lookup', 'lookup'])
+      ],
+  )
+
+  items = OpenAIResponsesLlm()._get_response_input(
+      LlmRequest(contents=[calls, results])
+  )
+
+  ids = [item['call_id'] for item in items]
+  assert len(set(ids[:3])) == 3
+  assert ids[3:] == [ids[1], ids[0], ids[2]]
+
+
+def test_idless_calls_respect_explicit_ids_and_request_boundaries():
+  """An explicit pair must not consume an ID-less call's fallback."""
+  llm = OpenAIResponsesLlm()
+  call = types.Part.from_function_call(name='lookup', args={})
+  result = types.Part.from_function_response(name='lookup', response={})
+  explicit_id = 'call_adk_fallback_0'
+  explicit_call = types.Part.from_function_call(name='lookup', args={})
+  explicit_call.function_call.id = explicit_id
+  explicit_result = types.Part.from_function_response(
+      name='lookup', response={}
+  )
+  explicit_result.function_response.id = explicit_id
+  llm._get_response_input(
+      LlmRequest(contents=[types.Content(role='model', parts=[call])])
+  )
+
+  items = llm._get_response_input(
+      LlmRequest(
+          contents=[
+              types.Content(role='model', parts=[call, explicit_call]),
+              types.Content(role='tool', parts=[explicit_result, result]),
+          ]
+      )
+  )
+
+  assert items[0]['call_id'] != explicit_id
+  assert items[1]['call_id'] == items[2]['call_id'] == explicit_id
+  assert items[3]['call_id'] == items[0]['call_id']
+
+
 def _function_output(response: dict[str, object]) -> str:
   content = types.Content(
       role='tool',
