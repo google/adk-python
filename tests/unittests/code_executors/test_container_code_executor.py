@@ -1100,3 +1100,23 @@ def test_execute_code_serializes_concurrent_executions(mock_docker):
 
   assert len(results) == 2
   assert not overlapped.is_set()
+
+
+@mock.patch('google.adk.code_executors.container_code_executor.docker')
+def test_execute_code_handles_non_utf8_output(mock_docker):
+  """Non-UTF-8 stdout/stderr bytes use replacement chars instead of crashing."""
+  client = _mock_docker_client()
+  mock_docker.from_env.return_value = client
+  executor = ContainerCodeExecutor(image='test-image')
+  container = client.containers.run.return_value
+  container.exec_run.return_value = mock.MagicMock(
+      exit_code=0, output=(b'ok\xff\xfe', b'warn\x80')
+  )
+  executor._get_output_files = mock.MagicMock(return_value=[])
+  context = mock.MagicMock(spec=InvocationContext)
+
+  result = executor.execute_code(context, CodeExecutionInput(code='x = 1'))
+
+  assert result.stdout == 'ok\ufffd\ufffd'
+  assert result.stderr == 'warn\ufffd'
+  executor._get_output_files.assert_called_once()
