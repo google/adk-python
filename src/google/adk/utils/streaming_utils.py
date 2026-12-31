@@ -203,9 +203,11 @@ class StreamingResponseAggregator:
     self._current_text_thought_signature: bytes | None = None
     self._empty_text_part: types.Part | None = None
     self._finish_reason: types.FinishReason | None = None
+    self._finish_message: str | None = None
 
     # For streaming function call arguments
     self._active_function_call: _ActiveFunctionCall | None = None
+    self._has_implicitly_closed_function_call: bool = False
 
   def _flush_text_buffer_to_sequence(self) -> None:
     """Flush current text buffer to parts sequence.
@@ -417,6 +419,7 @@ class StreamingResponseAggregator:
           and self._active_function_call.name
           and fc.name != self._active_function_call.name
       ):
+        self._has_implicitly_closed_function_call = True
         self._flush_text_buffer_to_sequence()
         self._flush_function_call_to_sequence()
 
@@ -443,6 +446,8 @@ class StreamingResponseAggregator:
     else:
       # Non-streaming function call (standard format with args).
       # Flush any active streaming function call first.
+      if self._active_function_call is not None:
+        self._has_implicitly_closed_function_call = True
       self._flush_text_buffer_to_sequence()
       self._flush_function_call_to_sequence()
 
@@ -478,9 +483,13 @@ class StreamingResponseAggregator:
       self._url_context_metadata = llm_response.url_context_metadata
 
     # ========== Progressive SSE Streaming (new feature) ==========
-    # Save finish_reason for final aggregation
+    # Save finish_reason and finish_message for final aggregation so a trailing
+    # usage-only chunk does not erase them.
+    candidate = response.candidates[0] if response.candidates else None
     if llm_response.finish_reason:
       self._finish_reason = llm_response.finish_reason
+    if candidate and candidate.finish_message:
+      self._finish_message = candidate.finish_message
 
     if is_feature_enabled(FeatureName.PROGRESSIVE_SSE_STREAMING):
       # Accumulate parts while preserving their order
@@ -603,17 +612,63 @@ class StreamingResponseAggregator:
     if not finish_reason and candidate:
       finish_reason = candidate.finish_reason
 
+    finish_message = self._finish_message
+    if finish_message is None and candidate:
+      finish_message = candidate.finish_message
+
     error_code: str | None = None
     error_message = None
     if finish_reason and finish_reason != types.FinishReason.STOP:
       error_code = finish_reason
-      error_message = candidate.finish_message if candidate else None
+      error_message = finish_message
     elif not candidate and self._response.prompt_feedback:
       error_code = self._response.prompt_feedback.block_reason
       error_message = self._response.prompt_feedback.block_reason_message
 
     # ========== Progressive SSE Streaming (new feature) ==========
     if is_feature_enabled(FeatureName.PROGRESSIVE_SSE_STREAMING):
+      has_unclosed_streamed_call = (
+          self._active_function_call is not None
+          or self._has_implicitly_closed_function_call
+      )
+      if (
+          has_unclosed_streamed_call
+          and finish_reason != types.FinishReason.STOP
+      ):
+        self._current_text_buffer = []
+        self._current_text_is_thought = None
+        self._current_text_thought_signature = None
+        self._active_function_call = None
+        self._parts_sequence = []
+        if error_code is None:
+          if finish_reason is None:
+            finish_reason = types.FinishReason.MALFORMED_FUNCTION_CALL
+          error_code = finish_reason
+        if error_message is None:
+          if finish_reason == types.FinishReason.MAX_TOKENS:
+            error_message = (
+                'Streamed function call arguments were truncated before'
+                ' completion (`MAX_TOKENS`). Increase `max_output_tokens` and'
+                ' retry.'
+            )
+          else:
+            error_message = (
+                'Streamed function call arguments ended before receiving a'
+                ' completion signal.'
+            )
+        return LlmResponse(
+            content=None,
+            grounding_metadata=self._grounding_metadata,
+            citation_metadata=self._citation_metadata,
+            url_context_metadata=self._url_context_metadata,
+            error_code=error_code,
+            error_message=error_message,
+            usage_metadata=self._usage_metadata,
+            finish_reason=finish_reason,
+            partial=False,
+            model_version=self._response.model_version,
+        )
+
       self._flush_text_buffer_to_sequence()
       self._flush_function_call_to_sequence()
 
