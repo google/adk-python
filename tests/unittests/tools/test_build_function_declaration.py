@@ -34,6 +34,7 @@ from google.genai import types
 from pydantic import AfterValidator
 from pydantic import BaseModel
 from pydantic import ConfigDict
+from pydantic import create_model
 from pydantic import Field
 from pydantic import field_serializer
 from pydantic import field_validator
@@ -1919,3 +1920,115 @@ class TestBuildFunctionDeclarationFromSchemaDict:
     schema = decl.parameters.properties['count']
     assert schema.type == 'INTEGER'
     assert schema.any_of is None
+
+
+def _build_adapter_declaration(
+    adapter: str, schema: dict[str, Any]
+) -> types.FunctionDeclaration:
+  def tool_func(**kwargs):
+    return kwargs
+
+  util = _automatic_function_calling_util
+  if adapter == 'langchain':
+    return util.build_function_declaration_for_langchain(
+        False, 'tool', 'Run a tool.', tool_func, schema['properties']
+    )
+  return util.build_function_declaration_for_params_for_crewai(
+      False, 'tool', 'Run a tool.', tool_func, schema
+  )
+
+
+@pytest.mark.parametrize('adapter', ['langchain', 'crewai'])
+@pytest.mark.parametrize('name', ['prefixItems', 'unevaluatedItems'])
+@pytest.mark.parametrize('include_other', [False, True])
+def test_adapter_preserves_parameter_named_like_tuple_keyword(
+    adapter: str, name: str, include_other: bool
+):
+  fields = {'other': (str, ...)} if include_other else {}
+  fields[name] = (str, ...)
+  schema = create_model('Args', **fields).model_json_schema()
+
+  parameters = _build_adapter_declaration(adapter, schema).parameters
+
+  assert parameters is not None
+  assert set(parameters.properties) == set(fields)
+  assert set(parameters.required) == set(fields)
+  assert parameters.properties[name].type == 'STRING'
+
+
+def test_normalize_tuple_schema_preserves_nested_property_names():
+  schema = {
+      'type': 'object',
+      'properties': {
+          'outer': {
+              'type': 'object',
+              'properties': {
+                  'prefixItems': {
+                      'type': 'array',
+                      'prefixItems': [{'type': 'string'}],
+                      'unevaluatedItems': False,
+                  },
+                  'unevaluatedItems': {'type': 'integer'},
+              },
+          },
+      },
+  }
+
+  normalized = (
+      _function_parameter_parse_util._normalize_tuple_schema_for_genai_schema(
+          schema
+      )
+  )
+
+  assert normalized['properties']['outer']['properties'] == {
+      'prefixItems': {'type': 'array', 'items': {'type': 'string'}},
+      'unevaluatedItems': {'type': 'integer'},
+  }
+
+
+@pytest.mark.parametrize('adapter', ['langchain', 'crewai'])
+@pytest.mark.parametrize(
+    ('annotation', 'nested', 'item_types'),
+    [
+        (tuple[float, float], False, ['NUMBER']),
+        (tuple[str, int], False, ['STRING', 'INTEGER']),
+        (tuple[float, float] | None, False, ['NUMBER']),
+        (list[tuple[float, float]], True, ['NUMBER']),
+        (tuple[()], False, []),
+        (list[tuple[()]], True, []),
+    ],
+    ids=[
+        'fixed',
+        'heterogeneous',
+        'nullable',
+        'nested',
+        'empty',
+        'nested-empty',
+    ],
+)
+def test_adapter_declares_tuple_parameters(
+    adapter: str,
+    annotation: Any,
+    nested: bool,
+    item_types: list[str],
+):
+  """Adapters declare tuple arguments using supported array schemas."""
+  args_schema = create_model('TupleArgs', coordinates=(annotation, ...))
+  declaration = _build_adapter_declaration(
+      adapter, args_schema.model_json_schema()
+  )
+
+  parameter = declaration.parameters.properties['coordinates']
+  assert parameter.type == 'ARRAY'
+  tuple_schema = parameter.items if nested else parameter
+  assert tuple_schema.type == 'ARRAY'
+  expected_length = 2 if item_types else 0
+  assert tuple_schema.min_items == expected_length
+  assert tuple_schema.max_items == expected_length
+  if not item_types:
+    assert tuple_schema.items is None
+    return
+  if len(item_types) == 1:
+    assert tuple_schema.items.type == item_types[0]
+  else:
+    assert [item.type for item in tuple_schema.items.any_of] == item_types
