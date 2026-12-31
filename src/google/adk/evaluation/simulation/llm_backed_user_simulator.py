@@ -74,7 +74,7 @@ class LlmBackedUserSimulatorConfig(BaseUserSimulatorConfig):
       ),
       description=(
           "The configuration for the model. Its default thinking budget is"
-          " sent as thinking level MEDIUM to Gemini 4 and later models and"
+          " sent as thinking level MEDIUM to Gemini 3 and later models and"
           " unnumbered current Gemini names such as gemini-flash-latest."
       ),
   )

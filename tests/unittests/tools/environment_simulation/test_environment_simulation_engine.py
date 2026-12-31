@@ -1146,6 +1146,13 @@ def test_engine_reused_across_event_loops(mock_analyzer):
     ("simulation_model", "expected_thinking_config"),
     [
         (
+            LlmAgent.DEFAULT_MODEL,
+            genai_types.ThinkingConfig(
+                include_thoughts=False,
+                thinking_level=genai_types.ThinkingLevel.MEDIUM,
+            ),
+        ),
+        (
             "gemini-4-hydrogen",
             genai_types.ThinkingConfig(
                 include_thoughts=False,
@@ -1169,7 +1176,7 @@ def test_engine_reused_across_event_loops(mock_analyzer):
 async def test_default_thinking_config_follows_simulation_model(
     monkeypatch, simulation_model, expected_thinking_config
 ):
-  """Analysis and mock requests get level MEDIUM only on Gemini 4+."""
+  """Analysis and mock requests get level MEDIUM only on Gemini 3+."""
   mock_model = testing_utils.MockModel.create(
       responses=['{"stateful_parameters": []}'] * 2
   )

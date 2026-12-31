@@ -30,11 +30,15 @@ from google.adk.models.google_llm import Gemini
 from google.adk.models.lite_llm import LiteLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.registry import LLMRegistry
+from google.adk.optimization.gepa_root_agent_optimizer import GEPARootAgentOptimizerConfig
+from google.adk.optimization.gepa_root_agent_prompt_optimizer import GEPARootAgentPromptOptimizerConfig
+from google.adk.optimization.simple_prompt_optimizer import SimplePromptOptimizerConfig
 from google.adk.planners.built_in_planner import BuiltInPlanner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools import discovery_engine_search_tool
 from google.adk.tools.base_toolset import BaseToolset
 from google.adk.tools.enterprise_search_tool import EnterpriseWebSearchTool
+from google.adk.tools.environment_simulation.environment_simulation_config import EnvironmentSimulationConfig
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.google_search_tool import google_search
 from google.adk.tools.google_search_tool import GoogleSearchTool
@@ -79,6 +83,26 @@ def test_canonical_model_default_fallback(
     assert agent.canonical_model.model == expected_model_name
   finally:
     LlmAgent.set_default_model(original_default)
+
+
+@pytest.mark.parametrize(
+    'default_model',
+    [
+        EnvironmentSimulationConfig.model_fields['simulation_model'].default,
+        SimplePromptOptimizerConfig().optimizer_model,
+        GEPARootAgentPromptOptimizerConfig().optimizer_model,
+        GEPARootAgentOptimizerConfig().optimizer_model,
+    ],
+    ids=[
+        'environment_simulation',
+        'simple_prompt_optimizer',
+        'gepa_root_agent_prompt_optimizer',
+        'gepa_root_agent_optimizer',
+    ],
+)
+def test_feature_model_defaults_match_the_agent_default(default_model):
+  """No feature keeps defaulting to a model that the agent default left."""
+  assert default_model == LlmAgent.DEFAULT_MODEL
 
 
 def test_canonical_model_str():

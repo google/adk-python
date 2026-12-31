@@ -21,6 +21,7 @@ from collections.abc import AsyncGenerator
 import re
 from typing import Literal
 
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools.tool_args_matcher import _semantic_arg_matcher
@@ -246,14 +247,14 @@ def test_semantic_default_generate_content_config_requests_json():
 
 
 async def test_semantic_without_model_uses_default_model(judge_factory):
-  """Outside Environment Simulation, an unset model means gemini-2.5-flash."""
+  """Outside Environment Simulation, an unset model means the agent default."""
   judge = _FakeJudge('YES')
   requested_models = judge_factory(judge)
 
   await _match_one(SemanticArgMatcher(), 'a', 'b')
 
-  assert requested_models == ['gemini-2.5-flash']
-  assert judge.requests[0].model == 'gemini-2.5-flash'
+  assert requested_models == [LlmAgent.DEFAULT_MODEL]
+  assert judge.requests[0].model == LlmAgent.DEFAULT_MODEL
 
 
 class _HangingJudge:
@@ -413,6 +414,9 @@ def test_semantic_default_generate_content_config_is_deterministic():
 @pytest.mark.parametrize(
     'model',
     [
+        None,
+        'gemini-3.0-flash',
+        'gemini-3.5-flash',
         'gemini-4-hydrogen',
         'gemini-4-carbon',
         'gemini-4.0-pro',
@@ -424,10 +428,10 @@ def test_semantic_default_generate_content_config_is_deterministic():
         'gemini-pro-latest',
     ],
 )
-async def test_semantic_default_config_uses_thinking_level_on_gemini_4_and_later(
-    judge_factory, model: str
+async def test_semantic_default_config_uses_thinking_level_on_gemini_3_and_later(
+    judge_factory, model: str | None
 ):
-  """Gemini 4+ and unnumbered Gemini matchers default to ThinkingLevel.LOW."""
+  """Gemini 3+ and unnumbered Gemini matchers default to ThinkingLevel.LOW."""
   judge = _FakeJudge('YES')
   judge_factory(judge)
   matcher = SemanticArgMatcher(model=model)
@@ -445,18 +449,15 @@ async def test_semantic_default_config_uses_thinking_level_on_gemini_4_and_later
 @pytest.mark.parametrize(
     'model',
     [
-        None,
         'gemini-2.5-flash',
         'gemini-2.5-pro',
-        'gemini-3.0-flash',
-        'gemini-3.5-flash',
         'openai/gpt-4o',
     ],
 )
-async def test_semantic_default_config_keeps_thinking_budget_on_pre_4_and_other_models(
-    judge_factory, model: str | None
+async def test_semantic_default_config_keeps_thinking_budget_on_pre_3_and_other_models(
+    judge_factory, model: str
 ):
-  """Gemini 2.5, Gemini 3.x and non-Gemini models keep budget 512."""
+  """Gemini 2.5 and non-Gemini models keep budget 512."""
   judge = _FakeJudge('YES')
   judge_factory(judge)
   matcher = SemanticArgMatcher(model=model)

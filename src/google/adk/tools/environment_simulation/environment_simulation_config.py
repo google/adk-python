@@ -160,7 +160,7 @@ class EnvironmentSimulationConfig(BaseModel):
   )
   """A list of tool simulation configurations."""
 
-  simulation_model: str = Field(default="gemini-2.5-flash")
+  simulation_model: str = Field(default="gemini-3.5-flash")
   """The model to use for internal simulator LLM calls (tool analysis, mock responses)."""
 
   simulation_model_configuration: genai_types.GenerateContentConfig = Field(
@@ -173,7 +173,7 @@ class EnvironmentSimulationConfig(BaseModel):
   )
   """The configuration for the internal simulator LLM calls.
 
-  Its default thinking budget is sent as thinking level MEDIUM to Gemini 4 and
+  Its default thinking budget is sent as thinking level MEDIUM to Gemini 3 and
   later models and unnumbered current Gemini names such as gemini-flash-latest.
   """
 

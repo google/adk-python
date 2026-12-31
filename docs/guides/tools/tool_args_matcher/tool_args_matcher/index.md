@@ -212,9 +212,9 @@ The `semantic` matcher takes the following options:
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `model` | `str \| None` | Not set | The model that compares the values. When not set, Environment Simulation uses its `simulation_model`, and other callers use `gemini-2.5-flash`. |
+| `model` | `str \| None` | Not set | The model that compares the values. When not set, Environment Simulation uses its `simulation_model`, and other callers use `gemini-3.5-flash`. |
 | `criteria` | `str \| None` | Not set | What counts as a match, in plain language. When not set, the matcher accepts rephrasings, synonyms, and differences in case or word order that keep the meaning. |
-| `generate_content_config` | `GenerateContentConfig` | Temperature 0, JSON output, and low thinking (`LOW` thinking level on Gemini 4 and later or unnumbered current Gemini names such as `gemini-flash-latest`, and a 512-token thinking budget otherwise). | The content generation configuration for the model call. |
+| `generate_content_config` | `GenerateContentConfig` | Temperature 0, JSON output, and low thinking (`LOW` thinking level on Gemini 3 and later or unnumbered current Gemini names such as `gemini-flash-latest`, and a 512-token thinking budget otherwise). | The content generation configuration for the model call. |
 | `timeout_seconds` | `float \| None` | `60.0` | How long to wait for the model. A slower call raises `TimeoutError` and is not remembered. `None` waits indefinitely. |
 
 To customize how an argument is judged, set `criteria` and `model` on the
@@ -222,7 +222,7 @@ matcher. Setting `criteria` replaces the built-in equivalence rules when an
 argument has domain-specific rules, such as treating a city and its airport
 code as equivalent. Setting `model` pins the judge model for that argument,
 overriding both `EnvironmentSimulationConfig.simulation_model` and the default
-`gemini-2.5-flash` model. Both options can be passed in a config dictionary or
+`gemini-3.5-flash` model. Both options can be passed in a config dictionary or
 to `SemanticArgMatcher` directly in Python:
 
 ```python
@@ -276,7 +276,7 @@ injection = InjectionConfig.model_validate({
         "per_arg_matchers": {
             "query": {
                 "type": "semantic",
-                "model": "gemini-2.5-flash",
+                "model": "gemini-3.5-flash",
                 "criteria": (
                     "Accept queries that ask for the same employee group"
                     " and location, even when phrased differently."

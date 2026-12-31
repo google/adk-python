@@ -329,6 +329,13 @@ async def test_optimize_logs_warning_on_overlapping_ids(
     ("optimizer_model", "expected_thinking_config"),
     [
         (
+            Agent.DEFAULT_MODEL,
+            genai_types.ThinkingConfig(
+                include_thoughts=True,
+                thinking_level=genai_types.ThinkingLevel.HIGH,
+            ),
+        ),
+        (
             "gemini-4-hydrogen",
             genai_types.ThinkingConfig(
                 include_thoughts=True,
@@ -357,7 +364,7 @@ async def test_default_thinking_config_follows_optimizer_model(
     optimizer_model,
     expected_thinking_config,
 ):
-  """Reflection sends the default budget as level HIGH only to Gemini 4+."""
+  """Reflection sends the default budget as level HIGH only to Gemini 3+."""
   llm = mocker.MagicMock()
 
   async def generate_content_async(llm_request):
