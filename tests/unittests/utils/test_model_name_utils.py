@@ -409,6 +409,7 @@ class TestIsGemini3OrNewerLive:
 
   def test_is_gemini_3_or_newer_live_simple_name(self):
     """Test with simple model name format."""
+    assert _is_gemini_3_or_newer_live('gemini-3.8-live') is True
     assert _is_gemini_3_or_newer_live('gemini-3.1-flash-live') is True
     assert _is_gemini_3_or_newer_live('gemini-3.1-flash-live-preview') is True
     assert (

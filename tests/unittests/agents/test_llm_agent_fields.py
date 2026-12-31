@@ -245,6 +245,13 @@ def test_canonical_live_model_default_fallback():
     LlmAgent.set_default_live_model(original_default)
 
 
+def test_modelless_agent_resolves_replacement_live_default():
+  """A model-less agent resolves the replacement live default."""
+  agent = LlmAgent(name='test_agent')
+
+  assert agent.canonical_live_model.model == 'gemini-3.8-live'
+
+
 def test_canonical_live_model_str():
   agent = LlmAgent(name='test_agent', model='gemini-pro')
   assert agent.canonical_live_model.model == 'gemini-pro'
