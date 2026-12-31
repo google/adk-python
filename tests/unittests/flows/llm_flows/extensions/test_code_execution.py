@@ -16,6 +16,7 @@
 
 import ast
 import asyncio
+import base64
 import datetime
 import threading
 from typing import Any
@@ -375,6 +376,29 @@ def test_inline_file_preprocessing_only_mutates_user_content():
       request.contents[1].parts[0].text == '\nAvailable file: `data_2_1.csv`\n'
   )
   assert [file.name for file in files] == ['data_2_1.csv']
+
+
+@pytest.mark.parametrize('raw', [b'user', b'12345678'])
+def test_inline_file_preprocessing_preserves_base64_like_raw_bytes(raw):
+  """Inline files whose raw bytes look like base64 still round-trip."""
+  request = LlmRequest(
+      contents=[
+          types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      inline_data=types.Blob(mime_type='text/csv', data=raw)
+                  )
+              ],
+          )
+      ]
+  )
+
+  files = extract_and_replace_inline_files(CodeExecutorContext({}), request)
+
+  assert len(files) == 1
+  assert files[0].content == base64.b64encode(raw).decode()
+  assert base64.b64decode(files[0].content, validate=True) == raw
 
 
 @pytest.mark.asyncio
