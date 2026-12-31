@@ -29,12 +29,20 @@ from .agent_loader import is_single_agent_directory
 from .shared_value import SharedValue
 
 if TYPE_CHECKING:
+  from watchdog.events import DirCreatedEvent
+  from watchdog.events import DirDeletedEvent
   from watchdog.events import DirModifiedEvent
+  from watchdog.events import DirMovedEvent
+  from watchdog.events import FileCreatedEvent
+  from watchdog.events import FileDeletedEvent
   from watchdog.events import FileModifiedEvent
+  from watchdog.events import FileMovedEvent
 
   from .base_agent_loader import BaseAgentLoader
 
 logger = logging.getLogger("google_adk." + __name__)
+
+_AGENT_FILE_NAMES = frozenset({"agent.py", "root_agent.yaml"})
 
 
 @runtime_checkable
@@ -73,17 +81,31 @@ class AgentChangeEventHandler(FileSystemEventHandler):
 
   def on_modified(self, event: DirModifiedEvent | FileModifiedEvent) -> None:
     # The observer watches a str path, so watchdog reports str paths.
-    src_path = cast(str, event.src_path)
-    if not src_path.endswith((".py", ".yaml", ".yml")):
+    self._handle_change(cast(str, event.src_path))
+
+  def on_created(self, event: DirCreatedEvent | FileCreatedEvent) -> None:
+    self._handle_change(cast(str, event.src_path))
+
+  def on_deleted(self, event: DirDeletedEvent | FileDeletedEvent) -> None:
+    self._handle_change(cast(str, event.src_path))
+
+  def on_moved(self, event: DirMovedEvent | FileMovedEvent) -> None:
+    # Editors that save atomically write a temporary file and rename it over the
+    # original, so the agent file is only ever named as the destination.
+    self._handle_change(cast(str, event.src_path))
+    self._handle_change(cast(str, event.dest_path))
+
+  def _handle_change(self, path: str) -> None:
+    if not path.endswith((".py", ".yaml", ".yml")):
       return
-    logger.info("Change detected in agents directory: %s", src_path)
+    logger.info("Change detected in agents directory: %s", path)
     if self.agents_dir is None:
       if self.current_app_name_ref is not None:
         self._remove_agent_from_cache(self.current_app_name_ref.value)
         self.runners_to_clean.add(self.current_app_name_ref.value)
       return
 
-    file_path = Path(src_path).resolve()
+    file_path = Path(path).resolve()
     try:
       rel_path = file_path.relative_to(self.agents_dir)
     except ValueError:
@@ -93,9 +115,14 @@ class AgentChangeEventHandler(FileSystemEventHandler):
     if not rel_path.parent.parts:
       agent_names.append(rel_path.stem)
     else:
+      # Once its agent file is deleted or renamed, a folder no longer looks like
+      # an agent, but the agent loaded from it is still cached.
+      agent_file_dir = (
+          file_path.parent if file_path.name in _AGENT_FILE_NAMES else None
+      )
       curr = file_path.parent
       while curr != self.agents_dir and curr != curr.parent:
-        if is_single_agent_directory(curr):
+        if curr == agent_file_dir or is_single_agent_directory(curr):
           agent_names.append(".".join(curr.relative_to(self.agents_dir).parts))
         curr = curr.parent
 

@@ -20,7 +20,10 @@ from google.adk.cli.utils.agent_change_handler import AgentChangeEventHandler
 from google.adk.cli.utils.base_agent_loader import BaseAgentLoader
 from google.adk.cli.utils.shared_value import SharedValue
 import pytest
+from watchdog.events import FileCreatedEvent
+from watchdog.events import FileDeletedEvent
 from watchdog.events import FileModifiedEvent
+from watchdog.events import FileMovedEvent
 
 
 class TestAgentChangeEventHandler:
@@ -389,3 +392,91 @@ class TestAgentChangeEventHandler:
     handler.on_modified(event)
 
     assert handler.runners_to_clean == {"test_agent"}
+
+  def test_atomic_save_evicts_agent(
+      self, handler, mock_agent_loader, agents_dir
+  ):
+    """Renaming a temporary file over an agent file reloads the agent."""
+    agent_file = agents_dir / "test_agent" / "agent.py"
+
+    handler.dispatch(
+        FileMovedEvent(
+            src_path=str(agent_file) + ".tmp", dest_path=str(agent_file)
+        )
+    )
+
+    mock_agent_loader.remove_agent_from_cache.assert_called_once_with(
+        "test_agent"
+    )
+    assert handler.runners_to_clean == {"test_agent"}
+
+  def test_moving_module_between_agents_evicts_both(self, handler, agents_dir):
+    """A module moved to another agent changes the source and the destination."""
+    handler.dispatch(
+        FileMovedEvent(
+            src_path=str(agents_dir / "test_agent" / "tools.py"),
+            dest_path=str(agents_dir / "team" / "support" / "tools.py"),
+        )
+    )
+
+    assert handler.runners_to_clean == {"test_agent", "team.support", "team"}
+
+  @pytest.mark.parametrize("event_type", [FileCreatedEvent, FileDeletedEvent])
+  def test_adding_or_removing_module_evicts_agent(
+      self, handler, mock_agent_loader, agents_dir, event_type
+  ):
+    """Adding or removing a module next to an agent reloads the agent."""
+    handler.dispatch(
+        event_type(src_path=str(agents_dir / "test_agent" / "tools.py"))
+    )
+
+    mock_agent_loader.remove_agent_from_cache.assert_called_once_with(
+        "test_agent"
+    )
+    assert handler.runners_to_clean == {"test_agent"}
+
+  @pytest.mark.parametrize("has_package_parent", [True, False])
+  @pytest.mark.parametrize("file_name", ["agent.py", "root_agent.yaml"])
+  @pytest.mark.parametrize("renamed", [True, False])
+  def test_removing_nested_agent_file_evicts_agent(
+      self,
+      handler,
+      mock_agent_loader,
+      agents_dir,
+      has_package_parent,
+      file_name,
+      renamed,
+  ):
+    """An agent is evicted when its own file is renamed away or deleted."""
+    if has_package_parent:
+      (agents_dir / "team" / "__init__.py").write_text("")
+    agent_dir = agents_dir / "team" / "billing"
+    agent_dir.mkdir()
+    agent_file = agent_dir / file_name
+    agent_file.write_text("")
+    # The file is gone by the time watchdog reports it.
+    if renamed:
+      backup = agent_file.rename(agent_dir / f"{file_name}.bak")
+      event = FileMovedEvent(src_path=str(agent_file), dest_path=str(backup))
+    else:
+      agent_file.unlink()
+      event = FileDeletedEvent(src_path=str(agent_file))
+
+    handler.dispatch(event)
+
+    assert handler.runners_to_clean == {"team.billing", "team"}
+    mock_agent_loader.remove_agent_from_cache.assert_any_call("team.billing")
+
+  def test_moving_unsupported_file_ignores_event(
+      self, handler, mock_agent_loader, agents_dir
+  ):
+    """Moving a file that is not agent source does not trigger reload."""
+    handler.dispatch(
+        FileMovedEvent(
+            src_path=str(agents_dir / "test_agent" / "notes.md.tmp"),
+            dest_path=str(agents_dir / "test_agent" / "notes.md"),
+        )
+    )
+
+    mock_agent_loader.remove_agent_from_cache.assert_not_called()
+    assert not handler.runners_to_clean
