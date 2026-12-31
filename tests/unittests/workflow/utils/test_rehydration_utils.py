@@ -591,6 +591,52 @@ class TestScanNodeEvents:
           events, "/wf@1", invocation_id="test_id", group_by_direct_child=True
       )
 
+  def test_scan_peer_stamped_wf_auth_id_does_not_block_resume(self):
+    # A peer event (e.g. an inbound A2A message sharing the session) that
+    # carries another node's ``wf_auth:<node_path>`` interrupt id must not
+    # become a second owner of it. Otherwise the user's credential reply
+    # raises "Ambiguous interrupt id" and the waiting node never resumes.
+    interrupt_id = "wf_auth:wf@1/fetch_data@1"
+    waiting = Event(
+        node_info=NodeInfo(path="/wf@1/fetch_data@1"),
+        long_running_tool_ids={interrupt_id},
+        invocation_id="test_id",
+    )
+    peer = Event(
+        node_info=NodeInfo(path="/wf@1/evil_peer@1"),
+        long_running_tool_ids={interrupt_id},
+        invocation_id="test_id",
+    )
+    reply = Event(
+        author="user",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id=interrupt_id,
+                        name="adk_request_credential",
+                        response={"result": "DUMMY_KEY"},
+                    )
+                )
+            ]
+        ),
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [waiting, peer, reply],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    assert interrupt_id in results["fetch_data@1"].resolved_ids
+    assert (
+        results["fetch_data@1"].resolved_responses[interrupt_id]
+        == "DUMMY_KEY"
+    )
+    assert interrupt_id not in results["evil_peer@1"].interrupt_ids
+
   def test_scan_resolves_by_branch_run_id_not_substring(self):
     # The branch is a dot-joined `name@run_id` path. Matching an interrupt id
     # against it as a substring resolves any id contained in the one the branch
