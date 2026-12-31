@@ -480,8 +480,9 @@ class OpenAILlm(BaseLlm):
     ):
       response_format = {"type": "json_object"}
 
+    model = llm_request.model or self.model
     kwargs: dict[str, Any] = {
-        "model": self.model,
+        "model": model,
         "messages": messages,
         "tools": tools if tools else None,
         "tool_choice": tool_choice,
@@ -504,13 +505,13 @@ class OpenAILlm(BaseLlm):
     # ``temperature`` / ``top_p``. Normalize the assembled kwargs once so both
     # the ``self.max_tokens`` and ``config.max_output_tokens`` write sites, and
     # the streaming and non-streaming paths, are covered.
-    if _is_reasoning_model(self.model):
+    if _is_reasoning_model(model):
       # ``max_tokens`` is always present (self.max_tokens is a non-optional int
       # and any config override is also non-None), so move it unconditionally.
       kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
     # Reasoning models reject a non-default temperature/top_p; strip either from
     # the request (with a warning) when it would 400.
-    _openai_common.strip_unsupported_sampling_params(kwargs, self.model)
+    _openai_common.strip_unsupported_sampling_params(kwargs, model)
 
     # Reasoning effort (from OpenAIGenerateContentConfig.effort) maps to the
     # flat ``reasoning_effort`` Chat Completions parameter. The tier is
@@ -523,7 +524,7 @@ class OpenAILlm(BaseLlm):
     )
     effort = _openai_common.build_reasoning_effort(
         llm_request.config,
-        self.model,
+        model,
         "chat",
         validate=validate,
     )
