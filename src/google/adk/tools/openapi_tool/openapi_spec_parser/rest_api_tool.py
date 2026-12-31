@@ -56,6 +56,7 @@ from ..auth.auth_helpers import dict_to_auth_scheme
 from ..auth.credential_exchangers.auto_auth_credential_exchanger import AutoAuthCredentialExchanger
 from ..common.common import _schema_from_openapi
 from ..common.common import ApiParameter
+from ._request_body import is_dictionary_schema
 from .openapi_spec_parser import OperationEndpoint
 from .openapi_spec_parser import ParsedOperation
 from .operation_parser import _MAX_TOOL_NAME_LENGTH
@@ -597,7 +598,7 @@ class RestApiTool(BaseTool):
         )
         body_data: object = None
 
-        if schema.type == "object":
+        if schema.type == "object" and not is_dictionary_schema(schema):
           object_body: dict[str, object] = {}
           for param in parameters:
             if param.param_location == "body" and param.py_name in kwargs:

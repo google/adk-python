@@ -33,6 +33,7 @@ from ..common.common import _schema_from_openapi
 from ..common.common import ApiParameter
 from ..common.common import PydocHelper
 from ..common.common import rename_python_keywords
+from ._request_body import is_dictionary_schema
 
 _MAX_TOOL_NAME_LENGTH = 60
 
@@ -186,7 +187,17 @@ class OperationParser:
       )
       description = request_body.description or ''
 
-      if schema.type == 'object':
+      if is_dictionary_schema(schema):
+        self._params.append(
+            ApiParameter(
+                original_name='body',
+                param_location='body',
+                param_schema=schema,
+                description=description,
+                required=bool(request_body.required),
+            )
+        )
+      elif schema.type == 'object':
         properties = schema.properties or {}
         required_properties = set(schema.required or [])
         for prop_name, prop_details in properties.items():
