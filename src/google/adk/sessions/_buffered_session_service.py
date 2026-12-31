@@ -164,6 +164,50 @@ class BufferedSessionService(BaseSessionService):
         **kwargs,
     )
 
+  async def _canonical_session_id(
+      self, *, app_name: str, user_id: str, session_id: str
+  ) -> str:
+    """Returns the id the delegate stores the session under.
+
+    Falls back to the id as supplied when the delegate holds no session
+    under it. A mock answers every attribute, so only a real Session
+    carries a canonical id.
+    """
+    stored = await self._delegate.get_session(
+        app_name=app_name, user_id=user_id, session_id=session_id
+    )
+    if isinstance(stored, Session):
+      return stored.id
+    return session_id
+
+  async def _buffer_key_for(
+      self, *, app_name: str, user_id: str, session_id: str
+  ) -> SessionKey:
+    """Returns the buffer key for a session id.
+
+    Writes are keyed by the live session's id, so the id as supplied is
+    the key when the buffer holds its writes. When only the stripped
+    spelling holds writes, the id may belong to a session the delegate
+    stores under the stripped spelling — or to a different session the
+    delegate stores under the padded spelling — so ask the delegate
+    which spelling it stores this session under.
+    """
+    key = SessionKey(app_name, user_id, session_id)
+    stripped = SessionKey(app_name, user_id, session_id.strip())
+    if (
+        stripped != key
+        and not self._buffer.has_writes(key)
+        and self._buffer.has_writes(stripped)
+    ):
+      return SessionKey(
+          app_name,
+          user_id,
+          await self._canonical_session_id(
+              app_name=app_name, user_id=user_id, session_id=session_id
+          ),
+      )
+    return key
+
   @override
   async def get_session(
       self,
@@ -178,12 +222,23 @@ class BufferedSessionService(BaseSessionService):
     await self._buffer.await_writes_seen_by(
         SessionKey(app_name, user_id, session_id)
     )
-    return await self._delegate.get_session(
+    stored = await self._delegate.get_session(
         app_name=app_name,
         user_id=user_id,
         session_id=session_id,
         config=config,
     )
+    if isinstance(stored, Session) and stored.id != session_id:
+      await self._buffer.await_writes_seen_by(
+          SessionKey(app_name, user_id, stored.id)
+      )
+      stored = await self._delegate.get_session(
+          app_name=app_name,
+          user_id=user_id,
+          session_id=stored.id,
+          config=config,
+      )
+    return stored
 
   @override
   async def list_sessions(
@@ -218,9 +273,10 @@ class BufferedSessionService(BaseSessionService):
         not deleted.
     """
     self._buffer.check_loop()
-    await self._buffer.flush(
-        SessionKey(app_name, user_id, session_id), _do_nothing
+    key = await self._buffer_key_for(
+        app_name=app_name, user_id=user_id, session_id=session_id
     )
+    await self._buffer.flush(key, _do_nothing)
     await self._delegate.delete_session(
         app_name=app_name, user_id=user_id, session_id=session_id
     )
@@ -265,8 +321,11 @@ class BufferedSessionService(BaseSessionService):
       raise ValueError(
           'BufferedSessionService.flush_session requires a session id.'
       )
+    key = await self._buffer_key_for(
+        app_name=app_name, user_id=user_id, session_id=session_id
+    )
     await self._buffer.flush(
-        SessionKey(app_name, user_id, session_id),
+        key,
         lambda: self._delegate.flush_session(
             app_name=app_name, user_id=user_id, session_id=session_id
         ),
