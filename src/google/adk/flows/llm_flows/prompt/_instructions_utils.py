@@ -250,9 +250,19 @@ async def _render_with_jinja2(
       )
     return _artifact_to_text(artifact, filename)
 
+  class _FalsyStrictUndefined(jinja2.StrictUndefined):
+    """Fails when a missing variable is rendered, but tests as false.
+
+    Plain ``StrictUndefined`` also fails on a truth test, so the documented
+    ``{% if user_name %}`` guard raised exactly when ``user_name`` was absent.
+    """
+
+    def __bool__(self) -> bool:
+      return False
+
   env = SandboxedEnvironment(
       enable_async=True,
-      undefined=jinja2.StrictUndefined,
+      undefined=_FalsyStrictUndefined,
       autoescape=False,
   )
   jinja_template = env.from_string(template)
