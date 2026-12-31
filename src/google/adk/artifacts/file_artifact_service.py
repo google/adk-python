@@ -393,7 +393,17 @@ def _latest_version_is_rewind_tombstone(artifact_dir: Path) -> bool:
   content_path = (
       _versions_dir(artifact_dir) / str(version) / artifact_dir.name
   )
-  data = _read_bytes_if_present(content_path)
+  try:
+    # A rewind tombstone is always empty, so one byte is enough to tell.
+    with content_path.open("rb") as f:
+      data = f.read(1)
+  except FileNotFoundError:
+    data = None
+  except OSError as exc:
+    logger.warning(
+        "Unreadable artifact payload at %s: %s", content_path, exc
+    )
+    data = None
   if data is None:
     return False
   artifact = types.Part(
