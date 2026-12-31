@@ -610,6 +610,28 @@ def test_function_response_keeps_keys_beside_result():
   assert json.loads(_function_output(response)) == response
 
 
+@pytest.mark.parametrize(
+    'response, expected',
+    [
+        ({'city': 'تهران'}, {'city': 'تهران'}),
+        ({'result': ['東京', '🌸']}, ['東京', '🌸']),
+    ],
+)
+def test_function_response_keeps_unicode_in_json(response, expected):
+  output = _function_output(response)
+
+  assert json.loads(output) == expected
+  assert '\\u' not in output
+
+
+def test_function_response_escapes_lone_surrogate():
+  response = {'message': 'incomplete \ud800'}
+
+  output = _function_output(response)
+
+  assert json.loads(output.encode('utf-8')) == response
+
+
 def test_function_response_serializes_mcp_content_as_text():
   """MCP-style text content is flattened for function_call_output."""
   content = types.Content(
