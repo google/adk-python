@@ -760,30 +760,62 @@ class CompletionsHTTPClient:
   ) -> AsyncGenerator[LlmResponse, None]:
     """Handles streaming response from OpenAI-compatible API."""
     accumulator = ChatCompletionsResponseHandler()
-    async with self._client.stream(
-        'POST',
-        url,
-        json=payload,
-        headers=headers,
-        timeout=_httpx_timeout(timeout),
-    ) as resp:
-      resp.raise_for_status()
-      async for line in resp.aiter_lines():
-        if not line:
-          continue
-        line = line.strip()
-        if line.startswith('data:'):
-          line = line.removeprefix('data:')
-        line = line.lstrip()
-        if line == '[DONE]':
-          break
-        try:
-          chunk = _json_utils.safe_json_loads(line, context='streaming chunk')
-        except ValueError:
-          logger.warning('Failed to parse JSON chunk: %s', line)
-          continue
-        for res in self._parse_streaming_line(chunk, accumulator):
-          yield res
+    # Some providers send usage in a frame after the finish reason. Hold final
+    # responses until the stream ends so that usage lands on one final
+    # response, as in non-streaming mode.
+    final_responses: list[LlmResponse] = []
+    try:
+      async with self._client.stream(
+          'POST',
+          url,
+          json=payload,
+          headers=headers,
+          timeout=_httpx_timeout(timeout),
+      ) as resp:
+        resp.raise_for_status()
+        async for line in resp.aiter_lines():
+          if not line:
+            continue
+          line = line.strip()
+          if line.startswith('data:'):
+            line = line.removeprefix('data:')
+          line = line.lstrip()
+          if line == '[DONE]':
+            break
+          try:
+            chunk = _json_utils.safe_json_loads(line, context='streaming chunk')
+          except ValueError:
+            logger.warning('Failed to parse JSON chunk: %s', line)
+            continue
+          for res in self._parse_streaming_line(chunk, accumulator):
+            if not res.partial:
+              final_responses.append(res)
+              continue
+            # Usage is cumulative, so report it only on the first final
+            # response, as LiteLlm does. Summing streamed events then counts
+            # each call once.
+            usage_metadata = res.usage_metadata
+            res.usage_metadata = None
+            # A late usage chunk may carry choices: [] or an empty delta.
+            is_metadata_only = not (res.content and res.content.parts)
+            if final_responses and is_metadata_only:
+              if usage_metadata:
+                final_responses[0].usage_metadata = usage_metadata
+              for final_response in final_responses:
+                final_response.model_version = res.model_version
+                final_response.custom_metadata = res.custom_metadata
+              continue
+            for final_response in final_responses:
+              yield final_response
+            final_responses.clear()
+            yield res
+    except Exception:
+      # Yield held final responses before the error, as without holding.
+      for final_response in final_responses:
+        yield final_response
+      raise
+    for final_response in final_responses:
+      yield final_response
 
   def _construct_payload(
       self, llm_request: LlmRequest, stream: bool
@@ -808,6 +840,10 @@ class CompletionsHTTPClient:
         'messages': messages,
         'stream': stream,
     }
+    if stream:
+      # OpenAI-compatible APIs send streaming usage only when asked, as LiteLlm
+      # does.
+      payload['stream_options'] = {'include_usage': True}
 
     if llm_request.config:
       self._map_config_parameters(llm_request.config, payload)
