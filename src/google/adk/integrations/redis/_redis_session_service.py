@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 import copy
 import json
 import logging
@@ -30,6 +31,7 @@ from ...errors.already_exists_error import AlreadyExistsError
 from ...errors.session_not_found_error import SessionNotFoundError
 from ...events.event import Event
 from ...platform import uuid as platform_uuid
+from ...sessions import _pagination
 from ...sessions import _session_util
 from ...sessions.base_session_service import BaseSessionService
 from ...sessions.base_session_service import GetSessionConfig
@@ -288,9 +290,30 @@ class RedisSessionService(BaseSessionService):
     return session
 
   async def list_sessions(
-      self, *, app_name: str, user_id: str | None = None
+      self,
+      *,
+      app_name: str,
+      user_id: str | None = None,
+      page_size: int | None = None,
+      page_token: str | None = None,
+      descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
-    """Lists sessions matching the given app_name and optional user_id."""
+    """Lists sessions matching the given app_name and optional user_id.
+
+    Redis cannot order sessions by update time, so every matching session is
+    loaded and sorted here and ``page_size`` and ``page_token`` only slice the
+    sorted list.
+    """
+    # Fail before touching Redis on bad arguments.
+    _pagination.validate_list_arguments(
+        app_name=app_name,
+        user_id=user_id,
+        page_size=page_size,
+        page_token=page_token,
+        descending=descending,
+        include_state_keys=include_state_keys,
+    )
     client = self._get_redis()
     escaped_app_name = _escape_glob(app_name)
     pattern = (
@@ -331,9 +354,22 @@ class RedisSessionService(BaseSessionService):
         except Exception as e:
           logger.warning("Failed to parse session at key %s: %s", key, e)
 
-    # Sort oldest first, with stable ordering when update times are equal.
-    sessions.sort(key=lambda s: (s.last_update_time, s.user_id, s.id))
-    return ListSessionsResponse(sessions=sessions)
+    # Sort oldest first, with stable ordering when update times are equal;
+    # paginate_sorted_sessions walks it backwards when descending.
+    sessions.sort(key=_pagination.session_sort_key)
+    page, next_page_token = _pagination.paginate_sorted_sessions(
+        sessions,
+        app_name=app_name,
+        user_id=user_id,
+        page_size=page_size,
+        page_token=page_token,
+        descending=descending,
+    )
+    for session in page:
+      session.state = _pagination.project_state(
+          session.state, include_state_keys
+      )
+    return ListSessionsResponse(sessions=page, next_page_token=next_page_token)
 
   async def delete_session(
       self, *, app_name: str, user_id: str, session_id: str

@@ -187,13 +187,33 @@ class BufferedSessionService(BaseSessionService):
 
   @override
   async def list_sessions(
-      self, *, app_name: str, user_id: str | None = None
+      self,
+      *,
+      app_name: str,
+      user_id: str | None = None,
+      page_size: int | None = None,
+      page_token: str | None = None,
+      descending: bool = False,
+      include_state_keys: Sequence[str] | None = None,
   ) -> ListSessionsResponse:
     """Waits for the buffered writes the listing would see, then lists."""
     self._buffer.check_loop()
     await self._buffer.await_writes_listed_for(app_name, user_id)
+
+    # Forward only the options in use, so delegates written before they
+    # existed keep working for callers that do not use them.
+    options: dict[str, Any] = {}
+    if page_size is not None:
+      options['page_size'] = page_size
+    if page_token is not None:
+      options['page_token'] = page_token
+    if descending:
+      options['descending'] = descending
+    if include_state_keys is not None:
+      options['include_state_keys'] = include_state_keys
+
     return await self._delegate.list_sessions(
-        app_name=app_name, user_id=user_id
+        app_name=app_name, user_id=user_id, **options
     )
 
   @override
