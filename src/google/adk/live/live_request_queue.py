@@ -23,6 +23,10 @@ from google.genai import types
 from pydantic import BaseModel
 from pydantic import ConfigDict
 
+# Bound used by network-facing producers (e.g. /run_live WebSocket) so a slow
+# consumer cannot grow the queue without limit and OOM the process.
+DEFAULT_LIVE_REQUEST_QUEUE_MAXSIZE = 32
+
 
 class LiveRequest(BaseModel):
   """Request send to live agents.
@@ -76,10 +80,20 @@ class LiveRequest(BaseModel):
 
 
 class LiveRequestQueue:
-  """Queue used to send LiveRequest in a live(bidirectional streaming) way."""
+  """Queue used to send LiveRequest in a live(bidirectional streaming) way.
 
-  def __init__(self) -> None:
-    self._queue: asyncio.Queue[LiveRequest] = asyncio.Queue()
+  Args:
+    maxsize: Maximum number of pending LiveRequest items. ``0`` means
+      unbounded (historical default). Network-facing producers such as
+      ``/run_live`` should use ``DEFAULT_LIVE_REQUEST_QUEUE_MAXSIZE`` and
+      ``send_async`` so a stalled consumer applies backpressure instead of
+      buffering without limit.
+  """
+
+  def __init__(self, maxsize: int = 0) -> None:
+    if maxsize < 0:
+      raise ValueError('maxsize must be >= 0')
+    self._queue: asyncio.Queue[LiveRequest] = asyncio.Queue(maxsize=maxsize)
     self._closed = False
 
   @property
@@ -92,7 +106,16 @@ class LiveRequestQueue:
 
   def close(self) -> None:
     self._closed = True
-    self._queue.put_nowait(LiveRequest(close=True))
+    close_req = LiveRequest(close=True)
+    try:
+      self._queue.put_nowait(close_req)
+    except asyncio.QueueFull:
+      # Prefer delivering the close sentinel over retaining one payload.
+      try:
+        self._queue.get_nowait()
+      except asyncio.QueueEmpty:
+        pass
+      self._queue.put_nowait(close_req)
 
   def send_content(self, content: types.Content, partial: bool = False) -> None:
     self._queue.put_nowait(LiveRequest(content=content, partial=partial))
@@ -129,6 +152,16 @@ class LiveRequestQueue:
     if req.close:
       self._closed = True
     self._queue.put_nowait(req)
+
+  async def send_async(self, req: LiveRequest) -> None:
+    """Enqueue a request, waiting when the queue is at capacity.
+
+    Use this from async producers (e.g. WebSocket readers) so backpressure
+    propagates to the caller instead of buffering unbounded payloads in RAM.
+    """
+    if req.close:
+      self._closed = True
+    await self._queue.put(req)
 
   async def get(self) -> LiveRequest:
     return await self._queue.get()

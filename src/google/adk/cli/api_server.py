@@ -90,6 +90,7 @@ from ..events._internal_metadata import public_event
 from ..events._internal_metadata import public_session
 from ..events.event import Event
 from ..events.event_actions import EventActions
+from ..live.live_request_queue import DEFAULT_LIVE_REQUEST_QUEUE_MAXSIZE
 from ..live.live_request_queue import LiveRequest
 from ..live.live_request_queue import LiveRequestQueue
 from ..memory.base_memory_service import BaseMemoryService
@@ -2785,7 +2786,9 @@ class ApiServer:
       # Load the agent up front, before the live tasks start.
       await self.get_runner_async(app_name)
 
-      live_request_queue = LiveRequestQueue()
+      live_request_queue = LiveRequestQueue(
+          maxsize=DEFAULT_LIVE_REQUEST_QUEUE_MAXSIZE
+      )
 
       async def forward_events() -> None:
         runner = await self.get_runner_async(app_name)
@@ -2860,7 +2863,9 @@ class ApiServer:
             close_code = 1007
             close_reason = "Invalid live request"
             return
-          live_request_queue.send(live_request)
+          # Awaitable put applies TCP/WebSocket backpressure when the queue is
+          # full instead of buffering inbound frames without limit (OOM risk).
+          await live_request_queue.send_async(live_request)
 
       # Stop when either side finishes so its sibling cannot remain blocked.
       tasks = [
