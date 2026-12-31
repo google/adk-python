@@ -240,7 +240,7 @@ class BaseToolset(ABC):
   def _is_tool_selected(
       self, tool: BaseTool, readonly_context: ReadonlyContext | None
   ) -> bool:
-    if not self.tool_filter:
+    if self.tool_filter is None:
       return True
 
     if isinstance(self.tool_filter, ToolPredicate):

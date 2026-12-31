@@ -578,3 +578,21 @@ async def test_canonical_tools_resolves_placeholders_from_overridden_toolset():
   assert len(tools) == 1
   assert tools[0].name == 'mcp_connect'
   assert tools[0].description == 'Authorize (HTTP 401 Unauthorized)'
+
+
+def test_is_tool_selected_tool_filter_semantics():
+  """Empty allowlist selects no tools; None selects all; list is exact match."""
+  allowed_tool = _TestingTool(name='allowed', description='Allowed tool')
+  denied_tool = _TestingTool(name='denied', description='Denied tool')
+
+  unfiltered = _TestingToolset(tool_filter=None)
+  assert unfiltered._is_tool_selected(allowed_tool, None) is True
+  assert unfiltered._is_tool_selected(denied_tool, None) is True
+
+  empty_filter = _TestingToolset(tool_filter=[])
+  assert empty_filter._is_tool_selected(allowed_tool, None) is False
+  assert empty_filter._is_tool_selected(denied_tool, None) is False
+
+  allowlist = _TestingToolset(tool_filter=['allowed'])
+  assert allowlist._is_tool_selected(allowed_tool, None) is True
+  assert allowlist._is_tool_selected(denied_tool, None) is False
