@@ -19,6 +19,10 @@ The blob name format used depends on whether the filename has a user namespace:
     {app_name}/{user_id}/user/{filename}/{version}
   - For regular session-scoped files:
     {app_name}/{user_id}/{session_id}/{filename}/{version}
+
+``app_name``, ``user_id`` and ``session_id`` have ``%`` and ``/`` escaped (as
+``%25`` and ``%2F``) so each one is a single blob name segment. Identifiers
+without either character map to the same blob names as before.
 """
 
 from __future__ import annotations
@@ -263,15 +267,18 @@ class GcsArtifactService(BaseArtifactService):
     """Constructs the blob name prefix in GCS for a given artifact."""
     artifact_util.validate_path_segment(app_name, "app_name")
     artifact_util.validate_path_segment(user_id, "user_id")
+    app = artifact_util.encode_path_segment(app_name)
+    user = artifact_util.encode_path_segment(user_id)
     if self._file_has_user_namespace(filename):
-      return f"{app_name}/{user_id}/user/{filename}"
+      return f"{app}/{user}/user/{filename}"
     if session_id is None:
       # No session means the user-scoped namespace, the one the "user:"
       # prefix selects.
-      return f"{app_name}/{user_id}/user/user:{filename}"
+      return f"{app}/{user}/user/user:{filename}"
 
     artifact_util.validate_path_segment(session_id, "session_id")
-    return f"{app_name}/{user_id}/{session_id}/{filename}"
+    session = artifact_util.encode_path_segment(session_id)
+    return f"{app}/{user}/{session}/{filename}"
 
   def _get_blob_name(
       self,
@@ -495,9 +502,13 @@ class GcsArtifactService(BaseArtifactService):
     if session_id is not None:
       artifact_util.validate_path_segment(session_id, "session_id")
     filenames = set()
+    app = artifact_util.encode_path_segment(app_name)
+    user = artifact_util.encode_path_segment(user_id)
 
     if session_id:
-      session_prefix = f"{app_name}/{user_id}/{session_id}/"
+      session_prefix = (
+          f"{app}/{user}/{artifact_util.encode_path_segment(session_id)}/"
+      )
       session_blobs = self.storage_client.list_blobs(
           self.bucket, prefix=session_prefix
       )
@@ -512,7 +523,7 @@ class GcsArtifactService(BaseArtifactService):
         if filename and not self._file_has_user_namespace(filename):
           filenames.add(filename)
 
-    user_namespace_prefix = f"{app_name}/{user_id}/user/"
+    user_namespace_prefix = f"{app}/{user}/user/"
     user_namespace_blobs = self.storage_client.list_blobs(
         self.bucket, prefix=user_namespace_prefix
     )
