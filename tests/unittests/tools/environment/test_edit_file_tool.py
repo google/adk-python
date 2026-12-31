@@ -290,3 +290,163 @@ class TestEditFileTool:
       result = await tool.run_async(args=args, tool_context=None)
 
     assert result == {"status": "error", "error": "Content too large"}
+
+  @pytest.mark.asyncio
+  async def test_edit_file_crlf_file_lf_replacement_stays_crlf(
+      self, env: LocalEnvironment
+  ):
+    """CRLF file edited with an LF replacement keeps CRLF everywhere."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", b"line1\r\nline2\r\nline3\r\n")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "line1\nline2",
+        "new_string": "a\nb\nc",
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == b"a\r\nb\r\nc\r\nline3\r\n"
+
+  @pytest.mark.asyncio
+  async def test_edit_file_lf_file_crlf_replacement_stays_lf(
+      self, env: LocalEnvironment
+  ):
+    """LF file edited with a CRLF replacement keeps LF everywhere."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", b"line1\nline2\nline3\n")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "line1\nline2",
+        "new_string": "a\r\nb",
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == b"a\nb\nline3\n"
+
+  @pytest.mark.asyncio
+  async def test_edit_file_single_line_match_uses_file_line_ending(
+      self, env: LocalEnvironment
+  ):
+    """A one-line match in a CRLF file still gets CRLF in the replacement."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", b"line1\r\nline2\r\nline3\r\n")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "line2",
+        "new_string": "x\ny",
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == b"line1\r\nx\r\ny\r\nline3\r\n"
+
+  @pytest.mark.asyncio
+  async def test_edit_file_mixed_file_follows_matched_text(
+      self, env: LocalEnvironment
+  ):
+    """In a mixed file, the replacement follows the matched region."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", b"a\nb\nc\r\nd\r\ne\r\n")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "c\nd",
+        "new_string": "X\nY",
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == b"a\nb\nX\r\nY\r\ne\r\n"
+
+  @pytest.mark.asyncio
+  async def test_edit_file_no_newlines_in_file_leaves_replacement_alone(
+      self, env: LocalEnvironment
+  ):
+    """With no line breaks in the file, the replacement is written as given."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", b"hello world")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "world",
+        "new_string": "a\r\nb",
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == b"hello a\r\nb"
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("content", "old", "new", "expected"),
+      [
+          # A no-op edit on a mixed-ending file must not change any bytes.
+          (b"a\r\nb\nc", "a\r\nb\nc", "a\r\nb\nc", b"a\r\nb\nc"),
+          # Changing one letter must keep the first CRLF.
+          (b"a\r\nb\nc", "a\r\nb\nc", "a\r\nB\nc", b"a\r\nB\nc"),
+          # LF replacement in a CRLF file is converted.
+          (b"x\r\ny\r\n", "x\r\ny", "x\ny", b"x\r\ny\r\n"),
+          # CRLF replacement in an LF file is converted.
+          (b"x\ny\n", "x\ny", "x\r\ny", b"x\ny\n"),
+          # Single-line match gains a line: use the file's style.
+          (b"p\r\nold\r\nq", "old", "new\nline", b"p\r\nnew\r\nline\r\nq"),
+          # No line breaks anywhere: nothing to convert.
+          (b"old", "old", "new", b"new"),
+      ],
+  )
+  async def test_edit_file_preserves_line_endings(
+      self,
+      env: LocalEnvironment,
+      content: bytes,
+      old: str,
+      new: str,
+      expected: bytes,
+  ):
+    """Line endings are converted only when the replacement doesn't match."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", content)
+
+    args = {
+        "path": "test.txt",
+        "old_string": old,
+        "new_string": new,
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == expected
