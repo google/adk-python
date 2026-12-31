@@ -41,6 +41,9 @@ logger = logging.getLogger("google_adk." + __name__)
 _SESSION_ID_UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9_-]")
 _MAX_PROCESSED_EVENTS = 1024
 _PROCESSED_EVENT_TTL_SECONDS = 600.0
+# `chat.update` rejects longer text with `msg_too_long`. `chat.postMessage`,
+# which `say` calls, takes 40,000 characters.
+_MAX_UPDATE_TEXT_LENGTH = 4000
 
 
 def _sanitize_session_id(value: str) -> str:
@@ -142,15 +145,14 @@ class SlackRunner:
           for part in run_event.content.parts:
             # Thoughts are the model's reasoning, not part of its reply.
             if part.text and not part.thought:
-              if thinking_ts:
-                await self.slack_app.client.chat_update(
-                    channel=channel_id,
-                    ts=thinking_ts,
-                    text=part.text,
-                )
-                thinking_ts = None
-              else:
-                await say(text=part.text, thread_ts=thread_ts)
+              await self._post_reply(
+                  say,
+                  part.text,
+                  channel_id=channel_id,
+                  thread_ts=thread_ts,
+                  placeholder_ts=thinking_ts,
+              )
+              thinking_ts = None
       if thinking_ts:
         await self.slack_app.client.chat_delete(
             channel=channel_id, ts=thinking_ts
@@ -163,14 +165,41 @@ class SlackRunner:
           summary="Sorry, I encountered an error.",
           log_message="Error running ADK agent for Slack",
       )
-      if thinking_ts:
-        await self.slack_app.client.chat_update(
-            channel=channel_id,
-            ts=thinking_ts,
-            text=error_message,
+      await self._post_reply(
+          say,
+          error_message,
+          channel_id=channel_id,
+          thread_ts=thread_ts,
+          placeholder_ts=thinking_ts,
+      )
+
+  async def _post_reply(
+      self,
+      say: Any,
+      text: str,
+      *,
+      channel_id: str,
+      thread_ts: str | None,
+      placeholder_ts: str | None,
+  ) -> None:
+    """Posts `text`, in place of the placeholder message if there is one."""
+    if placeholder_ts and len(text) <= _MAX_UPDATE_TEXT_LENGTH:
+      await self.slack_app.client.chat_update(
+          channel=channel_id, ts=placeholder_ts, text=text
+      )
+      return
+    # Too long for an update: post it as a new message, then remove the
+    # placeholder.
+    await say(text=text, thread_ts=thread_ts)
+    if placeholder_ts:
+      try:
+        await self.slack_app.client.chat_delete(
+            channel=channel_id, ts=placeholder_ts
         )
-      else:
-        await say(text=error_message, thread_ts=thread_ts)
+      except Exception:
+        # The text is posted, so a leftover placeholder must not stop the rest
+        # of the reply.
+        logger.warning("Could not delete the placeholder.", exc_info=True)
 
   async def start(self, app_token: str) -> None:
     """Starts the Slack app using Socket Mode."""
