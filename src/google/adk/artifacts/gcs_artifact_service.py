@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import json
 import logging
 from typing import Any
 from typing import cast
@@ -57,6 +58,10 @@ _INTERNAL_METADATA_KEYS = frozenset({
     _LEGACY_GCS_FILE_URI_METADATA_KEY,
 })
 _MAX_SAVE_VERSION_ATTEMPTS = 10
+# GCS limit on the combined size of an object's custom metadata keys and
+# values, checked against the UTF-8 bytes of every key and value this service
+# sends, including its own bookkeeping keys.
+_GCS_MAX_CUSTOM_METADATA_BYTES = 8 * 1024
 
 
 def _user_metadata(
@@ -70,6 +75,81 @@ def _user_metadata(
       for key, value in blob_metadata.items()
       if key not in _INTERNAL_METADATA_KEYS
   }
+
+
+def _encode_user_metadata(
+    custom_metadata: dict[str, Any] | None,
+) -> str | None:
+  """Encodes caller metadata as the JSON object stored on the blob.
+
+  A JSON round trip returns tuples as lists and non-string dict keys as
+  strings.
+
+  Args:
+      custom_metadata: The caller's metadata. Reserved keys are dropped.
+
+  Returns:
+      The compact JSON object, with non-ASCII characters kept as is so they
+      count once toward the GCS metadata size limit, or None if there is no
+      caller metadata to store.
+
+  Raises:
+      InputValidationError: If a value cannot be represented as JSON, such as
+        NaN or infinity, a key or string is not valid Unicode text, or two
+        keys of one object encode as the same JSON key, such as 1 and "1".
+  """
+  user_metadata = {
+      key: value
+      for key, value in _user_metadata(custom_metadata).items()
+      if key != artifact_util.GCS_CUSTOM_METADATA_KEY
+  }
+  if not user_metadata:
+    return None
+  try:
+    encoded = json.dumps(
+        user_metadata,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+  except (TypeError, ValueError) as e:
+    raise InputValidationError(
+        "custom_metadata must contain only JSON-serializable values (str,"
+        " int, finite float, bool, None, list, dict) to be stored in GCS."
+        " Convert other values, such as datetime, bytes, or NaN, before"
+        f" saving: {e}"
+    ) from e
+  try:
+    # GCS stores metadata as UTF-8, which cannot hold lone surrogates.
+    encoded.encode("utf-8")
+  except UnicodeEncodeError as e:
+    raise InputValidationError(
+        "custom_metadata keys and strings must be valid Unicode text to be"
+        f" stored in GCS, without unpaired surrogates: {e}"
+    ) from e
+  # Keys such as 1 and "1" both encode as "1", and a read keeps only one.
+  json.loads(encoded, object_pairs_hook=_reject_duplicate_keys)
+  return encoded
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+  """Returns the decoded object, raising if two keys encoded the same."""
+  seen = set()
+  for key, _ in pairs:
+    if key in seen:
+      raise InputValidationError(
+          f"custom_metadata has more than one key stored as {key!r} in GCS,"
+          " such as 1 and '1'. Use distinct keys."
+      )
+    seen.add(key)
+  return dict(pairs)
+
+
+def _decode_user_metadata(
+    blob_metadata: dict[str, Any] | None,
+) -> dict[str, Any]:
+  """Decodes JSON metadata, leaving legacy string values unchanged."""
+  return artifact_util.decode_gcs_custom_metadata(_user_metadata(blob_metadata))
 
 
 def _get_file_uri(
@@ -316,9 +396,10 @@ class GcsArtifactService(BaseArtifactService):
       artifact_util._validate_session_id_for_flat_storage(session_id)
 
     artifact = ensure_part(artifact)
-    blob_metadata = {
-        k: str(v) for k, v in _user_metadata(custom_metadata).items()
-    }
+    blob_metadata: dict[str, str] = {}
+    encoded_metadata = _encode_user_metadata(custom_metadata)
+    if encoded_metadata is not None:
+      blob_metadata[artifact_util.GCS_CUSTOM_METADATA_KEY] = encoded_metadata
     if artifact.inline_data and artifact.inline_data.display_name:
       blob_metadata[_GCS_DISPLAY_NAME_METADATA_KEY] = (
           artifact.inline_data.display_name
@@ -367,6 +448,18 @@ class GcsArtifactService(BaseArtifactService):
     else:
       raise InputValidationError(
           "Artifact must have either inline_data or text."
+      )
+
+    metadata_size = sum(
+        len(key.encode("utf-8")) + len(value.encode("utf-8"))
+        for key, value in blob_metadata.items()
+    )
+    if metadata_size > _GCS_MAX_CUSTOM_METADATA_BYTES:
+      raise InputValidationError(
+          f"Artifact metadata is {metadata_size} bytes when stored in GCS,"
+          f" over the {_GCS_MAX_CUSTOM_METADATA_BYTES}-byte custom metadata"
+          " limit. Reduce custom_metadata or store large values in the"
+          " artifact itself."
       )
 
     versions = self._list_versions(
@@ -619,7 +712,7 @@ class GcsArtifactService(BaseArtifactService):
         canonical_uri=canonical_uri,
         create_time=blob.time_created.timestamp(),
         mime_type=blob.content_type,
-        custom_metadata=_user_metadata(blob.metadata),
+        custom_metadata=_decode_user_metadata(blob.metadata),
     )
 
   def _list_artifact_versions_sync(
@@ -646,7 +739,7 @@ class GcsArtifactService(BaseArtifactService):
           canonical_uri=canonical_uri,
           create_time=blob.time_created.timestamp(),
           mime_type=blob.content_type,
-          custom_metadata=_user_metadata(blob.metadata),
+          custom_metadata=_decode_user_metadata(blob.metadata),
       )
       artifact_versions.append(av)
 
