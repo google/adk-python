@@ -17,7 +17,6 @@ from __future__ import annotations
 import base64
 import io
 import logging
-import mimetypes
 import os
 import posixpath
 import tarfile
@@ -34,6 +33,7 @@ from pydantic import PrivateAttr
 from typing_extensions import override
 
 from ..agents.invocation_context import InvocationContext
+from ..utils._mime_types import guess_mime_type
 from .base_code_executor import BaseCodeExecutor
 from .code_execution_utils import CodeExecutionInput
 from .code_execution_utils import CodeExecutionResult
@@ -506,8 +506,7 @@ class ContainerCodeExecutor(BaseCodeExecutor):
     Returns:
       The guessed MIME type, or 'application/octet-stream' if unknown.
     """
-    mime_type, _ = mimetypes.guess_type(file_name)
-    return mime_type if mime_type else 'application/octet-stream'
+    return guess_mime_type(file_name) or 'application/octet-stream'
 
   def __init_container(self) -> None:
     """Initializes the container."""

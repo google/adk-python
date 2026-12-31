@@ -38,7 +38,6 @@ import inspect
 import json
 import logging
 import math
-import mimetypes
 import os
 import pathlib
 import traceback as traceback_module
@@ -113,6 +112,7 @@ from ..utils._function_call_names import OAUTH_CREDENTIAL_STATE_PREFIX as _OAUTH
 from ..utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ..utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+from ..utils._mime_types import guess_file_extension
 from ..utils._telemetry_context import _get_telemetry_surface
 from ..version import __version__
 from ._bigquery_agent_analytics_eval_sql import _build_eval_session_view_sql
@@ -5306,7 +5306,7 @@ class HybridContentParser:
         mime_type = inline_data.mime_type or "application/octet-stream"
         part_data["mime_type"] = mime_type
         if self.offloader and offload:
-          ext = mimetypes.guess_extension(mime_type) or ".bin"
+          ext = guess_file_extension(mime_type) or ".bin"
           path = (
               f"{datetime.now().date()}/{trace_id}/{span_id}_{parse_uid}"
               f"_c{content_ordinal}_p{idx}{ext}"

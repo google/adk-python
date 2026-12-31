@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-import mimetypes
 import os
 import threading
 from typing import cast
@@ -26,6 +25,7 @@ from typing_extensions import deprecated
 from typing_extensions import override
 
 from ..agents.invocation_context import InvocationContext
+from ..utils._mime_types import guess_mime_type
 from .base_code_executor import BaseCodeExecutor
 from .code_execution_utils import CodeExecutionInput
 from .code_execution_utils import CodeExecutionResult
@@ -245,7 +245,7 @@ class VertexAiCodeExecutor(BaseCodeExecutor):
             )
         )
       else:
-        mime_type, _ = mimetypes.guess_type(output_file['name'])
+        mime_type = guess_mime_type(output_file['name'])
         saved_files.append(
             File(
                 name=output_file['name'],
