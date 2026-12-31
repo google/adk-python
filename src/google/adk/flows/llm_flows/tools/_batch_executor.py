@@ -235,6 +235,15 @@ def _cancel_unfinished_tasks(tasks: list[asyncio.Task[Any]]) -> None:
       t.cancel()
 
 
+def _is_interrupted(task: asyncio.Task[Any]) -> bool:
+  """True when the task ended by pausing for input."""
+  return (
+      task.done()
+      and not task.cancelled()
+      and isinstance(task.exception(), NodeInterruptedError)
+  )
+
+
 async def _gather_or_cancel(tasks: list[asyncio.Task[_T]]) -> list[_T]:
   """Awaits every task; cancels and awaits the rest if one fails or the caller is cancelled or closed."""
   gatherer = asyncio.gather(*tasks)
@@ -247,6 +256,14 @@ async def _gather_or_cancel(tasks: list[asyncio.Task[_T]]) -> list[_T]:
     gatherer.add_done_callback(
         lambda fut: fut.exception() if not fut.cancelled() else None
     )
+    raise
+  except NodeInterruptedError:
+    # A pause is not a failure: let running siblings finish so their side
+    # effects are recorded instead of being repeated on resume.
+    try:
+      await _gather_or_cancel([t for t in tasks if not _is_interrupted(t)])
+    except NodeInterruptedError:
+      pass
     raise
   except BaseException:
     _cancel_unfinished_tasks(tasks)
@@ -322,10 +339,10 @@ async def execute_prepared_function_calls(
   try:
     maybe_function_response_events = await _gather_or_cancel(tasks)
   except (Exception, NodeInterruptedError) as e:
-    # A call raised and its unfinished siblings were cancelled. Calls that had
-    # already finished may have had side effects, so keep their real results:
-    # on a normal error yield them in-flow via the postprocessor; when an abort
-    # has already landed, stash them for abort sealing to record instead.
+    # A call raised. A failure cancels its unfinished siblings; a pause waits
+    # for them. Calls that had finished may have had side effects, so keep their
+    # real results: on a normal error yield them in-flow via the postprocessor;
+    # when an abort has already landed, stash them for abort sealing to record.
     if is_aborting(invocation_context):
       _record_completed_plain_responses_for_abort(invocation_context, tasks)
     elif (

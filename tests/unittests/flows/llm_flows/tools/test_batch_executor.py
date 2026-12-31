@@ -20,12 +20,16 @@ import asyncio
 import contextvars
 from unittest import mock
 
+from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import _AbortState
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.apps.app import App
+from google.adk.apps.app import ResumabilityConfig
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
+from google.adk.events.request_input import RequestInput
 from google.adk.flows.llm_flows.core import _function_call_postprocessor
 from google.adk.flows.llm_flows.core._resume import decide_step_resume
 from google.adk.flows.llm_flows.core._resume import ResumeAction
@@ -35,9 +39,13 @@ from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
+from google.adk.workflow import node
 from google.adk.workflow._errors import NodeInterruptedError
+from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
 from google.genai import types
 import pytest
+
+from .... import testing_utils
 
 
 def test_deep_merge_dicts_basic() -> None:
@@ -302,6 +310,45 @@ async def test_gather_or_cancel_cancels_tasks_on_generator_exit() -> None:
   await asyncio.sleep(0)
 
   assert task.cancelled()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'cancel_caller, expected_error',
+    [(False, RuntimeError), (True, asyncio.CancelledError)],
+)
+async def test_gather_or_cancel_cancels_siblings_after_a_pause(
+    cancel_caller: bool, expected_error: type[BaseException]
+) -> None:
+  """While waiting out a pause, a failure or cancellation cancels the rest."""
+  fail = asyncio.Event()
+
+  async def pausing_worker() -> None:
+    raise NodeInterruptedError()
+
+  async def failing_worker() -> None:
+    await fail.wait()
+    raise RuntimeError('boom')
+
+  slow_task = asyncio.create_task(asyncio.sleep(10))
+  gather_task = asyncio.create_task(
+      _batch_tool_executor._gather_or_cancel([
+          asyncio.create_task(pausing_worker()),
+          asyncio.create_task(failing_worker()),
+          slow_task,
+      ])
+  )
+  await asyncio.sleep(0.01)
+  assert not slow_task.done()
+
+  if cancel_caller:
+    gather_task.cancel()
+  else:
+    fail.set()
+  with pytest.raises(expected_error):
+    await gather_task
+
+  assert slow_task.cancelled()
 
 
 _probe: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -722,6 +769,60 @@ async def test_execute_and_postprocess_preserve_completed_responses_on_node_inte
   assert [ev.id for ev in turn2_emitted] == [slow_event.id]
   assert fast_runs == 1
   assert slow_runs == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pausing_call_first', [True, False])
+@pytest.mark.parametrize('is_resumable', [True, False])
+async def test_pausing_call_does_not_make_parallel_sibling_run_twice(
+    is_resumable: bool, pausing_call_first: bool
+) -> None:
+  """A sibling of a call that pauses for input finishes and runs only once."""
+  debits = []
+
+  @node(rerun_on_resume=True)
+  async def approve(ctx: Context):
+    """Asks a human for approval."""
+    if 'approval' not in ctx.resume_inputs:
+      yield RequestInput(interrupt_id='approval', message='Approve?')
+      return
+    yield Event(output='approved')
+
+  async def transfer() -> str:
+    """Moves money."""
+    debits.append('debit')
+    # Still running when `approve` pauses.
+    await asyncio.sleep(0.1)
+    return 'sent'
+
+  calls = [
+      types.Part.from_function_call(name=name, args={})
+      for name in ('approve', 'transfer')
+  ]
+  if not pausing_call_first:
+    calls.reverse()
+  model = testing_utils.MockModel.create(responses=[calls, 'done'])
+  app = App(
+      name='test_app',
+      root_agent=LlmAgent(name='agent', model=model, tools=[approve, transfer]),
+      resumability_config=ResumabilityConfig(is_resumable=is_resumable),
+  )
+  runner = testing_utils.InMemoryRunner(app=app)
+
+  paused = await runner.run_async(testing_utils.get_user_content('go'))
+  resumed = await runner.run_async(
+      testing_utils.UserContent(
+          create_request_input_response('approval', {'approved': True})
+      )
+  )
+
+  assert debits == ['debit']
+  assert [r.name for e in paused for r in e.get_function_responses()] == [
+      'transfer'
+  ]
+  assert [r.name for e in resumed for r in e.get_function_responses()] == [
+      'approve'
+  ]
 
 
 @pytest.mark.asyncio
