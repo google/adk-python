@@ -21,7 +21,7 @@ ADK's `DatabaseSessionService` supports multiple database backends through SQLAl
 Install the required Python packages:
 
 ```bash
-pip install google-adk asyncpg greenlet
+pip install "google-adk[db]" asyncpg
 ```
 
 ## Database Schema
@@ -139,7 +139,7 @@ GOOGLE_CLOUD_LOCATION=us-central1
 GOOGLE_GENAI_USE_ENTERPRISE=true
 ```
 
-Or run export command.
+Alternatively, export the variables in your shell:
 
 ```bash
 export POSTGRES_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/adk_sessions
@@ -154,10 +154,11 @@ export GOOGLE_GENAI_USE_ENTERPRISE=true
 python main.py
 ```
 
-Or use the ADK:
+To use PostgreSQL with the ADK CLI, export `POSTGRES_URL` in your shell
+as shown above and pass it as the session service URI:
 
 ```bash
-adk run .
+adk run --session_service_uri "$POSTGRES_URL" .
 ```
 
 ## Session Persistence
