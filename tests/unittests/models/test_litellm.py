@@ -1710,6 +1710,74 @@ async def test_generate_content_async(mock_acompletion, lite_llm_instance):
   )
 
 
+@pytest.mark.parametrize(
+    "call_format, code_before_call",
+    [
+        ("wrapped_deepseek", True),
+        ("wrapped_deepseek", False),
+        ("unwrapped_deepseek", True),
+        ("unwrapped_deepseek", False),
+        ("tag", True),
+        ("tag", False),
+        ("object", False),
+        ("array", False),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_generate_content_async_preserves_indented_code_with_inline_call(
+    call_format,
+    code_before_call,
+    stream,
+    mock_completion,
+    mock_acompletion,
+    lite_llm_instance,
+):
+  """Extracting an inline call leaves Markdown code indentation intact."""
+  inner = (
+      "<｜tool▁call▁begin｜>function<｜tool▁sep｜>lookup\n"
+      "```json\n{}\n```<｜tool▁call▁end｜>"
+  )
+  bare = '{"name":"lookup","arguments":{}}'
+  call = {
+      "wrapped_deepseek": f"<｜tool▁calls▁begin｜>{inner}<｜tool▁calls▁end｜>",
+      "unwrapped_deepseek": inner,
+      "tag": f"<tool_call>{bare}</tool_call>",
+      "object": bare,
+      "array": f"[{bare}]",
+  }[call_format]
+  code = "    print(42)"
+  # Bare JSON is a call only at the start of a response.
+  chunks = (
+      [code, "\n\n", call] if code_before_call else [call, "\r\n\r\n", code]
+  )
+  if stream:
+    mock_completion.return_value = iter(_text_stream(*chunks))
+  else:
+    mock_acompletion.return_value = ModelResponse(
+        model="test_model",
+        choices=[
+            Choices(
+                message=ChatCompletionAssistantMessage(
+                    role="assistant", content="".join(chunks)
+                )
+            )
+        ],
+    )
+
+  responses = [
+      response
+      async for response in lite_llm_instance.generate_content_async(
+          LLM_REQUEST_WITH_FUNCTION_DECLARATION, stream=stream
+      )
+  ]
+
+  parts = responses[-1].content.parts
+  assert [part.function_call.name for part in parts if part.function_call] == [
+      "lookup"
+  ]
+  assert [part.text for part in parts if part.text is not None] == [code]
+
+
 @pytest.mark.asyncio
 async def test_generate_content_async_with_model_override(
     mock_acompletion, lite_llm_instance
@@ -5954,7 +6022,7 @@ def test_parse_tool_calls_from_text_indented_think_block_keeps_code(text):
 @pytest.mark.parametrize(
     ("prefix", "expected_content"),
     [
-        ("Wait - run `bar: ", "Wait - run `bar:"),
+        ("Wait - run `bar: ", "Wait - run `bar: "),
         (
             "Here is an unclosed fence:\n```\n",
             "Here is an unclosed fence:\n```",
@@ -5984,7 +6052,7 @@ def test_split_message_content_parses_tool_call_with_code_marks_in_args(
 @pytest.mark.parametrize(
     ("prefix", "expected_content"),
     [
-        ("Wait - run `bar: ", "Wait - run `bar:"),
+        ("Wait - run `bar: ", "Wait - run `bar: "),
         (
             "Here is an unclosed fence:\n```\n",
             "Here is an unclosed fence:\n```",
@@ -6106,7 +6174,7 @@ def test_split_message_content_run_of_calls_stops_at_indented_code():
   })
 
   assert [tool_call.function.name for tool_call in tool_calls] == ["alpha"]
-  assert content == quoted
+  assert content == "    " + quoted
 
 
 def test_split_message_content_prefers_existing_structured_calls():
