@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock
 
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.run_config import RunConfig
 from google.adk.apps.app import EventsCompactionConfig
 from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
 from google.adk.events.event import Event
@@ -408,3 +409,192 @@ async def test_compaction_request_processor_aborts_cleanly(mode: str):
     assert cancelled.is_set()
   assert not ic.token_compaction_checked
   svc.append_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_compaction_request_processor_counts_llm_call_against_budget():
+  session = Session(
+      app_name='app',
+      user_id='user',
+      id='session',
+      events=[
+          _create_event(timestamp=1.0, invocation_id='inv1', text='e1'),
+          _create_event(timestamp=2.0, invocation_id='inv2', text='e2'),
+          _create_event(
+              timestamp=3.0,
+              invocation_id='inv3',
+              text='e3',
+              prompt_token_count=100,
+              author='agent',
+          ),
+      ],
+  )
+  session_service = AsyncMock(spec=BaseSessionService)
+  mock_summarizer = AsyncMock(spec=LlmEventSummarizer)
+  mock_summarizer.maybe_summarize_events.return_value = Event(
+      author='compactor', invocation_id=Event.new_id()
+  )
+  invocation_context = InvocationContext(
+      invocation_id='invocation',
+      agent=LlmAgent(name='agent'),
+      session=session,
+      session_service=session_service,
+      run_config=RunConfig(max_llm_calls=3),
+      events_compaction_config=EventsCompactionConfig(
+          summarizer=mock_summarizer,
+          token_threshold=50,
+          event_retention_size=1,
+      ),
+  )
+
+  assert invocation_context.remaining_llm_calls() == 3
+  async for _ in compaction.CompactionRequestProcessor().run_async(
+      invocation_context, LlmRequest()
+  ):
+    pass
+
+  assert invocation_context.token_compaction_checked
+  assert invocation_context.remaining_llm_calls() == 2
+  mock_summarizer.maybe_summarize_events.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('max_llm_calls,used_calls', [(1, 0), (2, 1), (1, 1)])
+async def test_compaction_request_processor_skips_when_fewer_than_two_calls_left(
+    max_llm_calls: int, used_calls: int
+):
+  session = Session(
+      app_name='app',
+      user_id='user',
+      id='session',
+      events=[
+          _create_event(timestamp=1.0, invocation_id='inv1', text='e1'),
+          _create_event(timestamp=2.0, invocation_id='inv2', text='e2'),
+          _create_event(
+              timestamp=3.0,
+              invocation_id='inv3',
+              text='e3',
+              prompt_token_count=100,
+              author='agent',
+          ),
+      ],
+  )
+  session_service = AsyncMock(spec=BaseSessionService)
+  mock_summarizer = AsyncMock(spec=LlmEventSummarizer)
+  invocation_context = InvocationContext(
+      invocation_id='invocation',
+      agent=LlmAgent(name='agent'),
+      session=session,
+      session_service=session_service,
+      run_config=RunConfig(max_llm_calls=max_llm_calls),
+      events_compaction_config=EventsCompactionConfig(
+          summarizer=mock_summarizer,
+          token_threshold=50,
+          event_retention_size=1,
+      ),
+  )
+  for _ in range(used_calls):
+    invocation_context.increment_llm_call_count()
+
+  before = invocation_context.remaining_llm_calls()
+  async for _ in compaction.CompactionRequestProcessor().run_async(
+      invocation_context, LlmRequest()
+  ):
+    pass
+
+  assert not invocation_context.token_compaction_checked
+  assert invocation_context.remaining_llm_calls() == before
+  mock_summarizer.maybe_summarize_events.assert_not_called()
+  session_service.append_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_compaction_request_processor_does_not_charge_when_below_threshold():
+  session = Session(
+      app_name='app',
+      user_id='user',
+      id='session',
+      events=[
+          _create_event(timestamp=1.0, invocation_id='inv1', text='e1'),
+          _create_event(
+              timestamp=2.0,
+              invocation_id='inv2',
+              text='e2',
+              prompt_token_count=10,
+              author='agent',
+          ),
+      ],
+  )
+  session_service = AsyncMock(spec=BaseSessionService)
+  mock_summarizer = AsyncMock(spec=LlmEventSummarizer)
+  invocation_context = InvocationContext(
+      invocation_id='invocation',
+      agent=LlmAgent(name='agent'),
+      session=session,
+      session_service=session_service,
+      run_config=RunConfig(max_llm_calls=3),
+      events_compaction_config=EventsCompactionConfig(
+          summarizer=mock_summarizer,
+          token_threshold=50,
+          event_retention_size=1,
+      ),
+  )
+
+  async for _ in compaction.CompactionRequestProcessor().run_async(
+      invocation_context, LlmRequest()
+  ):
+    pass
+
+  assert not invocation_context.token_compaction_checked
+  assert invocation_context.remaining_llm_calls() == 3
+  mock_summarizer.maybe_summarize_events.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('max_llm_calls', [0, -1])
+async def test_compaction_request_processor_allows_unbounded_max_llm_calls(
+    max_llm_calls: int,
+):
+  session = Session(
+      app_name='app',
+      user_id='user',
+      id='session',
+      events=[
+          _create_event(timestamp=1.0, invocation_id='inv1', text='e1'),
+          _create_event(timestamp=2.0, invocation_id='inv2', text='e2'),
+          _create_event(
+              timestamp=3.0,
+              invocation_id='inv3',
+              text='e3',
+              prompt_token_count=100,
+              author='agent',
+          ),
+      ],
+  )
+  session_service = AsyncMock(spec=BaseSessionService)
+  mock_summarizer = AsyncMock(spec=LlmEventSummarizer)
+  mock_summarizer.maybe_summarize_events.return_value = Event(
+      author='compactor', invocation_id=Event.new_id()
+  )
+  invocation_context = InvocationContext(
+      invocation_id='invocation',
+      agent=LlmAgent(name='agent'),
+      session=session,
+      session_service=session_service,
+      run_config=RunConfig(max_llm_calls=max_llm_calls),
+      events_compaction_config=EventsCompactionConfig(
+          summarizer=mock_summarizer,
+          token_threshold=50,
+          event_retention_size=1,
+      ),
+  )
+
+  assert invocation_context.remaining_llm_calls() is None
+  async for _ in compaction.CompactionRequestProcessor().run_async(
+      invocation_context, LlmRequest()
+  ):
+    pass
+
+  assert invocation_context.token_compaction_checked
+  assert invocation_context.remaining_llm_calls() is None
+  mock_summarizer.maybe_summarize_events.assert_awaited_once()

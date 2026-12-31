@@ -24,7 +24,9 @@ from typing import AsyncGenerator
 
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 from google.adk.agents.llm_agent import Agent
+from google.adk.agents.run_config import RunConfig
 from google.adk.apps.app import App
 from google.adk.apps.app import EventsCompactionConfig
 from google.adk.apps.base_events_summarizer import BaseEventsSummarizer
@@ -32,6 +34,8 @@ from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.events.event_actions import EventCompaction
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
 from google.adk.sessions.database_session_service import DatabaseSessionService
@@ -568,3 +572,217 @@ async def test_plugin_turns_compaction_on_for_one_session(make_config):
   )
 
   assert await _compactions_after_one_turn(app) == {"on": 1, "off": 0}
+
+
+class _CountingScriptedLlm(BaseLlm):
+  """Records every model request and distinguishes agent steps from summaries."""
+
+  requests: list[str] = []
+  stop_after_steps: int | None = None
+  summary_text: str | None = "a summary"
+
+  async def generate_content_async(self, llm_request, stream=False):
+    del stream
+    is_summary = not llm_request.config.tools
+    if is_summary:
+      self.requests.append("summary")
+      if self.summary_text is None:
+        yield LlmResponse(content=None)
+        return
+      yield LlmResponse(
+          content=Content(role="model", parts=[Part(text=self.summary_text)]),
+          usage_metadata=types.GenerateContentResponseUsageMetadata(
+              prompt_token_count=100, total_token_count=101
+          ),
+      )
+      return
+
+    step_num = sum(1 for req in self.requests if req == "step") + 1
+    self.requests.append("step")
+    if self.stop_after_steps is not None and step_num >= self.stop_after_steps:
+      part = Part(text="final answer")
+    else:
+      part = Part(
+          function_call=types.FunctionCall(
+              id=f"c{len(self.requests)}", name="_act_tool", args={}
+          )
+      )
+    yield LlmResponse(
+        content=Content(role="model", parts=[part]),
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=1000, total_token_count=1001
+        ),
+    )
+
+
+def _act_tool() -> str:
+  """Simple tool used to drive multi-step runs."""
+  return "done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limit", "expected_requests"),
+    [
+        (1, ["step"]),
+        (2, ["step", "step"]),
+        (3, ["step", "summary", "step"]),
+        (4, ["step", "summary", "step", "step"]),
+        (5, ["step", "summary", "step", "summary", "step"]),
+    ],
+)
+async def test_token_threshold_compaction_respects_max_llm_calls(
+    limit: int, expected_requests: list[str]
+):
+  """Compaction counts against max_llm_calls and skips when 1 call remains."""
+  llm = _CountingScriptedLlm(model="scripted", requests=[])
+  app = App(
+      name="test_app",
+      root_agent=Agent(name="agent", model=llm, tools=[_act_tool]),
+      events_compaction_config=EventsCompactionConfig(
+          summarizer=LlmEventSummarizer(llm=llm),
+          token_threshold=500,
+          event_retention_size=1,
+      ),
+  )
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(
+      app_name="test_app", user_id="u1"
+  )
+  runner = Runner(app=app, session_service=session_service)
+
+  with pytest.raises(LlmCallsLimitExceededError):
+    async for _ in runner.run_async(
+        user_id="u1",
+        session_id=session.id,
+        run_config=RunConfig(max_llm_calls=limit),
+        new_message=types.UserContent("hi"),
+    ):
+      pass
+
+  assert llm.requests == expected_requests
+  assert len(llm.requests) == limit
+
+
+@pytest.mark.asyncio
+async def test_token_threshold_compaction_skips_when_last_call_finishes_turn():
+  """With 1 call left, skipping compaction lets the final step complete."""
+  llm = _CountingScriptedLlm(model="scripted", requests=[], stop_after_steps=2)
+  app = App(
+      name="test_app",
+      root_agent=Agent(name="agent", model=llm, tools=[_act_tool]),
+      events_compaction_config=EventsCompactionConfig(
+          summarizer=LlmEventSummarizer(llm=llm),
+          token_threshold=500,
+          event_retention_size=1,
+      ),
+  )
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(
+      app_name="test_app", user_id="u1"
+  )
+  runner = Runner(app=app, session_service=session_service)
+
+  events = [
+      event
+      async for event in runner.run_async(
+          user_id="u1",
+          session_id=session.id,
+          run_config=RunConfig(max_llm_calls=2),
+          new_message=types.UserContent("hi"),
+      )
+  ]
+
+  assert llm.requests == ["step", "step"]
+  assert any(
+      e.content
+      and e.content.parts
+      and e.content.parts[0].text == "final answer"
+      for e in events
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "compaction_mode", ["sliding_window", "token_threshold"]
+)
+async def test_post_invocation_compaction_respects_max_llm_calls(
+    compaction_mode: str,
+):
+  """Post-invocation compaction skips at 0 remaining calls and counts at >=1."""
+  for limit, expected_requests in (
+      (1, ["step"]),
+      (2, ["step", "summary"]),
+  ):
+    llm = _CountingScriptedLlm(
+        model="scripted", requests=[], stop_after_steps=1
+    )
+    if compaction_mode == "sliding_window":
+      config = EventsCompactionConfig(
+          summarizer=LlmEventSummarizer(llm=llm),
+          compaction_interval=1,
+          overlap_size=0,
+      )
+    else:
+      config = EventsCompactionConfig(
+          summarizer=LlmEventSummarizer(llm=llm),
+          token_threshold=500,
+          event_retention_size=0,
+      )
+    app = App(
+        name="test_app",
+        root_agent=Agent(name="agent", model=llm, tools=[_act_tool]),
+        events_compaction_config=config,
+    )
+    session_service = InMemorySessionService()
+    session = await session_service.create_session(
+        app_name="test_app", user_id="u1"
+    )
+    runner = Runner(app=app, session_service=session_service)
+
+    async for _ in runner.run_async(
+        user_id="u1",
+        session_id=session.id,
+        run_config=RunConfig(max_llm_calls=limit),
+        new_message=types.UserContent("hi"),
+    ):
+      pass
+
+    assert llm.requests == expected_requests
+
+
+@pytest.mark.asyncio
+async def test_post_invocation_compaction_fallback_does_not_exceed_limit():
+  """If token-threshold summary returns None at 1 call left, sliding-window skips."""
+  llm = _CountingScriptedLlm(
+      model="scripted",
+      requests=[],
+      stop_after_steps=1,
+      summary_text=None,
+  )
+  app = App(
+      name="test_app",
+      root_agent=Agent(name="agent", model=llm, tools=[_act_tool]),
+      events_compaction_config=EventsCompactionConfig(
+          summarizer=LlmEventSummarizer(llm=llm),
+          token_threshold=500,
+          event_retention_size=0,
+          compaction_interval=1,
+          overlap_size=0,
+      ),
+  )
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(
+      app_name="test_app", user_id="u1"
+  )
+  runner = Runner(app=app, session_service=session_service)
+
+  async for _ in runner.run_async(
+      user_id="u1",
+      session_id=session.id,
+      run_config=RunConfig(max_llm_calls=2),
+      new_message=types.UserContent("hi"),
+  ):
+    pass
+
+  assert llm.requests == ["step", "summary"]
