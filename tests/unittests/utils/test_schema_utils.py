@@ -21,7 +21,10 @@ import time
 import types as py_types
 from typing import Annotated
 from typing import Any
+from typing import get_origin
+from typing import Literal
 from typing import Optional
+from typing import Union
 import warnings
 
 from google.adk.agents.llm_agent import LlmAgent
@@ -40,6 +43,7 @@ from google.adk.utils._schema_utils import is_list_of_basemodel
 from google.adk.utils._schema_utils import lowercase_schema_types
 from google.adk.utils._schema_utils import preprocess_args
 from google.adk.utils._schema_utils import schema_to_json_schema
+from google.adk.utils._schema_utils import SchemaType
 from google.adk.utils._schema_utils import validate_node_data
 from google.adk.utils._schema_utils import validate_schema
 from google.adk.utils._schema_utils import validate_schema_field
@@ -1864,6 +1868,80 @@ class TestPreprocessArgs:
     result = preprocess_args(raw_args, None)
     assert result == raw_args
     assert result is not raw_args
+
+
+def test_schema_type_is_unwrapped_schema_union():
+  """Field annotations stay inspectable as the plain GenAI union."""
+  assert SchemaType is types.SchemaUnion
+  assert get_origin(LlmAgent.model_fields["output_schema"].annotation) in (
+      Union,
+      py_types.UnionType,
+  )
+
+
+@pytest.mark.parametrize(
+    "schema, expected",
+    [
+        (Literal["yes", "no"], {"enum": ["yes", "no"], "type": "string"}),
+        (
+            Annotated[int, Field(gt=0)],
+            {"exclusiveMinimum": 0, "type": "integer"},
+        ),
+    ],
+)
+def test_schema_to_json_schema_keeps_alias_constraints(schema, expected):
+  """Literal values and Annotated constraints reach the JSON schema."""
+  assert schema_to_json_schema(schema) == expected
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        Literal["yes", "no"],
+        Annotated[SampleModel, Field(title="Answer")],
+        Annotated[int, Field(gt=0)],
+    ],
+)
+def test_validate_schema_field_preserves_typing_alias(schema):
+  """The field validator keeps typing aliases instead of coercing them."""
+
+  class Model(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    schema_field: SchemaType | None = None
+    _validate = field_validator("schema_field", mode="wrap")(
+        classmethod(validate_schema_field)
+    )
+
+  model = Model(schema_field=schema)
+
+  assert model.schema_field is schema
+  assert model.model_dump()["schema_field"] is schema
+
+
+def test_constrained_subclass_field_validates_typing_alias():
+  """Subclass field constraints still run on typing aliases."""
+
+  def deny(value):
+    raise ValueError("denied")
+
+  class ConstrainedRequestInput(RequestInput):
+    response_schema: Annotated[
+        types.SchemaUnion | None, AfterValidator(deny)
+    ] = None
+
+  with pytest.raises(ValidationError, match="denied"):
+    ConstrainedRequestInput(response_schema=Literal["a", "b"])
+
+
+def test_narrowed_subclass_field_does_not_pass_typing_alias_through():
+  """A field narrowed to types.Schema validates aliases as a Schema."""
+
+  class SchemaOnlyAgent(LlmAgent):
+    output_schema: types.Schema | None = None
+
+  agent = SchemaOnlyAgent(name="agent", output_schema=Literal["a", "b"])
+
+  assert isinstance(agent.output_schema, types.Schema)
 
 
 class TestAppendResponseSchemaToDescription:
