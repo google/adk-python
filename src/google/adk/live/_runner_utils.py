@@ -127,6 +127,14 @@ async def run_node_live(
     early_exit_result = await ic.plugin_manager.run_before_run_callback(
         invocation_context=ic
     )
+    if isinstance(early_exit_result, Event):
+      yield await runner._process_and_append_event(  # pylint: disable=protected-access
+          event=early_exit_result,
+          invocation_context=ic,
+          is_live_call=True,
+      )
+      completed_cleanly = True
+      return
     if isinstance(early_exit_result, types.Content):
       early_exit_event = Event(
           invocation_id=ic.invocation_id,

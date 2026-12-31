@@ -1694,7 +1694,13 @@ class Runner:
       early_exit_result = await plugin_manager.run_before_run_callback(
           invocation_context=invocation_context
       )
-      if isinstance(early_exit_result, types.Content):
+      if isinstance(early_exit_result, Event):
+        yield await self._process_and_append_event(
+            event=early_exit_result,
+            invocation_context=invocation_context,
+            is_live_call=is_live_call,
+        )
+      elif isinstance(early_exit_result, types.Content):
         early_exit_event = Event(
             invocation_id=invocation_context.invocation_id,
             author='model',

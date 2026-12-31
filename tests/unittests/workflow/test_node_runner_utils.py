@@ -171,6 +171,53 @@ async def test_run_node_async_halts_on_early_exit_from_plugin():
   assert events[0].content.parts[0].text == "blocked by safety"
 
 
+async def test_run_node_async_halts_on_event_from_before_run_plugin():
+  """Returning an Event from before_run_callback halts execution early."""
+  session_service = InMemorySessionService()
+  node = _SimpleTestNode("test_node")
+
+  class EarlyExitPlugin(BasePlugin):
+
+    def __init__(self):
+      super().__init__(name="early_exit")
+
+    async def before_run_callback(
+        self, *, invocation_context: InvocationContext
+    ) -> Event | None:
+      return Event(
+          invocation_id=invocation_context.invocation_id,
+          author="plugin",
+          content=types.Content(
+              role="model", parts=[types.Part(text="blocked by event")]
+          ),
+      )
+
+  app = App(
+      name="test_app",
+      root_agent=BaseAgent(name="root_agent"),
+      plugins=[EarlyExitPlugin()],
+  )
+  runner = Runner(app=app, session_service=session_service)
+
+  session = await session_service.create_session(
+      app_name="test_app", user_id="user_1", session_id="session_1"
+  )
+
+  events = []
+  async for event in _node_runner_utils.run_node_async(
+      runner,
+      user_id="user_1",
+      session_id="session_1",
+      node=node,
+      session=session,
+  ):
+    events.append(event)
+
+  assert len(events) == 1
+  assert events[0].author == "plugin"
+  assert events[0].content.parts[0].text == "blocked by event"
+
+
 async def test_run_node_async_notifies_plugins_on_failure():
   """An unhandled error in node execution notifies error plugins before re-raising."""
   session_service = InMemorySessionService()
