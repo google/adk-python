@@ -191,13 +191,6 @@ def _normalize_origin_scheme(scheme: str) -> str:
   return scheme
 
 
-def _strip_optional_quotes(value: str) -> str:
-  """Strip a single pair of wrapping quotes from a header value."""
-  if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-    return value[1:-1]
-  return value
-
-
 def _get_scope_header(
     scope: Mapping[str, Any], header_name: bytes
 ) -> str | None:
@@ -280,31 +273,13 @@ def _is_local_client(scope: Mapping[str, Any]) -> bool:
 
 def _get_request_origin(scope: Mapping[str, Any]) -> str | None:
   """Compute the effective origin for the current HTTP/WebSocket request."""
-  forwarded = _get_scope_header(scope, b"forwarded")
-  if forwarded is not None:
-    proto = None
-    host = None
-    for element in forwarded.split(",", 1)[0].split(";"):
-      if "=" not in element:
-        continue
-      name, value = element.split("=", 1)
-      if name.strip().lower() == "proto":
-        proto = _strip_optional_quotes(value.strip())
-      elif name.strip().lower() == "host":
-        host = _strip_optional_quotes(value.strip())
-    if proto is not None and host is not None:
-      return f"{_normalize_origin_scheme(proto)}://{host}"
-
-  host = _get_scope_header(scope, b"x-forwarded-host")
-  if host is None:
-    host = _get_scope_header(scope, b"host")
+  # Only the real Host header and connection scheme: browsers can set
+  # Forwarded and X-Forwarded-* headers on cross-origin requests.
+  host = _get_scope_header(scope, b"host")
   if host is None:
     return None
-
-  proto = _get_scope_header(scope, b"x-forwarded-proto")
-  if proto is None:
-    proto = scope.get("scheme", "http")
-  return f"{_normalize_origin_scheme(proto)}://{host}"
+  scheme = _normalize_origin_scheme(scope.get("scheme", "http"))
+  return f"{scheme}://{host}"
 
 
 def _get_allowed_request_hosts(
@@ -426,10 +401,7 @@ def _is_foreign_origin(
   origin = _get_scope_header(scope, b"origin")
   if origin is None or origin in allowed_literal_origins:
     return False
-  # Only the real Host header: a cross-origin fetch may set X-Forwarded-Host.
-  host = _get_scope_header(scope, b"host")
-  scheme = _normalize_origin_scheme(scope.get("scheme", "http"))
-  return origin != f"{scheme}://{host}"
+  return origin != _get_request_origin(scope)
 
 
 def _reject_foreign_origin() -> None:
