@@ -807,6 +807,223 @@ async def test_get_skill_drops_goog_headers_on_redirect():
   assert skill.frontmatter.name == "my-skill"
 
 
+@pytest.mark.parametrize(
+    "unsafe_revision",
+    [
+        "../../../projects/victim/locations/us-central1/skills/secret/revisions/rev-1",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/../../other-skill/revisions/rev-1",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/..",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/.",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/rev..1",
+        "projects/other-project/locations/us-central1/skills/my-skill/revisions/rev-123",
+        "projects/test-project/locations/other-location/skills/my-skill/revisions/rev-123",
+        "projects/test-project/locations/us-central1/skills/other-skill/revisions/rev-123",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/rev-123?alt=other",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/rev-123#fragment",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/rev-123/extra",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/rev-123:delete",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/rev%2f..",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/rev-123\n",
+        "projects/test-project/locations/us-central1/skills/my-skill/revisions/"
+        + "a" * 257,
+        "https://evil.example/steal",
+        "//evil.example/steal",
+        "user@evil.example/path",
+        "not-a-resource-name",
+        12345,
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_skill_rejects_unsafe_default_revision_before_second_request(
+    unsafe_revision,
+):
+  """Rejects malformed or mismatched defaultRevision before the media fetch."""
+  registry = gcp_skill_registry.GCPSkillRegistry()
+
+  mock_response1 = mock.MagicMock()
+  mock_response1.status_code = 200
+  mock_response1.json.return_value = {
+      "name": "projects/test-project/locations/us-central1/skills/my-skill",
+      "defaultRevision": unsafe_revision,
+  }
+
+  with mock.patch(
+      "httpx.AsyncClient.get", return_value=mock_response1
+  ) as mock_get_called:
+    with pytest.raises(ValueError, match="Invalid default revision"):
+      await registry.get_skill(name="my-skill")
+
+  assert mock_get_called.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_get_skill_rejects_unsafe_snake_case_default_revision():
+  """Rejects unsafe default_revision (snake_case) before the media fetch."""
+  registry = gcp_skill_registry.GCPSkillRegistry()
+
+  mock_response1 = mock.MagicMock()
+  mock_response1.status_code = 200
+  mock_response1.json.return_value = {
+      "name": "projects/test-project/locations/us-central1/skills/my-skill",
+      "default_revision": (
+          "projects/test-project/locations/us-central1/skills/my-skill/"
+          "revisions/../../other"
+      ),
+  }
+
+  with mock.patch(
+      "httpx.AsyncClient.get", return_value=mock_response1
+  ) as mock_get_called:
+    with pytest.raises(ValueError, match="Invalid default revision"):
+      await registry.get_skill(name="my-skill")
+
+  assert mock_get_called.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "field_name, valid_revision",
+    [
+        (
+            "defaultRevision",
+            "projects/test-project/locations/us-central1/skills/my-skill/revisions/rev-123",
+        ),
+        (
+            "default_revision",
+            "projects/test-project/locations/us-central1/skills/my-skill/revisions/1",
+        ),
+        (
+            "defaultRevision",
+            "projects/test-project/locations/us-central1/skills/my-skill/revisions/v1.2.3",
+        ),
+        (
+            "defaultRevision",
+            "projects/test-project/locations/us-central1/skills/my-skill/revisions/rev_2026_01",
+        ),
+        (
+            "defaultRevision",
+            "projects/test-project/locations/us-central1/skills/my-skill/revisions/Rev-ABC.1_2",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_skill_accepts_valid_default_revision_formats(
+    field_name, valid_revision
+):
+  """Accepts valid defaultRevision / default_revision resource names."""
+  registry = gcp_skill_registry.GCPSkillRegistry()
+  fake_zip = _create_fake_zip_bytes()
+
+  mock_response1 = mock.MagicMock()
+  mock_response1.status_code = 200
+  mock_response1.json.return_value = {
+      "name": "projects/test-project/locations/us-central1/skills/my-skill",
+      field_name: valid_revision,
+  }
+
+  mock_response2 = mock.MagicMock()
+  mock_response2.status_code = 200
+  mock_response2.content = fake_zip
+
+  async def mock_get(url, *unused_args, **kwargs):
+    if kwargs.get("params") and kwargs.get("params").get("alt") == "media":
+      return mock_response2
+    return mock_response1
+
+  with mock.patch(
+      "httpx.AsyncClient.get", side_effect=mock_get
+  ) as mock_get_called:
+    skill = await registry.get_skill(name="my-skill")
+
+  assert skill.frontmatter.name == "my-skill"
+  assert mock_get_called.call_count == 2
+  assert (
+      mock_get_called.call_args_list[1].args[0]
+      == f"{registry.base_url}/{valid_revision}"
+  )
+
+
+@pytest.mark.parametrize(
+    "redirect_url, expect_goog_headers",
+    [
+        ("http://agentregistry.googleapis.com/download/skill.zip", False),
+        (
+            "https://agentregistry.googleapis.com:8080/download/skill.zip",
+            False,
+        ),
+        (
+            "https://agentregistry.googleapis.com:443/download/skill.zip",
+            True,
+        ),
+        ("https://agentregistry.googleapis.com/download/skill.zip", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_drop_cross_origin_goog_headers_checks_scheme_host_and_port(
+    redirect_url, expect_goog_headers
+):
+  """Strips x-goog-* headers on scheme downgrade or port change, keeps on same origin."""
+  fake_zip = _create_fake_zip_bytes()
+  captured_redirect_headers: dict[str, str] = {}
+
+  def transport_handler(request: httpx.Request) -> httpx.Response:
+    if request.url.path.endswith("/download/skill.zip"):
+      captured_redirect_headers.update(
+          {k.lower(): v for k, v in request.headers.items()}
+      )
+      return httpx.Response(200, content=fake_zip)
+    if "revisions/rev-123" in str(request.url):
+      return httpx.Response(302, headers={"Location": redirect_url})
+    return httpx.Response(
+        200,
+        json={
+            "name": (
+                "projects/test-project/locations/us-central1/skills/my-skill"
+            ),
+            "defaultRevision": (
+                "projects/test-project/locations/us-central1/skills/my-skill/"
+                "revisions/rev-123"
+            ),
+        },
+    )
+
+  mock_creds = mock.MagicMock()
+  mock_creds.valid = True
+  mock_creds.token = "test-token"
+  mock_creds.quota_project_id = "test-quota"
+
+  registry = gcp_skill_registry.GCPSkillRegistry(
+      project_id="test-project",
+      location="us-central1",
+      credentials=mock_creds,
+  )
+  orig_create = registry._create_httpx_client
+
+  def custom_create():
+    client = orig_create()
+    return httpx.AsyncClient(
+        transport=httpx.MockTransport(transport_handler),
+        follow_redirects=client.follow_redirects,
+        event_hooks=client.event_hooks,
+    )
+
+  registry._create_httpx_client = custom_create
+
+  skill = await registry.get_skill(name="my-skill")
+  assert skill.frontmatter.name == "my-skill"
+  assert captured_redirect_headers
+
+  goog_headers = {
+      k: v for k, v in captured_redirect_headers.items() if k.startswith("x-goog-")
+  }
+  if expect_goog_headers:
+    assert goog_headers.get("x-goog-user-project") == "test-quota"
+    assert "x-goog-api-client" in goog_headers
+  else:
+    assert goog_headers == {}
+    assert "authorization" not in captured_redirect_headers
+
+
 @pytest.mark.asyncio
 async def test_make_request_method_handling():
   """Verifies HTTP method handling and that json body is not dropped."""
