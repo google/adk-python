@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import gc
 import sys
@@ -23,9 +24,13 @@ import threading
 from typing import AsyncGenerator
 from unittest import mock
 
+from google.adk.models import CircuitBreakerConfig
+from google.adk.models import CircuitSnapshot
+from google.adk.models import CircuitState
 from google.adk.models import FallbackModel
 from google.adk.models import registry as llm_registry
 from google.adk.models._capabilities import LlmCapabilities
+from google.adk.models._circuit_breaker import CircuitBreakerTracker
 from google.adk.models._fallback_model import _SNAPSHOT_PRIVATE
 from google.adk.models._fallback_model import _status_code
 from google.adk.models._fallback_model import _UNSNAPSHOTTED_PRIVATE
@@ -1125,3 +1130,1004 @@ def test_supports_dynamic_instruction_routing_requires_all_delegates():
       )._supports_dynamic_instruction_routing()
     finally:
       LLMRegistry.resolve.cache_clear()
+
+
+def test_circuit_breaker_config_defaults_and_validation():
+  """CircuitBreakerConfig enforces positive bounds and forbids extras."""
+  default = CircuitBreakerConfig()
+  assert default.failure_threshold == 3
+  assert default.recovery_timeout_seconds == 30.0
+  assert default.half_open_max_probes == 1
+  assert default.success_threshold == 1
+
+  with pytest.raises(pydantic.ValidationError):
+    CircuitBreakerConfig(failure_threshold=0)
+  with pytest.raises(pydantic.ValidationError):
+    CircuitBreakerConfig(recovery_timeout_seconds=0.0)
+  with pytest.raises(pydantic.ValidationError):
+    CircuitBreakerConfig(half_open_max_probes=0)
+  with pytest.raises(pydantic.ValidationError):
+    CircuitBreakerConfig(success_threshold=0)
+  with pytest.raises(pydantic.ValidationError):
+    CircuitBreakerConfig(unknown_option=1)
+
+
+def test_circuit_snapshot_is_frozen_and_forbids_extra():
+  """CircuitSnapshot is immutable and rejects unknown fields."""
+  snap = CircuitSnapshot(
+      index=0,
+      model='primary',
+      state=CircuitState.CLOSED,
+      consecutive_failures=0,
+      consecutive_successes=0,
+      in_flight_probes=0,
+      open_until_monotonic=None,
+  )
+  with pytest.raises(pydantic.ValidationError):
+    snap.state = CircuitState.OPEN
+  with pytest.raises(pydantic.ValidationError):
+    CircuitSnapshot(
+        index=0,
+        model='primary',
+        state=CircuitState.CLOSED,
+        consecutive_failures=0,
+        consecutive_successes=0,
+        in_flight_probes=0,
+        open_until_monotonic=None,
+        extra_field=True,
+    )
+
+
+def test_circuit_breaker_model_dump_round_trips():
+  """FallbackModel serializes and restores its circuit_breaker config."""
+  fallback = FallbackModel(
+      models=['gemini-3.1-pro-preview', 'gemini-3.5-flash'],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=2,
+          recovery_timeout_seconds=15.0,
+          half_open_max_probes=2,
+          success_threshold=3,
+      ),
+  )
+
+  restored = FallbackModel.model_validate(fallback.model_dump())
+
+  assert restored.circuit_breaker == fallback.circuit_breaker
+  assert len(restored.circuit_states()) == 2
+  assert restored.circuit_states()[0].state == CircuitState.CLOSED
+
+
+def test_circuit_states_and_reset_when_circuit_breaker_disabled():
+  """Inspecting and resetting circuits is safe when circuit_breaker is None."""
+  fallback = FallbackModel(models=[_FakeLlm(model='a'), _FakeLlm(model='b')])
+
+  states = fallback.circuit_states()
+  fallback.reset_circuits()
+
+  assert [s.state for s in states] == [CircuitState.CLOSED, CircuitState.CLOSED]
+  assert [s.model for s in states] == ['a', 'b']
+
+
+async def test_circuit_opens_after_threshold_and_skips_primary(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Consecutive retriable failures open the circuit and route to backup."""
+  now = 100.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  primary = _failing('primary', _rate_limited())
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=2, recovery_timeout_seconds=30.0
+      ),
+  )
+
+  # First two calls try primary, fail, and fall back to backup.
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].state == CircuitState.CLOSED
+  assert fallback.circuit_states()[0].consecutive_failures == 1
+
+  await _collect(fallback, _request())
+  snap = fallback.circuit_states()[0]
+  assert snap.state == CircuitState.OPEN
+  assert snap.consecutive_failures == 2
+  assert snap.open_until_monotonic == 130.0
+
+  # Third call during cooldown skips primary completely.
+  responses = await _collect(fallback, _request())
+  assert [r.content.parts[0].text for r in responses] == ['backup']
+  assert len(primary.seen_request_models) == 2
+  assert len(backup.seen_request_models) == 3
+
+
+async def test_non_retriable_error_does_not_count_toward_circuit_opening():
+  """Non-retriable errors and errors without status leave circuits closed."""
+  primary = _failing('primary', genai_errors.ClientError(400, {}))
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(failure_threshold=1),
+  )
+
+  with pytest.raises(genai_errors.ClientError):
+    await _collect(fallback, _request())
+
+  primary.error = ValueError('boom')
+  with pytest.raises(ValueError):
+    await _collect(fallback, _request())
+
+  snap = fallback.circuit_states()[0]
+  assert snap.state == CircuitState.CLOSED
+  assert snap.consecutive_failures == 0
+
+
+async def test_success_resets_consecutive_failure_count():
+  """A successful call resets consecutive_failures before the threshold."""
+  primary = _failing('primary', _rate_limited())
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(failure_threshold=2),
+  )
+
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].consecutive_failures == 1
+
+  primary.error = None
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].consecutive_failures == 0
+
+  primary.error = _rate_limited()
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].state == CircuitState.CLOSED
+  assert fallback.circuit_states()[0].consecutive_failures == 1
+
+
+async def test_circuit_transitions_to_half_open_and_closes_on_probe_success(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """After cooldown expires, a probe recovers the circuit back to closed."""
+  now = 100.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  primary = _failing('primary', _rate_limited())
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=10.0
+      ),
+  )
+
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].state == CircuitState.OPEN
+
+  # Advance past cooldown and restore primary health.
+  now = 110.0
+  primary.error = None
+  responses = await _collect(fallback, _request())
+
+  assert [r.content.parts[0].text for r in responses] == ['primary']
+  snap = fallback.circuit_states()[0]
+  assert snap.state == CircuitState.CLOSED
+  assert snap.consecutive_failures == 0
+  assert snap.consecutive_successes == 0
+  assert snap.in_flight_probes == 0
+  assert snap.open_until_monotonic is None
+
+
+async def test_half_open_requires_success_threshold_to_close(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Circuit stays half-open until success_threshold probes succeed."""
+  now = 50.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  primary = _failing('primary', _rate_limited())
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1,
+          recovery_timeout_seconds=10.0,
+          success_threshold=2,
+      ),
+  )
+
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].state == CircuitState.OPEN
+
+  now = 60.0
+  primary.error = None
+
+  await _collect(fallback, _request())
+  mid = fallback.circuit_states()[0]
+  assert mid.state == CircuitState.HALF_OPEN
+  assert mid.consecutive_successes == 1
+  assert mid.in_flight_probes == 0
+
+  await _collect(fallback, _request())
+  done = fallback.circuit_states()[0]
+  assert done.state == CircuitState.CLOSED
+  assert done.consecutive_failures == 0
+  assert done.consecutive_successes == 0
+
+
+async def test_half_open_probe_failure_reopens_circuit(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """A failing probe in half-open immediately re-opens the circuit."""
+  now = 10.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  primary = _failing('primary', _rate_limited())
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=20.0
+      ),
+  )
+
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].open_until_monotonic == 30.0
+
+  now = 30.0
+  responses = await _collect(fallback, _request())
+  assert [r.content.parts[0].text for r in responses] == ['backup']
+
+  snap = fallback.circuit_states()[0]
+  assert snap.state == CircuitState.OPEN
+  assert snap.open_until_monotonic == 50.0
+  assert snap.in_flight_probes == 0
+
+
+async def test_half_open_limits_concurrent_probes_and_routes_others_to_backup(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Concurrent callers skip a busy half-open entry past max probes."""
+  now = 100.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  probe_started = asyncio.Event()
+  allow_probe_finish = asyncio.Event()
+
+  class _SlowProbeLlm(_FakeLlm):
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      self.seen_request_models.append(llm_request.model)
+      if self.error is not None:
+        raise self.error
+      probe_started.set()
+      await allow_probe_finish.wait()
+      yield self._response()
+
+  primary = _SlowProbeLlm(model='primary', error=_rate_limited())
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1,
+          recovery_timeout_seconds=10.0,
+          half_open_max_probes=1,
+      ),
+  )
+
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].state == CircuitState.OPEN
+
+  now = 110.0
+  primary.error = None
+  probe_task = asyncio.create_task(_collect(fallback, _request()))
+  await probe_started.wait()
+
+  mid = fallback.circuit_states()[0]
+  assert mid.state == CircuitState.HALF_OPEN
+  assert mid.in_flight_probes == 1
+
+  # While the single probe is in flight, another caller bypasses primary.
+  second_responses = await _collect(fallback, _request())
+  assert [r.content.parts[0].text for r in second_responses] == ['backup']
+  assert len(primary.seen_request_models) == 2
+
+  allow_probe_finish.set()
+  probe_responses = await probe_task
+  assert [r.content.parts[0].text for r in probe_responses] == ['primary']
+  assert fallback.circuit_states()[0].state == CircuitState.CLOSED
+  assert fallback.circuit_states()[0].in_flight_probes == 0
+
+
+@pytest.mark.parametrize(
+    'outcome',
+    ['cancel', 'abandon', 'non_retriable'],
+)
+async def test_half_open_probe_is_released_without_leak(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+):
+  """Unsettled probe slots are released on cancellation, close, or 4xx."""
+  now = 100.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  started = asyncio.Event()
+  gate = asyncio.Event()
+
+  class _ProbeLlm(_FakeLlm):
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      self.seen_request_models.append(llm_request.model)
+      if self.error is not None:
+        raise self.error
+      if outcome == 'abandon':
+        yield self._response()
+        yield self._response()
+        return
+      started.set()
+      await gate.wait()
+      yield self._response()
+
+  primary = _ProbeLlm(model='primary', error=_rate_limited())
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=10.0
+      ),
+  )
+
+  await _collect(fallback, _request())
+  now = 110.0
+
+  if outcome == 'non_retriable':
+    primary.error = genai_errors.ClientError(400, {})
+    with pytest.raises(genai_errors.ClientError):
+      await _collect(fallback, _request())
+  elif outcome == 'abandon':
+    primary.error = None
+    async with contextlib.aclosing(
+        fallback.generate_content_async(_request(), stream=True)
+    ) as agen:
+      async for _ in agen:
+        break
+  else:
+    primary.error = None
+    task = asyncio.create_task(_collect(fallback, _request()))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await task
+
+  snap = fallback.circuit_states()[0]
+  assert snap.state == CircuitState.HALF_OPEN
+  assert snap.in_flight_probes == 0
+
+
+async def test_mid_stream_retriable_error_handling_for_probe_and_closed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Mid-stream retriable errors re-open probes and release closed calls."""
+  now = 10.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  primary = _failing('primary', _rate_limited(), error_after=1)
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=15.0
+      ),
+  )
+
+  # When CLOSED (not a probe), mid-stream retriable error does not open circuit.
+  with pytest.raises(genai_errors.ClientError):
+    await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].state == CircuitState.CLOSED
+  assert not backup.seen_request_models
+
+  # Open primary via pre-yield error, enter HALF_OPEN, then fail mid-stream.
+  primary.error_after = 0
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].state == CircuitState.OPEN
+
+  now = 25.0
+  primary.error_after = 1
+  with pytest.raises(genai_errors.ClientError):
+    await _collect(fallback, _request())
+
+  snap = fallback.circuit_states()[0]
+  assert snap.state == CircuitState.OPEN
+  assert snap.open_until_monotonic == 40.0
+  assert snap.in_flight_probes == 0
+
+
+async def test_multiple_half_open_probes_release_unused_backup_probe(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """When multiple models are half-open and primary passes, backup releases."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  first = _failing('first', _rate_limited())
+  second = _failing('second', _rate_limited())
+  fallback = FallbackModel(
+      models=[first, second],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=10.0
+      ),
+  )
+
+  with pytest.raises(genai_errors.ClientError):
+    await _collect(fallback, _request())
+
+  assert [s.state for s in fallback.circuit_states()] == [
+      CircuitState.OPEN,
+      CircuitState.OPEN,
+  ]
+
+  now = 10.0
+  first.error = None
+  responses = await _collect(fallback, _request())
+  assert [r.content.parts[0].text for r in responses] == ['first']
+
+  states = fallback.circuit_states()
+  assert states[0].state == CircuitState.CLOSED
+  assert states[0].in_flight_probes == 0
+  assert states[1].state == CircuitState.HALF_OPEN
+  assert states[1].in_flight_probes == 0
+
+
+async def test_all_circuits_open_falls_back_gracefully_ordered_by_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """When all models are open or busy, models try by earliest expiry."""
+  now = 100.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  tracker = CircuitBreakerTracker(
+      CircuitBreakerConfig(failure_threshold=1, recovery_timeout_seconds=10.0)
+  )
+  # Put index 2 into busy HALF_OPEN (in_flight_probes == 1, deadline=None),
+  # index 0 open until 120, and index 1 open until 112.
+  tracker.record_failure(2, is_probe=False)
+  now = 110.0
+  acquired = tracker.acquire_candidates(3)
+  # 0 and 1 are CLOSED, 2 transitions to HALF_OPEN and acquires a probe.
+  assert acquired == [(0, False), (1, False), (2, True)]
+
+  tracker.record_failure(0, is_probe=False)  # open until 120.0
+  now = 102.0
+  tracker.record_failure(1, is_probe=False)  # open until 112.0
+
+  # At now=111.0, index 1 expires earliest (112), index 0 next (120), index 2 is
+  # busy probing (None -> after finite deadlines).
+  now = 111.0
+  candidates = tracker.acquire_candidates(3)
+  assert candidates == [(1, False), (0, False), (2, False)]
+
+
+async def test_all_circuits_open_still_tries_and_recovers_in_fallback_model(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """An all-open FallbackModel still tries models rather than failing."""
+  now = 100.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  primary = _failing('primary', _rate_limited())
+  backup = _failing('backup', genai_errors.ServerError(503, {}))
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=30.0
+      ),
+  )
+
+  with pytest.raises(genai_errors.ServerError):
+    await _collect(fallback, _request())
+
+  assert [s.state for s in fallback.circuit_states()] == [
+      CircuitState.OPEN,
+      CircuitState.OPEN,
+  ]
+
+  # Both are in cooldown, yet a succeeding backup still serves and recovers.
+  now = 105.0
+  backup.error = None
+  responses = await _collect(fallback, _request())
+  assert [r.content.parts[0].text for r in responses] == ['backup']
+  assert fallback.circuit_states()[1].state == CircuitState.CLOSED
+
+
+async def test_duplicate_model_names_track_circuits_independently(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Duplicate model names keep independent per-index circuits."""
+  now = 10.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  region_a = _failing('gemini-3.5-flash', _rate_limited())
+  region_b = _FakeLlm(model='gemini-3.5-flash')
+  fallback = FallbackModel(
+      models=[region_a, region_b],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=30.0
+      ),
+  )
+
+  await _collect(fallback, _request())
+  await _collect(fallback, _request())
+
+  states = fallback.circuit_states()
+  assert states[0].state == CircuitState.OPEN
+  assert states[1].state == CircuitState.CLOSED
+  assert len(region_a.seen_request_models) == 1
+  assert len(region_b.seen_request_models) == 2
+
+  fallback.reset_circuits()
+  assert [s.state for s in fallback.circuit_states()] == [
+      CircuitState.CLOSED,
+      CircuitState.CLOSED,
+  ]
+
+
+async def test_connect_uses_circuit_breaker_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Fresh connect() calls open circuits on error and probe after cooldown."""
+  now = 100.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  primary = _LiveLlm(model='primary', connect_error=_rate_limited())
+  backup = _LiveLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=20.0
+      ),
+  )
+
+  async with fallback.connect(_request()) as conn:
+    assert conn.model == 'backup'
+  assert fallback.circuit_states()[0].state == CircuitState.OPEN
+
+  # During cooldown, primary is skipped.
+  async with fallback.connect(_request()) as conn:
+    assert conn.model == 'backup'
+  assert len(primary.log) == 1
+
+  # After cooldown, primary is probed and closes on connect.
+  now = 120.0
+  primary.connect_error = None
+  async with fallback.connect(_request()) as conn:
+    assert conn.model == 'primary'
+  assert fallback.circuit_states()[0].state == CircuitState.CLOSED
+  assert fallback.circuit_states()[0].in_flight_probes == 0
+
+
+async def test_connect_releases_probe_on_non_retriable_error(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Non-retriable connect errors release any acquired half-open probe."""
+  now = 100.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  primary = _LiveLlm(model='primary', connect_error=_rate_limited())
+  backup = _LiveLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=10.0
+      ),
+  )
+
+  async with fallback.connect(_request()):
+    pass
+
+  now = 110.0
+  primary.connect_error = genai_errors.ClientError(400, {})
+  with pytest.raises(genai_errors.ClientError):
+    async with fallback.connect(_request()):
+      pass
+
+  snap = fallback.circuit_states()[0]
+  assert snap.state == CircuitState.HALF_OPEN
+  assert snap.in_flight_probes == 0
+
+
+async def test_connect_resumption_never_skips_pinned_owner(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """A live reconnect with a resumption handle bypasses circuit skipping."""
+  now = 100.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  primary = _LiveLlm(model='primary')
+  backup = _LiveLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=30.0
+      ),
+  )
+
+  # Force backup's circuit OPEN via a failed fresh connect attempt.
+  primary.connect_error = _rate_limited()
+  backup.connect_error = genai_errors.ServerError(503, {})
+  with pytest.raises(genai_errors.ServerError):
+    async with fallback.connect(_request()):
+      pass
+  assert fallback.circuit_states()[1].state == CircuitState.OPEN
+
+  # Now reconnect with backup's resumption handle while backup is healthy again
+  # and still within cooldown: it must still connect to backup, not skip it.
+  backup.connect_error = None
+  async with fallback.connect(_resuming_request('backup', 'h-1')) as conn:
+    assert conn.model == 'backup'
+
+
+def test_circuit_breaker_tracker_thread_safety():
+  """Concurrent tracker operations keep probe counts non-negative and valid."""
+  tracker = CircuitBreakerTracker(
+      CircuitBreakerConfig(
+          failure_threshold=2,
+          recovery_timeout_seconds=0.001,
+          half_open_max_probes=2,
+          success_threshold=1,
+      )
+  )
+  errors: list[Exception] = []
+
+  def _worker(worker_id: int) -> None:
+    try:
+      for step in range(50):
+        candidates = tracker.acquire_candidates(3)
+        for index, is_probe in candidates:
+          if (worker_id + step + index) % 5 == 0:
+            tracker.record_failure(index, is_probe=is_probe)
+          elif (worker_id + step + index) % 5 == 1:
+            tracker.release_probe(index, is_probe=is_probe)
+          else:
+            tracker.record_success(index, is_probe=is_probe)
+    except Exception as exc:  # pylint: disable=broad-except
+      errors.append(exc)
+
+  threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+  for thread in threads:
+    thread.start()
+  for thread in threads:
+    thread.join()
+
+  assert not errors
+  snaps = tracker.snapshots(['m0', 'm1', 'm2'])
+  assert all(snap.in_flight_probes == 0 for snap in snaps)
+
+
+def test_late_probe_success_does_not_cancel_newer_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """A late half-open probe success while OPEN releases slot without closing."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  tracker = CircuitBreakerTracker(
+      CircuitBreakerConfig(
+          failure_threshold=1,
+          recovery_timeout_seconds=30.0,
+          half_open_max_probes=2,
+      )
+  )
+  tracker.record_failure(0, is_probe=False)
+
+  now = 31.0
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+
+  now = 32.0
+  tracker.record_failure(0, is_probe=True)
+  assert (
+      tracker.snapshots(['primary', 'backup'])[0].open_until_monotonic == 62.0
+  )
+
+  now = 33.0
+  tracker.record_success(0, is_probe=True)
+
+  primary = tracker.snapshots(['primary', 'backup'])[0]
+  assert primary.state == CircuitState.OPEN
+  assert primary.open_until_monotonic == 62.0
+  assert primary.in_flight_probes == 0
+  assert tracker.acquire_candidates(2) == [(1, False)]
+
+
+def test_late_probe_failure_does_not_extend_newer_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """A late half-open probe failure while OPEN does not bump failures/expiry."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  tracker = CircuitBreakerTracker(
+      CircuitBreakerConfig(
+          failure_threshold=1,
+          recovery_timeout_seconds=30.0,
+          half_open_max_probes=2,
+      )
+  )
+  tracker.record_failure(0, is_probe=False)
+
+  now = 31.0
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+
+  now = 32.0
+  tracker.record_failure(0, is_probe=True)
+
+  now = 35.0
+  tracker.record_failure(0, is_probe=True)
+
+  primary = tracker.snapshots(['primary', 'backup'])[0]
+  assert primary.state == CircuitState.OPEN
+  assert primary.open_until_monotonic == 62.0
+  assert primary.consecutive_failures == 2
+  assert primary.in_flight_probes == 0
+
+
+def test_late_probe_success_after_close_preserves_new_failure_count(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """A late probe success after circuit closed does not reset new failures."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  tracker = CircuitBreakerTracker(
+      CircuitBreakerConfig(
+          failure_threshold=2,
+          recovery_timeout_seconds=10.0,
+          half_open_max_probes=2,
+      )
+  )
+  tracker.record_failure(0, is_probe=False)
+  tracker.record_failure(0, is_probe=False)
+
+  now = 10.0
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+
+  tracker.record_success(0, is_probe=True)
+  tracker.record_failure(0, is_probe=False)
+  tracker.record_success(0, is_probe=True)
+
+  primary = tracker.snapshots(['primary', 'backup'])[0]
+  assert primary.state == CircuitState.CLOSED
+  assert primary.consecutive_failures == 1
+  assert primary.in_flight_probes == 0
+
+
+@pytest.mark.parametrize('stale_outcome', ['success', 'failure'])
+def test_stale_probe_from_prior_half_open_window_ignored(
+    monkeypatch: pytest.MonkeyPatch, stale_outcome: str
+):
+  """A probe from an older HALF_OPEN window cannot mutate a newer window."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  tracker = CircuitBreakerTracker(
+      CircuitBreakerConfig(
+          failure_threshold=1,
+          recovery_timeout_seconds=30.0,
+          half_open_max_probes=2,
+      )
+  )
+  tracker.record_failure(0, is_probe=False)
+
+  # Window 1 at t=31: acquire probe1 and probe2.
+  now = 31.0
+  _, _, gen1 = tracker.acquire_attempts(2)[0]
+  _, _, gen2 = tracker.acquire_attempts(2)[0]
+  assert gen1 == gen2
+
+  # Probe 1 fails at t=32 -> OPEN until t=62.
+  now = 32.0
+  tracker.record_failure(0, is_probe=True, probe_generation=gen1)
+
+  # Window 2 at t=63: acquire probe3 while stale probe2 is still in flight.
+  now = 63.0
+  _, _, gen3 = tracker.acquire_attempts(2)[0]
+  assert gen3 != gen2
+  assert tracker.snapshots(['primary', 'backup'])[0].in_flight_probes == 2
+
+  # Stale probe2 returns during window 2: releases slot, leaves window 2 alone.
+  now = 64.0
+  if stale_outcome == 'success':
+    tracker.record_success(0, is_probe=True, probe_generation=gen2)
+  else:
+    tracker.record_failure(0, is_probe=True, probe_generation=gen2)
+
+  snap = tracker.snapshots(['primary', 'backup'])[0]
+  assert snap.state == CircuitState.HALF_OPEN
+  assert snap.consecutive_successes == 0
+  assert snap.in_flight_probes == 1
+
+  # Window 2's own probe still closes the circuit cleanly.
+  tracker.record_success(0, is_probe=True, probe_generation=gen3)
+  snap = tracker.snapshots(['primary', 'backup'])[0]
+  assert snap.state == CircuitState.CLOSED
+  assert snap.in_flight_probes == 0
+
+
+async def test_fallback_model_late_probe_after_reset_does_not_affect_new_probe(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """A probe in flight across reset_circuits() does not corrupt a new probe."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  stale_started = asyncio.Event()
+  release_stale = asyncio.Event()
+  fresh_started = asyncio.Event()
+  release_fresh = asyncio.Event()
+  call_count = 0
+
+  class _GatedLlm(_FakeLlm):
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      nonlocal call_count
+      self.seen_request_models.append(llm_request.model)
+      call_count += 1
+      if call_count == 1:
+        raise _rate_limited()
+      if call_count == 2:
+        stale_started.set()
+        await release_stale.wait()
+        raise _rate_limited()
+      fresh_started.set()
+      await release_fresh.wait()
+      yield self._response()
+
+  primary = _GatedLlm(model='primary')
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=10.0
+      ),
+  )
+
+  # Call 1 opens primary.
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].state == CircuitState.OPEN
+
+  # Call 2 starts a HALF_OPEN probe and pauses.
+  now = 10.0
+  stale_task = asyncio.create_task(_collect(fallback, _request()))
+  await stale_started.wait()
+  assert fallback.circuit_states()[0].in_flight_probes == 1
+
+  # Reset circuits, open again, and start a fresh probe.
+  fallback.reset_circuits()
+  assert fallback.circuit_states()[0].state == CircuitState.CLOSED
+  call_count = 0
+  await _collect(fallback, _request())
+  now = 20.0
+  call_count = 2
+  fresh_task = asyncio.create_task(_collect(fallback, _request()))
+  await fresh_started.wait()
+  assert fallback.circuit_states()[0].in_flight_probes == 1
+
+  # Stale probe fails while fresh probe is in flight: must leave fresh alone.
+  release_stale.set()
+  await stale_task
+  mid = fallback.circuit_states()[0]
+  assert mid.state == CircuitState.HALF_OPEN
+  assert mid.in_flight_probes == 1
+
+  # Fresh probe finishes and closes the circuit cleanly.
+  release_fresh.set()
+  await fresh_task
+  end = fallback.circuit_states()[0]
+  assert end.state == CircuitState.CLOSED
+  assert end.in_flight_probes == 0
+
+
+async def test_fallback_model_late_probe_success_keeps_newer_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Two concurrent HALF_OPEN probes: failure keeps cooldown on late success."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  both_started = asyncio.Event()
+  allow_fail = asyncio.Event()
+  allow_succeed = asyncio.Event()
+  attempts = 0
+
+  class _ConcurrentProbeLlm(_FakeLlm):
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      nonlocal attempts
+      self.seen_request_models.append(llm_request.model)
+      attempts += 1
+      current = attempts
+      if current == 1:
+        raise _rate_limited()
+      if current == 3:
+        both_started.set()
+      if current == 2:
+        await allow_fail.wait()
+        raise _rate_limited()
+      await allow_succeed.wait()
+      yield self._response()
+
+  primary = _ConcurrentProbeLlm(model='primary')
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1,
+          recovery_timeout_seconds=30.0,
+          half_open_max_probes=2,
+      ),
+  )
+
+  # t=0: primary fails and opens until t=30.
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].open_until_monotonic == 30.0
+
+  # t=31: launch two concurrent probes.
+  now = 31.0
+  probe1 = asyncio.create_task(_collect(fallback, _request()))
+  probe2 = asyncio.create_task(_collect(fallback, _request()))
+  await both_started.wait()
+
+  # t=32: probe1 fails -> reopens until t=62.
+  now = 32.0
+  allow_fail.set()
+  await probe1
+  assert fallback.circuit_states()[0].state == CircuitState.OPEN
+  assert fallback.circuit_states()[0].open_until_monotonic == 62.0
+
+  # t=33: probe2 succeeds late -> must not clear cooldown until t=62.
+  now = 33.0
+  allow_succeed.set()
+  await probe2
+  snap = fallback.circuit_states()[0]
+  assert snap.state == CircuitState.OPEN
+  assert snap.open_until_monotonic == 62.0
+  assert snap.in_flight_probes == 0
+
+  # Next request skips primary and uses backup directly.
+  backup_before = len(backup.seen_request_models)
+  primary_before = len(primary.seen_request_models)
+  responses = await _collect(fallback, _request())
+  assert [r.content.parts[0].text for r in responses] == ['backup']
+  assert len(primary.seen_request_models) == primary_before
+  assert len(backup.seen_request_models) == backup_before + 1
+
+

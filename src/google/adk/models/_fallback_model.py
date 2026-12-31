@@ -40,6 +40,10 @@ from ..features import experimental
 from ..features import FeatureName
 from ..utils.context_utils import Aclosing
 from ._capabilities import LlmCapabilities
+from ._circuit_breaker import CircuitBreakerConfig
+from ._circuit_breaker import CircuitBreakerTracker
+from ._circuit_breaker import CircuitSnapshot
+from ._circuit_breaker import CircuitState
 from .base_llm import BaseLlm
 from .llm_response import LlmResponse
 from .registry import LLMRegistry
@@ -54,6 +58,24 @@ logger = logging.getLogger('google_adk.' + __name__)
 def _model_name(entry: str | BaseLlm) -> str:
   """Returns the model name for an entry of :attr:`FallbackModel.models`."""
   return entry if isinstance(entry, str) else entry.model
+
+
+def _release_unsettled_probes(
+    tracker: CircuitBreakerTracker | None,
+    unsettled: dict[int, int | None],
+    *,
+    exclude_index: int | None = None,
+) -> None:
+  """Releases any remaining unsettled probe slots."""
+  if tracker is None or not unsettled:
+    return
+  for index in list(unsettled):
+    if index == exclude_index:
+      continue
+    probe_generation = unsettled.pop(index)
+    tracker.release_probe(
+        index, is_probe=True, probe_generation=probe_generation
+    )
 
 
 _SNAPSHOT_PRIVATE = (
@@ -290,6 +312,9 @@ class FallbackModel(BaseLlm):
   retriable_status_codes: frozenset[int] = DEFAULT_STATUS_CODES
   """The HTTP status codes that cause the next model to be tried."""
 
+  circuit_breaker: CircuitBreakerConfig | None = None
+  """Optional circuit-breaker configuration for per-model cooldowns."""
+
   model: str = ''
   """The primary model's name. Derived from :attr:`models`; do not set it.
 
@@ -302,6 +327,8 @@ class FallbackModel(BaseLlm):
   """
 
   _resolved: dict[str, BaseLlm] = PrivateAttr(default_factory=dict)
+
+  _circuit_tracker: CircuitBreakerTracker | None = PrivateAttr(default=None)
 
   _live_owner: list[tuple[weakref.ref[LlmRequest], int]] = PrivateAttr(
       default_factory=list
@@ -318,6 +345,35 @@ class FallbackModel(BaseLlm):
   *different* event loops can drop an entry, which costs that session its pin
   and sends it back to matching on the name.
   """
+
+  @override
+  def model_post_init(self, context: Any, /) -> None:
+    super().model_post_init(context)
+    if self.circuit_breaker is not None:
+      self._circuit_tracker = CircuitBreakerTracker(self.circuit_breaker)
+
+  def circuit_states(self) -> list[CircuitSnapshot]:
+    """Returns the current circuit-breaker snapshot for each model entry."""
+    model_names = [_model_name(entry) for entry in self.models]
+    if self._circuit_tracker is None:
+      return [
+          CircuitSnapshot(
+              index=index,
+              model=model_name,
+              state=CircuitState.CLOSED,
+              consecutive_failures=0,
+              consecutive_successes=0,
+              in_flight_probes=0,
+              open_until_monotonic=None,
+          )
+          for index, model_name in enumerate(model_names)
+      ]
+    return self._circuit_tracker.snapshots(model_names)
+
+  def reset_circuits(self) -> None:
+    """Resets all tracked circuit-breaker states back to closed."""
+    if self._circuit_tracker is not None:
+      self._circuit_tracker.reset()
 
   @model_validator(mode='after')
   def _derive_model_name_from_primary(self) -> FallbackModel:
@@ -378,60 +434,105 @@ class FallbackModel(BaseLlm):
         response has been yielded, which a streaming call can do partway
         through a turn.
     """
-    last_index = len(self.models) - 1
+    tracker = self._circuit_tracker
+    candidates = (
+        tracker.acquire_attempts(len(self.models))
+        if tracker is not None
+        else [(index, False, None) for index in range(len(self.models))]
+    )
+    last_position = len(candidates) - 1
+    unsettled: dict[int, int | None] = {
+        index: generation
+        for index, is_probe, generation in candidates
+        if is_probe
+    }
 
-    for index, entry in enumerate(self.models):
-      # Outside the try on purpose: a delegate that cannot even be built is a
-      # configuration error, and should be loud rather than fallen back from.
-      delegate = self._delegate(entry)
-      # Models edit the request in place before sending it — appending a user
-      # turn, preprocessing tools — so a failed attempt would otherwise hand
-      # its edits to the next model as if the caller had written them. Keep a
-      # snapshot while another model could still be tried; whichever model
-      # succeeds keeps its edits, which is what traces should show.
-      pristine = (
-          _RequestSnapshot.of(llm_request) if index < last_index else None
-      )
-      # Models read the name off the request, which the flow filled in from
-      # this wrapper. Point it at the delegate or it calls the wrong model.
-      llm_request.model = delegate.model
-      response_yielded = False
-      try:
-        # Aclosing so that a caller who stops early — a callback that raises,
-        # a client that goes away — closes the delegate's stream rather than
-        # leaving the provider connection to the loop's finaliser. Every other
-        # link in this chain does the same.
-        async with Aclosing(
-            delegate.generate_content_async(llm_request, stream)
-        ) as agen:
-          async for llm_response in agen:
-            response_yielded = True
-            yield llm_response
-        return
-      # Broad by necessity: every provider SDK raises its own error type and
-      # this wraps all of them. `_should_fall_back` narrows it immediately,
-      # and anything it rejects propagates untouched.
-      except Exception as error:  # pylint: disable=broad-except
-        # `response_yielded` comes first: a streaming call can fail partway
-        # through a turn, and once part of this model's output has reached the
-        # caller, falling back would splice two models into one turn.
-        if response_yielded or not self._should_fall_back(error):
-          raise
-        # Non-None from here on: `_should_fall_back` matched it against
-        # `retriable_status_codes`.
-        status_code = _status_code(error)
-        if index == last_index:
-          # Every model has failed. Raising hands the last provider's error to
-          # the flow, where `LlmAgent.on_model_error_callback` can turn it into
-          # a response rather than end the invocation.
-          raise
-        logger.warning(
-            'Model %s failed with status %s; falling back to the next model.',
-            delegate.model,
-            status_code,
+    try:
+      for position, (index, is_probe, probe_generation) in enumerate(
+          candidates
+      ):
+        # Outside the try on purpose: a delegate that cannot even be built is
+        # a configuration error, and should be loud rather than fallen back
+        # from.
+        delegate = self._delegate(self.models[index])
+        # Models edit the request in place before sending it — appending a user
+        # turn, preprocessing tools — so a failed attempt would otherwise hand
+        # its edits to the next model as if the caller had written them. Keep a
+        # snapshot while another model could still be tried; whichever model
+        # succeeds keeps its edits, which is what traces should show.
+        pristine = (
+            _RequestSnapshot.of(llm_request)
+            if position < last_position
+            else None
         )
-        if pristine is not None:
-          pristine.restore(llm_request)
+        # Models read the name off the request, which the flow filled in from
+        # this wrapper. Point it at the delegate or it calls the wrong model.
+        llm_request.model = delegate.model
+        response_yielded = False
+        try:
+          # Aclosing so that a caller who stops early — a callback that
+          # raises, a client that goes away — closes the delegate's stream
+          # rather than leaving the provider connection to the loop's
+          # finaliser. Every other link in this chain does the same.
+          async with Aclosing(
+              delegate.generate_content_async(llm_request, stream)
+          ) as agen:
+            async for llm_response in agen:
+              if not response_yielded:
+                response_yielded = True
+                _release_unsettled_probes(
+                    tracker, unsettled, exclude_index=index
+                )
+              yield llm_response
+          if tracker is not None:
+            tracker.record_success(
+                index, is_probe=is_probe, probe_generation=probe_generation
+            )
+            unsettled.pop(index, None)
+            _release_unsettled_probes(tracker, unsettled)
+          return
+        # Broad by necessity: every provider SDK raises its own error type and
+        # this wraps all of them. `_should_fall_back` narrows it immediately,
+        # and anything it rejects propagates untouched.
+        except Exception as error:  # pylint: disable=broad-except
+          # `response_yielded` comes first: a streaming call can fail partway
+          # through a turn, and once part of this model's output has reached
+          # the caller, falling back would splice two models into one turn.
+          if response_yielded:
+            if (
+                tracker is not None
+                and is_probe
+                and self._should_fall_back(error)
+            ):
+              tracker.record_failure(
+                  index, is_probe=True, probe_generation=probe_generation
+              )
+              unsettled.pop(index, None)
+            raise
+          if not self._should_fall_back(error):
+            raise
+          if tracker is not None:
+            tracker.record_failure(
+                index, is_probe=is_probe, probe_generation=probe_generation
+            )
+            unsettled.pop(index, None)
+          # Non-None from here on: `_should_fall_back` matched it against
+          # `retriable_status_codes`.
+          status_code = _status_code(error)
+          if position == last_position:
+            # Every model has failed. Raising hands the last provider's error
+            # to the flow, where `LlmAgent.on_model_error_callback` can turn it
+            # into a response rather than end the invocation.
+            raise
+          logger.warning(
+              'Model %s failed with status %s; falling back to the next model.',
+              delegate.model,
+              status_code,
+          )
+          if pristine is not None:
+            pristine.restore(llm_request)
+    finally:
+      _release_unsettled_probes(tracker, unsettled)
 
   @override
   @asynccontextmanager
@@ -465,47 +566,81 @@ class FallbackModel(BaseLlm):
         model does not name exactly one entry of :attr:`models`.
       Exception: The last model's error, if no model accepted a connection.
     """
-    candidates = self._candidate_indexes(llm_request)
+    if _resumption_handle(llm_request) is not None:
+      active_tracker: CircuitBreakerTracker | None = None
+      candidates: list[tuple[int, bool, int | None]] = [
+          (index, False, None) for index in self._candidate_indexes(llm_request)
+      ]
+    else:
+      active_tracker = self._circuit_tracker
+      candidates = (
+          active_tracker.acquire_attempts(len(self.models))
+          if active_tracker is not None
+          else [(index, False, None) for index in range(len(self.models))]
+      )
     last_position = len(candidates) - 1
+    unsettled: dict[int, int | None] = {
+        index: generation
+        for index, is_probe, generation in candidates
+        if is_probe
+    }
 
     # The stack closes whichever connection was opened, on the normal path and
     # on one carrying an exception out of the caller's `async with` body. A
     # model that failed to connect registered nothing, so it needs no cleanup.
-    async with AsyncExitStack() as stack:
-      for position, index in enumerate(candidates):
-        delegate = self._delegate(self.models[index])
-        # Connecting edits the request as much as a turn does — Gemini writes
-        # speech_config, system_instruction, tools, thinking_config,
-        # safety_settings and http_options onto it. Some of those it writes
-        # only when the model has them, so without a rollback a backup that
-        # has none would inherit the primary's.
-        pristine = (
-            _RequestSnapshot.of(llm_request)
-            if position < last_position
-            else None
-        )
-        # Live models read the name off the request too, and Gemini rejects a
-        # request that has none.
-        llm_request.model = delegate.model
-        try:
-          connection = await stack.enter_async_context(
-              delegate.connect(llm_request)
+    try:
+      async with AsyncExitStack() as stack:
+        for position, (index, is_probe, probe_generation) in enumerate(
+            candidates
+        ):
+          delegate = self._delegate(self.models[index])
+          # Connecting edits the request as much as a turn does — Gemini writes
+          # speech_config, system_instruction, tools, thinking_config,
+          # safety_settings and http_options onto it. Some of those it writes
+          # only when the model has them, so without a rollback a backup that
+          # has none would inherit the primary's.
+          pristine = (
+              _RequestSnapshot.of(llm_request)
+              if position < last_position
+              else None
           )
-        except Exception as error:  # pylint: disable=broad-except
-          if position == last_position or not self._should_fall_back(error):
-            raise
-          logger.warning(
-              'Model %s failed to connect with status %s; falling back to the'
-              ' next model.',
-              delegate.model,
-              _status_code(error),
-          )
-          if pristine is not None:
-            pristine.restore(llm_request)
-          continue
-        self._remember_live_owner(llm_request, index)
-        yield connection
-        return
+          # Live models read the name off the request too, and Gemini rejects a
+          # request that has none.
+          llm_request.model = delegate.model
+          try:
+            connection = await stack.enter_async_context(
+                delegate.connect(llm_request)
+            )
+          except Exception as error:  # pylint: disable=broad-except
+            if not self._should_fall_back(error):
+              raise
+            if active_tracker is not None:
+              active_tracker.record_failure(
+                  index, is_probe=is_probe, probe_generation=probe_generation
+              )
+              unsettled.pop(index, None)
+            if position == last_position:
+              raise
+            logger.warning(
+                'Model %s failed to connect with status %s; falling back to'
+                ' the next model.',
+                delegate.model,
+                _status_code(error),
+            )
+            if pristine is not None:
+              pristine.restore(llm_request)
+            continue
+          if active_tracker is not None:
+            active_tracker.record_success(
+                index, is_probe=is_probe, probe_generation=probe_generation
+            )
+            unsettled.pop(index, None)
+            _release_unsettled_probes(active_tracker, unsettled)
+          self._remember_live_owner(llm_request, index)
+          yield connection
+          return
+    finally:
+      _release_unsettled_probes(active_tracker, unsettled)
 
   def _remember_live_owner(self, llm_request: LlmRequest, index: int) -> None:
     """Records that `index` opened the live session carried by `llm_request`."""
