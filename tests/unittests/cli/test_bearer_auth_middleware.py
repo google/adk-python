@@ -173,7 +173,7 @@ async def test_token_set_correct_bearer_is_accepted() -> None:
   assert send.body == b"downstream-ok"
 
 
-@pytest.mark.parametrize("public_path", ["/health", "/version"])
+@pytest.mark.parametrize("public_path", ["/health", "/ready", "/version"])
 @pytest.mark.asyncio
 async def test_token_set_public_paths_are_always_open(
     public_path: str,

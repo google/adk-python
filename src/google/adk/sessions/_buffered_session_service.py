@@ -252,6 +252,11 @@ class BufferedSessionService(BaseSessionService):
     return appended
 
   @override
+  async def check_ready(self) -> None:
+    """Checks the wrapped service, which holds the stored sessions."""
+    await self._delegate.check_ready()
+
+  @override
   async def flush_session(
       self, *, app_name: str, user_id: str, session_id: str
   ) -> None:
