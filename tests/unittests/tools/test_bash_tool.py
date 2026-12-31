@@ -402,6 +402,34 @@ class TestExecuteBashTool:
     assert result["returncode"] != 0
     assert (workspace / "out.bin").stat().st_size == 0
 
+  @pytest.mark.parametrize(
+      "rejected_limit", [resource.RLIMIT_CORE, resource.RLIMIT_AS]
+  )
+  @pytest.mark.asyncio
+  async def test_rejected_limit_does_not_disable_remaining_limits(
+      self, workspace, tool_context_confirmed, rejected_limit
+  ):
+    """The OS refusing one limit leaves the other configured limits enforced."""
+    policy = bash_tool.BashToolPolicy(
+        max_memory_bytes=1024 * 1024 * 1024, max_file_size_bytes=1000
+    )
+    tool = bash_tool.ExecuteBashTool(workspace=workspace, policy=policy)
+    real_setrlimit = resource.setrlimit
+
+    def _reject_one_limit(limit, limits):
+      if limit == rejected_limit:
+        raise ValueError("not allowed to raise maximum limit")
+      real_setrlimit(limit, limits)
+
+    with mock.patch("resource.setrlimit", _reject_one_limit):
+      result = await tool.run_async(
+          args={"command": "dd if=/dev/zero of=out.bin bs=1000 count=5"},
+          tool_context=tool_context_confirmed,
+      )
+
+    assert result["returncode"] != 0
+    assert (workspace / "out.bin").stat().st_size == 1000
+
 
 class TestExecuteBashToolFromConfig:
 
