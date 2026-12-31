@@ -1703,9 +1703,12 @@ async def test_run_live_reconnect_limit():
 
   flow = BaseLlmFlowForTesting()
 
-  with mock.patch.object(
-      _live_llm_flow, 'send_to_model', new_callable=AsyncMock
-  ) as mock_send:
+  with (
+      mock.patch.object(
+          _live_llm_flow, 'send_to_model', new_callable=AsyncMock
+      ),
+      mock.patch.object(_live_llm_flow, '_reconnect_delay', return_value=0),
+  ):
     with mock.patch(
         'google.adk.models.google_llm.Gemini.connect'
     ) as mock_connect:
@@ -1724,7 +1727,7 @@ async def test_run_live_reconnect_limit():
 
 @pytest.mark.asyncio
 async def test_run_live_reconnect_reset_attempt():
-  """Test that attempt counter is reset on successful connection establishment."""
+  """Test that attempt counter is reset once a connection delivers an event."""
   from google.adk.flows.llm_flows.base_llm_flow import DEFAULT_MAX_RECONNECT_ATTEMPTS
 
   real_model = Gemini()
@@ -1734,21 +1737,17 @@ async def test_run_live_reconnect_reset_attempt():
   async def mock_connect_impl(*args, **kwargs):
     nonlocal connection_cnt
     connection_cnt += 1
-    # Establish connection successfully on attempts 1, 2, and 5
+    # Connections 1, 2 and 5 are established and deliver an event
     if connection_cnt in (1, 2, 5):
       conn = mock.create_autospec(BaseLlmConnection, instance=True)
 
       async def mock_receive():
-        if connection_cnt == 1:
-          yield LlmResponse(
-              live_session_resumption_update=types.LiveServerSessionResumptionUpdate(
-                  new_handle='test_handle'
-              ),
-              turn_complete=True,
-          )
-        else:
-          if False:
-            yield
+        yield LlmResponse(
+            live_session_resumption_update=types.LiveServerSessionResumptionUpdate(
+                new_handle='test_handle'
+            ),
+            turn_complete=True,
+        )
         raise ConnectionClosed(None, None)
 
       conn.receive.side_effect = mock_receive
@@ -1765,9 +1764,12 @@ async def test_run_live_reconnect_reset_attempt():
 
   flow = BaseLlmFlowForTesting()
 
-  with mock.patch.object(
-      _live_llm_flow, 'send_to_model', new_callable=AsyncMock
-  ) as mock_send:
+  with (
+      mock.patch.object(
+          _live_llm_flow, 'send_to_model', new_callable=AsyncMock
+      ),
+      mock.patch.object(_live_llm_flow, '_reconnect_delay', return_value=0),
+  ):
     with mock.patch(
         'google.adk.models.google_llm.Gemini.connect'
     ) as mock_connect:
@@ -1777,11 +1779,11 @@ async def test_run_live_reconnect_reset_attempt():
         async for _ in flow.run_live(invocation_context):
           pass
 
-      # Connection 1: succeeds (resets to 1), yields handle, receive raises ConnectionClosed.
-      # Connection 2: succeeds (resets to 1), receive raises ConnectionClosed.
+      # Connection 1: delivers an event (resets to 1), receive raises ConnectionClosed.
+      # Connection 2: delivers an event (resets to 1), receive raises ConnectionClosed.
       # Connection 3: fails (attempt becomes 2)
       # Connection 4: fails (attempt becomes 3)
-      # Connection 5: succeeds (resets to 1), receive raises ConnectionClosed.
+      # Connection 5: delivers an event (resets to 1), receive raises ConnectionClosed.
       # Connection 6-10: fail. Connection 10 has attempt = 6 > DEFAULT_MAX_RECONNECT_ATTEMPTS (5), so raises and terminates.
       assert mock_connect.call_count == DEFAULT_MAX_RECONNECT_ATTEMPTS + 5
 
