@@ -137,9 +137,11 @@ The loop is a hill climb with no memory:
     validation set. That number becomes `overall_score`.
 
 So a run with `num_iterations=n` makes `n + 2` calls to `sample_and_score`: one
-baseline, `n` candidates, one final validation. Selection happens entirely on
-training scores; validation is measured once, at the end, and never influences
-which prompt is chosen.
+baseline, `n` candidates, one final validation. An iteration in which the
+optimizer model returns no text, for example because the response was blocked or
+hit its token limit, is skipped with a warning and makes no call. Selection
+happens entirely on training scores; validation is measured once, at the end,
+and never influences which prompt is chosen.
 
 Two consequences shape how you read a result. Each comparison
 uses a *different* random batch of size `batch_size`, so a candidate can win on
