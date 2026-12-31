@@ -209,6 +209,44 @@ def test_execute_sql_circular_row_fallback_to_string(mock_get_spanner_client):
   mock_spanner_client.close.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    ("row_count", "expected_rows", "expected_truncated"),
+    [(4, 4, False), (5, 5, False), (6, 5, True)],
+)
+@mock.patch("google.adk.tools.spanner.client.get_spanner_client", autospec=True)
+def test_execute_sql_flags_truncation_only_when_rows_were_cut_off(
+    mock_get_spanner_client: mock.MagicMock,
+    row_count: int,
+    expected_rows: int,
+    expected_truncated: bool,
+) -> None:
+  """Test execute_sql flags a result as truncated only past the row limit."""
+  mock_spanner_client = mock.MagicMock()
+  mock_instance = mock.MagicMock()
+  mock_database = mock.MagicMock()
+  mock_snapshot = mock.MagicMock()
+  mock_snapshot.execute_sql.return_value = iter([[i] for i in range(row_count)])
+  mock_database.snapshot.return_value.__enter__.return_value = mock_snapshot
+  mock_database.database_dialect = DatabaseDialect.GOOGLE_STANDARD_SQL
+  mock_instance.database.return_value = mock_database
+  mock_spanner_client.instance.return_value = mock_instance
+  mock_get_spanner_client.return_value = mock_spanner_client
+
+  result = spanner_utils.execute_sql(
+      project_id="test-project",
+      instance_id="test-instance",
+      database_id="test-database",
+      query="SELECT 1",
+      credentials=mock.Mock(),
+      settings=SpannerToolSettings(max_executed_query_result_rows=5),
+      tool_context=mock.Mock(),
+  )
+
+  assert result["status"] == "SUCCESS"
+  assert result["rows"] == [[i] for i in range(expected_rows)]
+  assert result.get("result_is_likely_truncated", False) is expected_truncated
+
+
 @mock.patch.object(spanner_utils, "embed_contents", autospec=True)
 def test_add_contents_additional_columns_list_mismatch(
     mock_embed_contents, spanner_tool_settings, mock_spanner_client
