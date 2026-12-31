@@ -1048,6 +1048,67 @@ class Runner:
         raise SessionNotFoundError(message)
     return session
 
+  async def _get_session_for_run(
+      self,
+      *,
+      user_id: str,
+      session_id: str,
+      run_config: RunConfig,
+      new_message: types.Content | None,
+      invocation_id: str | None,
+  ) -> Session:
+    """Loads the session for a run, honoring `run_config.get_session_config`.
+
+    A resume reads what already ran from the session events, so a window that
+    cuts into the resumed invocation would run its finished steps again. When
+    resuming, the window is extended back to that invocation's first event.
+    """
+    session = await self._get_or_create_session(
+        user_id=user_id,
+        session_id=session_id,
+        get_session_config=run_config.get_session_config,
+    )
+    if run_config.get_session_config is None:
+      return session
+
+    answers_call = bool(_get_function_responses_from_content(new_message))
+    if not answers_call and not invocation_id:
+      # A text reply to a paused task continues that task's invocation.
+      active_scope = _find_active_task_scope(session) if new_message else None
+      if active_scope is None:
+        return session
+      _, invocation_id = active_scope
+
+    # Read everything: only the full history shows where the invocation starts.
+    full_session = await self._get_or_create_session(
+        user_id=user_id, session_id=session_id
+    )
+    if new_message and answers_call:
+      invocation_id = (
+          self._resolve_invocation_id_from_fr(
+              full_session, new_message, strict=False
+          )
+          or invocation_id
+      )
+    window_ids = {event.id for event in session.events}
+    first_event = next(
+        (
+            event
+            for event in get_active_events(full_session.events)
+            if event.invocation_id == invocation_id
+        ),
+        None,
+    )
+    if first_event is None:
+      return session
+    events: list[Event] = []
+    in_resumed_range = False
+    for event in full_session.events:
+      in_resumed_range = in_resumed_range or event is first_event
+      if in_resumed_range or event.id in window_ids:
+        events.append(event)
+    return full_session.model_copy(update={'events': events})
+
   def run(
       self,
       *,
@@ -1278,10 +1339,12 @@ class Runner:
           raise ValueError(missing_input_error)
         session = existing_session
       else:
-        session = await self._get_or_create_session(
+        session = await self._get_session_for_run(
             user_id=user_id,
             session_id=session_id,
-            get_session_config=run_config.get_session_config,
+            run_config=run_config,
+            new_message=new_message,
+            invocation_id=invocation_id,
         )
 
       if (
@@ -1350,10 +1413,12 @@ class Runner:
     ) -> AsyncGenerator[Event, None]:
       if not invocation_id and new_message is None and self.auto_create_session:
         raise ValueError(missing_input_error)
-      session = await self._get_or_create_session(
+      session = await self._get_session_for_run(
           user_id=user_id,
           session_id=session_id,
-          get_session_config=run_config.get_session_config,
+          run_config=run_config,
+          new_message=new_message,
+          invocation_id=invocation_id,
       )
 
       if not invocation_id and new_message is None:
