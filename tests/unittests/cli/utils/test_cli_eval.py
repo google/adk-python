@@ -64,6 +64,11 @@ import pytest
             id="eval-set-id-with-selectors",
         ),
         pytest.param(
+            "my_eval_set:case1, case2 , case3",
+            {"my_eval_set": ["case1", "case2", "case3"]},
+            id="selectors-with-whitespace",
+        ),
+        pytest.param(
             "my_eval_set",
             {"my_eval_set": []},
             id="eval-set-id-without-selectors",

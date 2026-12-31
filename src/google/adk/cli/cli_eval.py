@@ -178,7 +178,9 @@ def parse_and_get_evals_to_run(
       eval_set = input_eval_set[:selector_separator_index]
       selector_list = input_eval_set[selector_separator_index + 1 :]
       evals = selector_list.split(":")[0].split(",")
-      evals = [s for s in evals if s.strip()]
+      # A quoted selector list is naturally written "case1, case2"; the
+      # spaces are separators, not part of the case ids.
+      evals = [s.strip() for s in evals if s.strip()]
 
     if eval_set not in eval_set_to_evals:
       eval_set_to_evals[eval_set] = []
