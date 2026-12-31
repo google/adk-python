@@ -32,7 +32,6 @@ from .context._contents import _get_current_turn_contents as _get_current_turn_c
 from .context._contents import _id_pairing_model_types as _id_pairing_model_types
 from .context._contents import _is_adk_framework_event as _is_adk_framework_event
 from .context._contents import _is_direct_transfer as _is_direct_transfer
-from .context._contents import _is_event_belongs_to_branch as _is_event_belongs_to_branch
 from .context._contents import _is_function_call_event as _is_function_call_event
 from .context._contents import _is_live_model_media_event_with_inline_data as _is_live_model_media_event_with_inline_data
 from .context._contents import _is_part_invisible as _is_part_invisible
@@ -42,6 +41,7 @@ from .context._contents import _should_include_event_in_context as _should_inclu
 from .context._contents import _SINGLE_TURN_NUDGE as _SINGLE_TURN_NUDGE
 from .context._contents import add_instructions_to_user_content as _add_instructions_to_user_content
 from .context._contents import is_auth_event as _is_auth_event
+from .context._contents import is_event_belongs_to_branch as _is_event_belongs_to_branch
 from .context._contents import logger as logger
 from .context._contents import request_processor as request_processor
 from .context._fencing import _present_other_agent_message as _present_other_agent_message

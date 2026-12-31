@@ -171,7 +171,6 @@ src/google/adk/flows/llm_flows/contents.py: google.adk.flows.llm_flows.context._
 src/google/adk/flows/llm_flows/contents.py: google.adk.flows.llm_flows.context._contents._id_pairing_model_types
 src/google/adk/flows/llm_flows/contents.py: google.adk.flows.llm_flows.context._contents._is_adk_framework_event
 src/google/adk/flows/llm_flows/contents.py: google.adk.flows.llm_flows.context._contents._is_direct_transfer
-src/google/adk/flows/llm_flows/contents.py: google.adk.flows.llm_flows.context._contents._is_event_belongs_to_branch
 src/google/adk/flows/llm_flows/contents.py: google.adk.flows.llm_flows.context._contents._is_function_call_event
 src/google/adk/flows/llm_flows/contents.py: google.adk.flows.llm_flows.context._contents._is_live_model_media_event_with_inline_data
 src/google/adk/flows/llm_flows/contents.py: google.adk.flows.llm_flows.context._contents._is_part_invisible
