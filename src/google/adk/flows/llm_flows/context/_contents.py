@@ -30,6 +30,7 @@ from ....events._isolation_scope import find_finished_scope_runs
 from ....events._node_path_builder import NodePathBuilder
 from ....events._rewind_events import get_active_events
 from ....events.event import Event
+from ....models import _openrouter_reasoning
 from ....models.base_llm import BaseLlm
 from ....models.llm_request import LlmRequest
 from ....utils._agent_mode import AgentMode
@@ -670,6 +671,10 @@ def _get_contents(
               strip_client_function_call_ids=not preserve_function_call_ids,
           )
       )
+      if event.author == agent_name and event.custom_metadata:
+        contents[-1] = _openrouter_reasoning.with_reasoning(
+            contents[-1], event.custom_metadata
+        )
 
   # for scoped agents (task / single_turn), prepend a
   # synthetic user-role content built from the originating FC's args.
