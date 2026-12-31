@@ -47,6 +47,7 @@ from ..events._internal_metadata import mark_restored
 from ..events._internal_metadata import public_event
 from ..events._internal_metadata import public_session
 from ..events._interrupts import index_open_interrupts
+from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..memory.base_memory_service import BaseMemoryService
 from ..platform.thread import create_thread
@@ -902,10 +903,12 @@ async def run_once_cli(
     # Find the last event with active interrupts. An interrupt that a later
     # user FunctionResponse already answered is no longer active, so a query
     # sent after it is a new message, not another answer to it.
-    open_interrupts = index_open_interrupts(session.events)
+    # Rewound events remain stored but are no longer part of the live history.
+    active_events = get_active_events(session.events)
+    open_interrupts = index_open_interrupts(active_events)
     interrupt_event = None
     interrupt_id = None
-    for e in reversed(session.events):
+    for e in reversed(active_events):
       active_ids = [
           i for i in e.long_running_tool_ids or () if i in open_interrupts
       ]
