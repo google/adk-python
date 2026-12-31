@@ -1247,6 +1247,170 @@ def test_stream_chunk_usage_metadata_carries_reasoning_and_cached() -> None:
   assert usage_metadata.cached_content_token_count == 64
 
 
+@pytest.mark.parametrize('finish_reason', ['stop', 'length'])
+def test_process_response_accepts_explicit_null_fields(
+    finish_reason: str,
+) -> None:
+  """Optional fields sent as JSON null are treated as absent."""
+  handler = ChatCompletionsResponseHandler()
+  response = {
+      'model': 'test-model',
+      'choices': [{
+          'index': 0,
+          'finish_reason': finish_reason,
+          'logprobs': {
+              'content': [
+                  {'token': 'hi', 'logprob': -0.1, 'top_logprobs': None}
+              ]
+          },
+          'message': {
+              'role': 'assistant',
+              'content': 'hi',
+              'tool_calls': None,
+          },
+      }],
+      'usage': None,
+  }
+
+  llm_response = handler.process_response(response)
+
+  assert llm_response.content.parts[0].text == 'hi'
+  assert llm_response.usage_metadata.total_token_count == 0
+  assert llm_response.logprobs_result.chosen_candidates[0].token == 'hi'
+  assert llm_response.logprobs_result.top_candidates == []
+
+
+def test_process_response_null_logprobs_content_is_no_logprobs() -> None:
+  """A logprobs object whose content is null yields no logprobs result."""
+  handler = ChatCompletionsResponseHandler()
+  response = {
+      'model': 'test-model',
+      'choices': [{
+          'index': 0,
+          'finish_reason': 'stop',
+          'logprobs': {'content': None, 'refusal': None},
+          'message': {'role': 'assistant', 'content': 'hi'},
+      }],
+  }
+
+  llm_response = handler.process_response(response)
+
+  assert llm_response.content.parts[0].text == 'hi'
+  assert llm_response.logprobs_result is None
+
+
+@pytest.mark.parametrize(
+    'first_token_top',
+    [{}, {'top_logprobs': None}, {'top_logprobs': []}],
+    ids=['absent', 'null', 'empty'],
+)
+def test_process_response_top_logprobs_stay_aligned_with_tokens(
+    first_token_top: dict[str, Any],
+) -> None:
+  """Each token gets a top_candidates row, even one without top_logprobs."""
+  handler = ChatCompletionsResponseHandler()
+  response = {
+      'model': 'test-model',
+      'choices': [{
+          'index': 0,
+          'finish_reason': 'stop',
+          'logprobs': {
+              'content': [
+                  {'token': 'A', 'logprob': -0.1, **first_token_top},
+                  {
+                      'token': 'B',
+                      'logprob': -0.2,
+                      'top_logprobs': [{'token': 'B', 'logprob': -0.2}],
+                  },
+              ]
+          },
+          'message': {'role': 'assistant', 'content': 'AB'},
+      }],
+  }
+
+  logprobs = handler.process_response(response).logprobs_result
+
+  assert [c.token for c in logprobs.chosen_candidates] == ['A', 'B']
+  assert [
+      [c.token for c in row.candidates] for row in logprobs.top_candidates
+  ] == [
+      [],
+      ['B'],
+  ]
+
+
+@pytest.mark.parametrize(
+    'extra_content',
+    [None, {'google': None}],
+    ids=['extra_content_null', 'google_null'],
+)
+@pytest.mark.parametrize('streaming', [False, True])
+def test_tool_call_accepts_null_extra_content(
+    extra_content: dict[str, Any] | None, streaming: bool
+) -> None:
+  """A tool call whose extra_content (or its google entry) is null still parses."""
+  handler = ChatCompletionsResponseHandler()
+  tool_call = {
+      'id': 'call_1',
+      'type': 'function',
+      'function': {'name': 'get_weather', 'arguments': '{"city": "Paris"}'},
+      'extra_content': extra_content,
+  }
+  if streaming:
+    chunks = [
+        {
+            'model': 'test-model',
+            'choices': [{
+                'index': 0,
+                'delta': {'role': 'assistant', 'tool_calls': [tool_call]},
+            }],
+        },
+        {
+            'model': 'test-model',
+            'choices': [
+                {'index': 0, 'delta': {}, 'finish_reason': 'tool_calls'}
+            ],
+        },
+    ]
+    responses = [r for chunk in chunks for r in handler.process_chunk(chunk)]
+    parts = responses[-1].content.parts
+  else:
+    response = {
+        'model': 'test-model',
+        'choices': [{
+            'index': 0,
+            'finish_reason': 'tool_calls',
+            'message': {
+                'role': 'assistant',
+                'content': None,
+                'tool_calls': [tool_call],
+            },
+        }],
+    }
+    parts = handler.process_response(response).content.parts
+
+  function_calls = [p.function_call for p in parts if p.function_call]
+  assert [fc.name for fc in function_calls] == ['get_weather']
+  assert function_calls[0].args == {'city': 'Paris'}
+
+
+def test_process_chunk_accepts_null_tool_calls() -> None:
+  """A streamed delta with tool_calls set to null is a plain text delta."""
+  handler = ChatCompletionsResponseHandler()
+  chunk = {
+      'model': 'test-model',
+      'choices': [{
+          'index': 0,
+          'delta': {'role': 'assistant', 'content': 'hi', 'tool_calls': None},
+          'finish_reason': 'stop',
+      }],
+  }
+
+  responses = list(handler.process_chunk(chunk))
+
+  assert responses[-1].content.parts[0].text == 'hi'
+
+
 def test_parse_response_usage_metadata_keeps_reported_zero() -> None:
   """A reported zero is kept; an unreported detail stays None."""
   client = CompletionsHTTPClient(base_url='http://test')
