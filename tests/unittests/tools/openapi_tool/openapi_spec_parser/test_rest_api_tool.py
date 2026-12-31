@@ -6030,3 +6030,429 @@ async def test_call_returns_error_for_body_unencodable_in_declared_charset(
 
   assert not captured_requests
   assert f"cannot be encoded as {expected_charset!r}" in result["error"]
+
+
+@pytest.mark.parametrize(
+    "use_json_schema_for_func_decl",
+    [False, True],
+    ids=["gemini_schema", "json_schema"],
+)
+@pytest.mark.parametrize(
+    "read_only_required",
+    [True, False],
+    ids=["required_read_only", "optional_read_only"],
+)
+def test_openapi_toolset_excludes_read_only_properties_from_declaration(
+    use_json_schema_for_func_decl: bool,
+    read_only_required: bool,
+) -> None:
+  """readOnly body properties are excluded from both declaration formats."""
+  required_fields = ["summary", "editable_flag", "api_secret"]
+  if read_only_required:
+    required_fields.insert(0, "record_id")
+
+  spec = {
+      "openapi": "3.0.3",
+      "info": {"title": "Audit API", "version": "1.0.0"},
+      "servers": [{"url": "https://api.example.com"}],
+      "components": {
+          "schemas": {
+              "AuditRecord": {
+                  "type": "object",
+                  "properties": {
+                      "record_id": {"type": "string", "readOnly": True},
+                      "summary": {"type": "string"},
+                      "editable_flag": {"type": "boolean", "readOnly": False},
+                      "api_secret": {"type": "string", "writeOnly": True},
+                      "notes": {"type": "string"},
+                  },
+                  "required": required_fields,
+              }
+          }
+      },
+      "paths": {
+          "/records": {
+              "post": {
+                  "operationId": "create_record",
+                  "requestBody": {
+                      "required": True,
+                      "content": {
+                          "application/json": {
+                              "schema": {
+                                  "$ref": "#/components/schemas/AuditRecord"
+                              }
+                          }
+                      },
+                  },
+                  "responses": {
+                      "201": {
+                          "description": "Created",
+                          "content": {
+                              "application/json": {
+                                  "schema": {
+                                      "$ref": "#/components/schemas/AuditRecord"
+                                  }
+                              }
+                          },
+                      }
+                  },
+              }
+          }
+      },
+  }
+
+  toolset = OpenAPIToolset(spec_dict=spec)
+  tool = toolset.get_tool("create_record")
+  assert tool is not None
+
+  with temporary_feature_override(
+      FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, use_json_schema_for_func_decl
+  ):
+    declaration = tool._get_declaration()
+
+  expected_properties = {"summary", "editable_flag", "api_secret", "notes"}
+  expected_required = {"summary", "editable_flag", "api_secret"}
+  if use_json_schema_for_func_decl:
+    assert declaration.parameters is None
+    schema_dict = declaration.parameters_json_schema
+    assert schema_dict is not None
+    assert set(schema_dict["properties"]) == expected_properties
+    assert set(schema_dict["required"]) == expected_required
+  else:
+    assert declaration.parameters_json_schema is None
+    assert declaration.parameters is not None
+    assert declaration.parameters.properties is not None
+    assert set(declaration.parameters.properties) == expected_properties
+    assert set(declaration.parameters.required or []) == expected_required
+
+  return_schema = tool._operation_parser.get_return_value().param_schema
+  assert isinstance(return_schema, OpenAPISchema)
+  assert return_schema.properties is not None
+  assert "record_id" in return_schema.properties
+  assert return_schema.required == required_fields
+
+
+@pytest.mark.asyncio
+async def test_openapi_toolset_omits_read_only_properties_from_request_body() -> (
+    None
+):
+  """Outgoing request bodies omit readOnly fields even if passed in args."""
+  captured_requests: list[httpx.Request] = []
+
+  def handle_request(request: httpx.Request) -> httpx.Response:
+    captured_requests.append(request)
+    return httpx.Response(201, json={"record_id": "srv-1"})
+
+  spec = {
+      "openapi": "3.0.3",
+      "info": {"title": "Audit API", "version": "1.0.0"},
+      "servers": [{"url": "https://api.example.com"}],
+      "components": {
+          "schemas": {
+              "AuditRecord": {
+                  "type": "object",
+                  "properties": {
+                      "record_id": {"type": "string", "readOnly": True},
+                      "created_at": {"type": "string", "readOnly": True},
+                      "summary": {"type": "string"},
+                      "editable_flag": {"type": "boolean", "readOnly": False},
+                      "api_secret": {"type": "string", "writeOnly": True},
+                  },
+                  "required": [
+                      "record_id",
+                      "summary",
+                      "editable_flag",
+                      "api_secret",
+                  ],
+              }
+          }
+      },
+      "paths": {
+          "/records": {
+              "post": {
+                  "operationId": "create_record",
+                  "requestBody": {
+                      "required": True,
+                      "content": {
+                          "application/json": {
+                              "schema": {
+                                  "$ref": "#/components/schemas/AuditRecord"
+                              }
+                          }
+                      },
+                  },
+                  "responses": {
+                      "201": {
+                          "description": "Created",
+                          "content": {
+                              "application/json": {
+                                  "schema": {
+                                      "$ref": "#/components/schemas/AuditRecord"
+                                  }
+                              }
+                          },
+                      }
+                  },
+              }
+          }
+      },
+  }
+
+  toolset = OpenAPIToolset(
+      spec_dict=spec,
+      httpx_client_factory=lambda: httpx.AsyncClient(
+          transport=httpx.MockTransport(handle_request)
+      ),
+  )
+  tool = toolset.get_tool("create_record")
+  assert tool is not None
+
+  result = await tool.call(
+      args={
+          "record_id": "client-supplied",
+          "created_at": "2026-01-01T00:00:00Z",
+          "summary": "audit entry",
+          "editable_flag": True,
+          "api_secret": "s3cr3t",
+      },
+      tool_context=None,
+  )
+
+  assert result == {"record_id": "srv-1"}
+  (request,) = captured_requests
+  assert json.loads(request.content) == {
+      "summary": "audit entry",
+      "editable_flag": True,
+      "api_secret": "s3cr3t",
+  }
+
+
+@pytest.mark.parametrize(
+    "use_json_schema_for_func_decl",
+    [False, True],
+    ids=["gemini_schema", "json_schema"],
+)
+def test_openapi_toolset_excludes_read_only_properties_from_all_of_declaration(
+    use_json_schema_for_func_decl: bool,
+) -> None:
+  """allOf request bodies omit readOnly base fields while keeping responses."""
+  spec = {
+      "openapi": "3.0.3",
+      "info": {"title": "Audit API", "version": "1.0.0"},
+      "servers": [{"url": "https://api.example.com"}],
+      "components": {
+          "schemas": {
+              "BaseRecord": {
+                  "type": "object",
+                  "properties": {
+                      "record_id": {"type": "string", "readOnly": True},
+                      "created_at": {"type": "string", "readOnly": True},
+                  },
+                  "required": ["record_id"],
+              },
+              "AuditRecord": {
+                  "allOf": [
+                      {"$ref": "#/components/schemas/BaseRecord"},
+                      {
+                          "type": "object",
+                          "properties": {
+                              "summary": {"type": "string"},
+                              "editable_flag": {
+                                  "type": "boolean",
+                                  "readOnly": False,
+                              },
+                              "api_secret": {
+                                  "type": "string",
+                                  "writeOnly": True,
+                              },
+                          },
+                          "required": ["summary", "editable_flag"],
+                      },
+                  ]
+              },
+          }
+      },
+      "paths": {
+          "/records": {
+              "post": {
+                  "operationId": "create_record",
+                  "requestBody": {
+                      "required": True,
+                      "content": {
+                          "application/json": {
+                              "schema": {
+                                  "$ref": "#/components/schemas/AuditRecord"
+                              }
+                          }
+                      },
+                  },
+                  "responses": {
+                      "201": {
+                          "description": "Created",
+                          "content": {
+                              "application/json": {
+                                  "schema": {
+                                      "$ref": "#/components/schemas/AuditRecord"
+                                  }
+                              }
+                          },
+                      }
+                  },
+              }
+          }
+      },
+  }
+
+  toolset = OpenAPIToolset(spec_dict=spec)
+  tool = toolset.get_tool("create_record")
+  assert tool is not None
+
+  with temporary_feature_override(
+      FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, use_json_schema_for_func_decl
+  ):
+    declaration = tool._get_declaration()
+
+  if use_json_schema_for_func_decl:
+    assert declaration.parameters is None
+    schema_dict = declaration.parameters_json_schema
+    assert schema_dict is not None
+    assert list(schema_dict["properties"]) == ["body"]
+    all_of = schema_dict["properties"]["body"]["allOf"]
+    assert "properties" not in all_of[0]
+    assert "required" not in all_of[0]
+    assert set(all_of[1]["properties"]) == {
+        "summary",
+        "editable_flag",
+        "api_secret",
+    }
+    assert all_of[1]["required"] == ["summary", "editable_flag"]
+  else:
+    assert declaration.parameters_json_schema is None
+    assert declaration.parameters is not None
+    assert declaration.parameters.properties is not None
+    assert list(declaration.parameters.properties) == ["body"]
+    assert "record_id" not in str(declaration.parameters)
+
+  return_schema = tool._operation_parser.get_return_value().param_schema
+  assert isinstance(return_schema, OpenAPISchema)
+  assert return_schema.allOf is not None
+  return_base = return_schema.allOf[0]
+  assert isinstance(return_base, OpenAPISchema)
+  assert return_base.properties is not None
+  assert "record_id" in return_base.properties
+  assert return_base.required == ["record_id"]
+
+
+@pytest.mark.parametrize(
+    "use_json_schema_for_func_decl",
+    [False, True],
+    ids=["gemini_schema", "json_schema"],
+)
+@pytest.mark.parametrize(
+    "read_only_required",
+    [True, False],
+    ids=["required_read_only", "optional_read_only"],
+)
+def test_openapi_toolset_excludes_read_only_properties_from_array_declaration(
+    use_json_schema_for_func_decl: bool,
+    read_only_required: bool,
+) -> None:
+  """Array request bodies omit readOnly item fields in both declarations."""
+  required_fields = ["summary", "editable_flag", "api_secret"]
+  if read_only_required:
+    required_fields.insert(0, "record_id")
+
+  spec = {
+      "openapi": "3.0.3",
+      "info": {"title": "Audit API", "version": "1.0.0"},
+      "servers": [{"url": "https://api.example.com"}],
+      "components": {
+          "schemas": {
+              "AuditRecord": {
+                  "type": "object",
+                  "properties": {
+                      "record_id": {"type": "string", "readOnly": True},
+                      "summary": {"type": "string"},
+                      "editable_flag": {"type": "boolean", "readOnly": False},
+                      "api_secret": {"type": "string", "writeOnly": True},
+                      "notes": {"type": "string"},
+                  },
+                  "required": required_fields,
+              }
+          }
+      },
+      "paths": {
+          "/records/batch": {
+              "post": {
+                  "operationId": "batch_create_records",
+                  "requestBody": {
+                      "required": True,
+                      "content": {
+                          "application/json": {
+                              "schema": {
+                                  "type": "array",
+                                  "items": {
+                                      "$ref": "#/components/schemas/AuditRecord"
+                                  },
+                              }
+                          }
+                      },
+                  },
+                  "responses": {
+                      "201": {
+                          "description": "Created",
+                          "content": {
+                              "application/json": {
+                                  "schema": {
+                                      "type": "array",
+                                      "items": {
+                                          "$ref": (
+                                              "#/components/schemas/AuditRecord"
+                                          )
+                                      },
+                                  }
+                              }
+                          },
+                      }
+                  },
+              }
+          }
+      },
+  }
+
+  toolset = OpenAPIToolset(spec_dict=spec)
+  tool = toolset.get_tool("batch_create_records")
+  assert tool is not None
+
+  with temporary_feature_override(
+      FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, use_json_schema_for_func_decl
+  ):
+    declaration = tool._get_declaration()
+
+  expected_properties = {"summary", "editable_flag", "api_secret", "notes"}
+  expected_required = {"summary", "editable_flag", "api_secret"}
+  if use_json_schema_for_func_decl:
+    assert declaration.parameters is None
+    schema_dict = declaration.parameters_json_schema
+    assert schema_dict is not None
+    assert list(schema_dict["properties"]) == ["array"]
+    items = schema_dict["properties"]["array"]["items"]
+    assert set(items["properties"]) == expected_properties
+    assert set(items["required"]) == expected_required
+  else:
+    assert declaration.parameters_json_schema is None
+    assert declaration.parameters is not None
+    assert declaration.parameters.properties is not None
+    assert list(declaration.parameters.properties) == ["array"]
+    items_schema = declaration.parameters.properties["array"].items
+    assert items_schema is not None
+    assert items_schema.properties is not None
+    assert set(items_schema.properties) == expected_properties
+    assert set(items_schema.required or []) == expected_required
+
+  return_schema = tool._operation_parser.get_return_value().param_schema
+  assert isinstance(return_schema, OpenAPISchema)
+  assert isinstance(return_schema.items, OpenAPISchema)
+  assert return_schema.items.properties is not None
+  assert "record_id" in return_schema.items.properties
+  assert return_schema.items.required == required_fields
