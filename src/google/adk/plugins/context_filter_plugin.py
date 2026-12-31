@@ -21,6 +21,7 @@ from typing import Callable
 from google.genai import types
 
 from ..agents.callback_context import CallbackContext
+from ..flows.llm_flows.context._fencing import is_relayed_agent_content
 from ..models.llm_request import _is_transient_user_content
 from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
@@ -69,8 +70,12 @@ def _is_function_response_content(content: types.Content) -> bool:
 
 
 def _is_human_user_content(content: types.Content) -> bool:
-  """Returns whether a content represents user input (not tool output)."""
-  return content.role == "user" and not _is_function_response_content(content)
+  """Returns whether a content is user input, not tool or other-agent output."""
+  return (
+      content.role == "user"
+      and not _is_function_response_content(content)
+      and not is_relayed_agent_content(content)
+  )
 
 
 def _get_invocation_start_indices(
@@ -81,8 +86,8 @@ def _get_invocation_start_indices(
   """Returns indices that begin a user-started invocation.
 
   An invocation begins with one or more consecutive user messages. Tool outputs
-  (function responses) are role="user" but are *not* considered invocation
-  starts.
+  (function responses) and messages relayed from other agents are role="user"
+  but are *not* considered invocation starts.
 
   Args:
     contents: Full conversation contents in chronological order.

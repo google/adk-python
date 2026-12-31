@@ -17,10 +17,14 @@
 from unittest import mock
 
 from google.adk.agents.callback_context import CallbackContext
+from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.loop_agent import LoopAgent
 from google.adk.models.llm_request import LlmRequest
 from google.adk.plugins.context_filter_plugin import ContextFilterPlugin
 from google.genai import types
 import pytest
+
+from .. import testing_utils
 
 
 def _create_content(role: str, text: str) -> types.Content:
@@ -590,3 +594,65 @@ async def test_filter_skips_transient_user_content_as_invocation_start():
       "dynamic instruction",
       "latest_prompt",
   ]
+
+
+async def test_filter_keeps_user_message_when_agents_take_turns():
+  """Another agent's reply does not push the user's message out of the context.
+
+  Setup: a loop of writer and critic, keeping one invocation.
+  Act: one user message, two loop iterations.
+  Assert: the writer's second request still starts with the user's message.
+  """
+  writer_model = testing_utils.MockModel.create(["draft 1", "draft 2"])
+  critic_model = testing_utils.MockModel.create(["critique 1", "critique 2"])
+  runner = testing_utils.InMemoryRunner(
+      root_agent=LoopAgent(
+          name="loop",
+          max_iterations=2,
+          sub_agents=[
+              LlmAgent(name="writer", model=writer_model),
+              LlmAgent(name="critic", model=critic_model),
+          ],
+      ),
+      plugins=[ContextFilterPlugin(num_invocations_to_keep=1)],
+  )
+
+  await runner.run_async("Write a haiku")
+
+  second_request = testing_utils.simplify_contents(
+      writer_model.requests[1].contents
+  )
+  assert second_request[:2] == [("user", "Write a haiku"), ("model", "draft 1")]
+  assert len(second_request) == 3
+
+
+async def test_filter_drops_old_turns_answered_only_by_other_agents():
+  """A turn that only other agents answered still counts as an invocation.
+
+  Setup: a root agent and a specialist, keeping one invocation.
+  Act: the root agent answers the first message and transfers the second.
+  Assert: the specialist's request starts at the second message.
+  """
+  root_model = testing_utils.MockModel.create([
+      types.Part(text="answer 1"),
+      types.Part.from_function_call(
+          name="transfer_to_agent", args={"agent_name": "specialist"}
+      ),
+  ])
+  specialist_model = testing_utils.MockModel.create(["answer 2"])
+  runner = testing_utils.InMemoryRunner(
+      root_agent=LlmAgent(
+          name="root",
+          model=root_model,
+          sub_agents=[LlmAgent(name="specialist", model=specialist_model)],
+      ),
+      plugins=[ContextFilterPlugin(num_invocations_to_keep=1)],
+  )
+
+  await runner.run_async("question 1")
+  await runner.run_async("question 2")
+
+  request = testing_utils.simplify_contents(
+      specialist_model.requests[0].contents
+  )
+  assert request[0] == ("user", "question 2")

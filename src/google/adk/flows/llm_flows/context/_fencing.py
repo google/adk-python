@@ -448,5 +448,12 @@ def _present_other_agent_message(
   )
 
 
+def is_relayed_agent_content(content: types.Content) -> bool:
+  """Whether the content is another agent's message, not the user's own."""
+  return bool(
+      content.parts and content.parts[0].text == OTHER_AGENT_CONTEXT_PREAMBLE
+  )
+
+
 # Temporary backward-compatibility alias; remove once callers migrate.
 _is_other_agent_reply = is_other_agent_reply
