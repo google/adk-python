@@ -295,7 +295,7 @@ class VertexAiMemoryBankService(BaseMemoryService):
     await self._add_events_to_memory_from_events(
         app_name=app_name,
         user_id=user_id,
-        events_to_process=events,
+        events_to_process=get_active_events(list(events)),
         custom_metadata=custom_metadata,
     )
 
