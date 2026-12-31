@@ -635,11 +635,13 @@ def test_handle_login_with_google_option_2_unset_project(
   monkeypatch.setattr(
       _onboarding, "get_gcp_project_from_gcloud", lambda: "old-proj"
   )
+  # As on Windows, where only the full gcloud.cmd name runs.
+  monkeypatch.setattr(_onboarding, "_GCLOUD_CMD", "gcloud.cmd")
 
   called = {}
 
   def fake_run(cmd, **kwargs):
-    if cmd == ["gcloud", "config", "unset", "project"]:
+    if cmd == ["gcloud.cmd", "config", "unset", "project"]:
       called["unset"] = True
       return subprocess.CompletedProcess(args=cmd, returncode=0)
     raise ValueError(f"Unexpected command: {cmd}")
@@ -699,6 +701,55 @@ def test_get_gcp_region_from_gcloud_fail(
       ),
   )
   assert _onboarding.get_gcp_region_from_gcloud() == ""
+
+
+@pytest.mark.parametrize(
+    ("module", "helper", "expected_args", "expected"),
+    [
+        (
+            _onboarding,
+            "get_gcp_project_from_gcloud",
+            ["config", "get-value", "project"],
+            "gcloud-output",
+        ),
+        (
+            _onboarding,
+            "get_gcp_region_from_gcloud",
+            ["config", "get-value", "compute/region"],
+            "gcloud-output",
+        ),
+        (
+            gcp_utils,
+            "login_adc",
+            ["auth", "application-default", "login"],
+            None,
+        ),
+    ],
+)
+def test_gcloud_helpers_run_gcloud_cmd_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+    module: Any,
+    helper: str,
+    expected_args: list[str],
+    expected: str | None,
+) -> None:
+  """On Windows, the gcloud helpers must run gcloud as `gcloud.cmd`.
+
+  Regression test: subprocess does not resolve a bare `gcloud` to the
+  `gcloud.cmd` batch script on Windows, so the helpers silently returned "" or
+  reported gcloud as not installed.
+  """
+  monkeypatch.setattr(module, "_GCLOUD_CMD", "gcloud.cmd")
+  calls = []
+
+  def fake_run(cmd, **kwargs):
+    calls.append(cmd)
+    return subprocess.CompletedProcess(cmd, 0, stdout="gcloud-output\n")
+
+  monkeypatch.setattr(subprocess, "run", fake_run)
+
+  assert getattr(module, helper)() == expected
+  assert calls == [["gcloud.cmd", *expected_args]]
 
 
 # express_mode_action telemetry

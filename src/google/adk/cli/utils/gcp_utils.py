@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from typing import Any
 from typing import cast
@@ -27,6 +28,9 @@ from google.auth.transport.requests import AuthorizedSession
 from google.auth.transport.requests import Request
 import requests
 
+# gcloud is a batch script on Windows, which subprocess only runs by its full
+# name.
+_GCLOUD_CMD = "gcloud.cmd" if os.name == "nt" else "gcloud"
 _VERTEX_AI_ENDPOINT = "https://{location}-aiplatform.googleapis.com/v1beta1"
 _VERTEX_AI_MTLS_ENDPOINT = (
     "https://{location}-aiplatform.mtls.googleapis.com/v1beta1"
@@ -46,7 +50,7 @@ def login_adc() -> None:
   """Prompts user to login via gcloud ADC."""
   try:
     subprocess.run(
-        ["gcloud", "auth", "application-default", "login"], check=True
+        [_GCLOUD_CMD, "auth", "application-default", "login"], check=True
     )
   except (subprocess.CalledProcessError, FileNotFoundError):
     raise RuntimeError(
