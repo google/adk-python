@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import statistics
 from typing import ClassVar
 
 from google.genai import types as genai_types
@@ -117,7 +118,7 @@ class _ToolParameterMatchEvaluator(Evaluator):
           per_invocation_results=per_invocation_results,
       )
 
-    overall_score = sum(evaluated_scores) / len(evaluated_scores)
+    overall_score = statistics.mean(evaluated_scores)
     return EvaluationResult(
         overall_score=overall_score,
         overall_eval_status=self._get_eval_status(overall_score),
@@ -143,7 +144,7 @@ class _ToolParameterMatchEvaluator(Evaluator):
       call_scores = await self._score_pairs(
           list(zip(pair_calls(actual_calls, expected_calls), expected_calls))
       )
-    return sum(call_scores) / len(call_scores)
+    return statistics.mean(call_scores)
 
   async def _score_calls_in_any_order(
       self,

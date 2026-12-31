@@ -537,3 +537,21 @@ def test_unicode_aware_tokenizer_drops_variation_selectors_and_orphaned_marks():
   assert tokenizer.tokenize(" \u3099") == []
   assert tokenizer.tokenize("ดี\ufe0e") == ["ดี"]
   assert tokenizer.tokenize("Yes \u2714\ufe0f") == ["yes"]
+
+
+def test_rouge_evaluator_passes_when_every_invocation_is_at_the_threshold():
+  """Rounding in the average must not fail a case whose turns all pass."""
+  actual, expected = _create_test_invocations(
+      "a b c d e f g x y z", "a b c d e f g 1 2 3"
+  )
+  rouge_evaluator = _create_test_rouge_evaluator(threshold=0.7)
+
+  evaluation_result = rouge_evaluator.evaluate_invocations(
+      [actual] * 3, [expected] * 3
+  )
+
+  assert [r.score for r in evaluation_result.per_invocation_results] == [
+      0.7
+  ] * 3
+  assert evaluation_result.overall_score == 0.7
+  assert evaluation_result.overall_eval_status == EvalStatus.PASSED

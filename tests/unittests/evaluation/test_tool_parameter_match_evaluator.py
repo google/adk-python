@@ -668,3 +668,24 @@ def test_evaluator_needs_tool_args_matcher_feature():
   with temporary_feature_override(FeatureName.TOOL_ARGS_MATCHER, False):
     with pytest.raises(RuntimeError, match="TOOL_ARGS_MATCHER is not enabled"):
       MetricEvaluatorRegistry().get_evaluator(eval_metric)
+
+
+async def test_passes_when_every_invocation_is_at_the_threshold():
+  """Rounding in the average must not fail a case whose turns all pass."""
+  expected_args = {f"arg{i}": i for i in range(10)}
+  actual_args = {k: v if v < 7 else -1 for k, v in expected_args.items()}
+  actual = _invocation(
+      genai_types.FunctionCall(name="search", args=actual_args)
+  )
+  expected = _invocation(
+      genai_types.FunctionCall(name="search", args=expected_args)
+  )
+
+  result = await _evaluate(
+      [actual] * 3,
+      [expected] * 3,
+      EvalMetric(metric_name=_METRIC_NAME, threshold=0.7),
+  )
+
+  assert result.overall_score == 0.7
+  assert result.overall_eval_status == EvalStatus.PASSED

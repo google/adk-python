@@ -292,6 +292,39 @@ class TestSingleTurnVertexAiEvalFacade:
     assert evaluation_result.overall_eval_status == EvalStatus.FAILED
     assert mock_perform_eval.call_count == num_invocations
 
+  def test_evaluate_invocations_passes_when_all_are_at_the_threshold(
+      self, mocker
+  ):
+    """Rounding in the average must not fail a case whose turns all pass."""
+    mocker.patch("google.adk.dependencies._agentplatform.agentplatform.Client")
+    mocker.patch(
+        "google.adk.evaluation.vertex_ai_eval_facade._VertexAiEvalFacade._perform_eval",
+        return_value=vertexai_types.EvaluationResult(
+            summary_metrics=[
+                vertexai_types.AggregatedMetricResult(mean_score=0.7)
+            ],
+            eval_case_results=[],
+        ),
+    )
+    invocation = Invocation(
+        user_content=genai_types.Content(
+            parts=[genai_types.Part(text="This is a test query.")]
+        ),
+        final_response=genai_types.Content(
+            parts=[genai_types.Part(text="This is a test response.")]
+        ),
+    )
+    evaluator = _SingleTurnVertexAiEvalFacade(
+        threshold=0.7, metric_name=vertexai_types.PrebuiltMetric.COHERENCE
+    )
+
+    evaluation_result = evaluator.evaluate_invocations(
+        [invocation] * 3, [invocation] * 3
+    )
+
+    assert evaluation_result.overall_score == 0.7
+    assert evaluation_result.overall_eval_status == EvalStatus.PASSED
+
   def test_evaluate_invocations_reports_explanation_per_invocation(
       self, mocker
   ):
