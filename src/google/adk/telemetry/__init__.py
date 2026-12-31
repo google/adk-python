@@ -21,6 +21,8 @@ from ..utils import _lazy
 if TYPE_CHECKING:
   from .context import ContentCapturingMode
   from .context import TelemetryConfig
+  from .sanitizers import StandardTelemetrySanitizer
+  from .sanitizers import TelemetrySanitizer
   from .tracing import trace_call_llm
   from .tracing import trace_merged_tool_calls
   from .tracing import trace_send_data
@@ -29,7 +31,9 @@ if TYPE_CHECKING:
 
 _LAZY_MEMBERS: dict[str, str] = {
     'ContentCapturingMode': '.context',
+    'StandardTelemetrySanitizer': '.sanitizers',
     'TelemetryConfig': '.context',
+    'TelemetrySanitizer': '.sanitizers',
     'trace_call_llm': '.tracing',
     'trace_merged_tool_calls': '.tracing',
     'trace_send_data': '.tracing',
@@ -38,7 +42,9 @@ _LAZY_MEMBERS: dict[str, str] = {
 }
 __all__ = [
     'ContentCapturingMode',
+    'StandardTelemetrySanitizer',
     'TelemetryConfig',
+    'TelemetrySanitizer',
     'trace_call_llm',
     'trace_merged_tool_calls',
     'trace_send_data',
