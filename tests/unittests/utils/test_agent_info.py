@@ -59,10 +59,12 @@ class _CountingToolset(BaseToolset):
   def __init__(self, tools: list[BaseTool]):
     super().__init__()
     self._tools = tools
+    self.contexts: list[ReadonlyContext | None] = []
 
   async def get_tools(
       self, readonly_context: ReadonlyContext | None = None
   ) -> list[BaseTool]:
+    self.contexts.append(readonly_context)
     return self._tools
 
   async def close(self) -> None:
@@ -471,3 +473,28 @@ async def test_get_agents_dict_keeps_first_entry_on_duplicate_llm_name(
 
   assert agents['dup'].description == 'first'
   assert any('Duplicate LlmAgent name' in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_get_tools_info_passes_a_readonly_context_to_toolsets():
+  """Toolsets get a context so header providers can authenticate listing."""
+  toolset = _CountingToolset([_CountingTool('toolset_tool')])
+
+  await get_tools_info([toolset])
+
+  assert len(toolset.contexts) == 1
+  assert isinstance(toolset.contexts[0], ReadonlyContext)
+
+
+@pytest.mark.asyncio
+async def test_get_agents_dict_gives_toolsets_their_agent_context():
+  """App-info lists each agent's tools with that agent's ReadonlyContext."""
+  toolset = _CountingToolset([])
+  agent = LlmAgent(name='root', tools=[toolset])
+
+  await get_agents_dict(agent)
+
+  assert len(toolset.contexts) == 1
+  context = toolset.contexts[0]
+  assert isinstance(context, ReadonlyContext)
+  assert context.agent_name == 'root'

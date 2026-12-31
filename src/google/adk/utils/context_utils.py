@@ -27,10 +27,16 @@ from typing import Any
 from typing import Callable
 from typing import get_args
 from typing import get_origin
+from typing import TYPE_CHECKING
 from typing import Union
 
 from ._callable_utils import get_best_effort_type_hints
 from ._callable_utils import lru_cache_allowing_unhashable
+
+if TYPE_CHECKING:
+  from ..agents.base_agent import BaseAgent
+  from ..agents.readonly_context import ReadonlyContext
+  from ..workflow._base_node import BaseNode
 
 # Re-export aclosing for backward compatibility
 Aclosing = aclosing
@@ -98,3 +104,36 @@ def find_context_parameter(func: Callable[..., Any]) -> str | None:
     if _is_context_type(annotation):
       return name
   return None
+
+
+def create_tool_listing_context(
+    agent: BaseAgent | BaseNode | None = None,
+) -> ReadonlyContext:
+  """Creates a read-only context for listing tools outside an invocation.
+
+  Metadata callers such as app-info, agent cards, and the agent graph list an
+  agent's tools without a session. Toolsets that derive per-request headers
+  from a `ReadonlyContext` still need one to run, so give them a context
+  backed by an empty, unstored session instead of omitting the context.
+
+  Args:
+    agent: Agent whose tools are being listed, when known.
+
+  Returns:
+    A ReadonlyContext whose session has no id, user, or state.
+  """
+  # Imported here to avoid a circular import through agent modules.
+  from ..agents.invocation_context import InvocationContext
+  from ..agents.invocation_context import new_invocation_context_id
+  from ..agents.readonly_context import ReadonlyContext
+  from ..sessions.in_memory_session_service import InMemorySessionService
+  from ..sessions.session import Session
+
+  return ReadonlyContext(
+      InvocationContext(
+          session_service=InMemorySessionService(),
+          invocation_id=new_invocation_context_id(),
+          agent=agent,
+          session=Session(id='', app_name='', user_id=''),
+      )
+  )

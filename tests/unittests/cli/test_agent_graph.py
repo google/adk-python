@@ -21,10 +21,13 @@ import re
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.loop_agent import LoopAgent
 from google.adk.agents.parallel_agent import ParallelAgent
+from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.agents.sequential_agent import SequentialAgent
 from google.adk.cli.agent_graph import get_agent_graph
 from google.adk.events.event import Event
 from google.adk.tools.agent_tool import AgentTool
+from google.adk.tools.base_toolset import BaseToolset
+from google.adk.tools.function_tool import FunctionTool
 from google.adk.workflow import DEFAULT_ROUTE
 from google.adk.workflow import Workflow
 import pytest
@@ -283,3 +286,32 @@ async def test_get_agent_graph_is_strict_so_repeated_edges_collapse():
 
   assert graph.strict
   assert graph.source.count('child -> roll_dice') == 1
+
+
+class _RecordingToolset(BaseToolset):
+
+  def __init__(self, tools: list):
+    super().__init__()
+    self._tools = tools
+    self.contexts: list[ReadonlyContext | None] = []
+
+  async def get_tools(self, readonly_context: ReadonlyContext | None = None):
+    self.contexts.append(readonly_context)
+    return self._tools
+
+  async def close(self) -> None:
+    pass
+
+
+@pytest.mark.asyncio
+async def test_build_graph_gives_toolsets_a_readonly_context():
+  toolset = _RecordingToolset([FunctionTool(roll_dice)])
+  agent = LlmAgent(name='root', model='gemini-2.0-flash', tools=[toolset])
+
+  graph = await get_agent_graph(agent, [])
+
+  nodes, _ = _parse(graph.source)
+  assert 'roll_dice' in nodes
+  assert len(toolset.contexts) == 1
+  assert isinstance(toolset.contexts[0], ReadonlyContext)
+  assert toolset.contexts[0].agent_name == 'root'

@@ -35,6 +35,7 @@ from google.adk.a2a.utils.agent_card_builder import _build_sequential_descriptio
 from google.adk.a2a.utils.agent_card_builder import _build_sub_agent_skills
 from google.adk.a2a.utils.agent_card_builder import _build_tool_skills
 from google.adk.a2a.utils.agent_card_builder import _convert_example_tool_examples
+from google.adk.a2a.utils.agent_card_builder import _extract_examples_from_agent
 from google.adk.a2a.utils.agent_card_builder import _extract_inputs_from_examples
 from google.adk.a2a.utils.agent_card_builder import _get_agent_skill_name
 from google.adk.a2a.utils.agent_card_builder import _get_agent_type
@@ -49,6 +50,7 @@ from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.loop_agent import LoopAgent
 from google.adk.agents.parallel_agent import ParallelAgent
+from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.agents.sequential_agent import SequentialAgent
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.example_tool import ExampleTool
@@ -1690,3 +1692,63 @@ class TestSkillSecuritySupport:
 
     # Assert
     mock_validate.assert_called_once_with([], {})
+
+
+class TestToolListingContext:
+  """Tool discovery in agent cards runs with a ReadonlyContext."""
+
+  async def test_build_tool_skills_passes_a_readonly_context(self):
+    mock_tool = Mock(spec=BaseTool)
+    mock_tool.name = "my_tool"
+    mock_tool.description = "A test tool"
+    mock_tool.custom_metadata = None
+
+    mock_agent = Mock(spec=LlmAgent)
+    mock_agent.name = "test_agent"
+    mock_agent.canonical_tools = AsyncMock(return_value=[mock_tool])
+
+    skills = await _build_tool_skills(mock_agent)
+
+    assert len(skills) == 1
+    mock_agent.canonical_tools.assert_awaited_once()
+    context = mock_agent.canonical_tools.await_args.args[0]
+    assert isinstance(context, ReadonlyContext)
+    assert context.agent_name == "test_agent"
+
+  async def test_extract_examples_passes_a_readonly_context(self):
+    mock_agent = Mock(spec=LlmAgent)
+    mock_agent.name = "test_agent"
+    mock_agent.canonical_tools = AsyncMock(return_value=[])
+
+    assert await _extract_examples_from_agent(mock_agent) is None
+
+    mock_agent.canonical_tools.assert_awaited_once()
+    context = mock_agent.canonical_tools.await_args.args[0]
+    assert isinstance(context, ReadonlyContext)
+
+  async def test_llm_agent_skills_reuses_one_context_for_listing(self):
+    mock_tool = Mock(spec=BaseTool)
+    mock_tool.name = "my_tool"
+    mock_tool.description = "A test tool"
+    mock_tool.custom_metadata = None
+
+    mock_agent = Mock(spec=LlmAgent)
+    mock_agent.name = "test_llm_agent"
+    mock_agent.description = "A test LLM agent"
+    mock_agent.instruction = None
+    mock_agent.global_instruction = None
+    mock_agent.tools = [mock_tool]
+    mock_agent.planner = None
+    mock_agent.code_executor = None
+    mock_agent.sub_agents = []
+    mock_agent.canonical_tools = AsyncMock(return_value=[mock_tool])
+
+    skills = await _build_llm_agent_skills(mock_agent)
+
+    assert len(skills) == 2
+    contexts = [
+        call.args[0] for call in mock_agent.canonical_tools.await_args_list
+    ]
+    assert len(contexts) == 2
+    assert all(isinstance(context, ReadonlyContext) for context in contexts)
+    assert contexts[0] is contexts[1]

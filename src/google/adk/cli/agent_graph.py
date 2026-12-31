@@ -27,6 +27,7 @@ from ..agents.sequential_agent import SequentialAgent
 from ..tools.agent_tool import AgentTool
 from ..tools.base_tool import BaseTool
 from ..tools.function_tool import FunctionTool
+from ..utils.context_utils import create_tool_listing_context
 
 if TYPE_CHECKING:
   from collections.abc import Sequence
@@ -301,7 +302,7 @@ async def build_graph(
       ):  # This is to avoid making a node for a Workflow Agent
         draw_edge(agent.name, sub_agent.name)
   if isinstance(agent, LlmAgent):
-    for tool in await agent.canonical_tools():
+    for tool in await agent.canonical_tools(create_tool_listing_context(agent)):
       await draw_node(tool)
       draw_edge(agent.name, get_node_name(tool))
 

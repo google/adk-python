@@ -25,11 +25,13 @@ from ..agents.base_agent import BaseAgent
 from ..agents.llm_agent import _wrap_base_node_as_tool
 from ..agents.llm_agent import LlmAgent
 from ..agents.llm_agent import ToolUnion
+from ..agents.readonly_context import ReadonlyContext
 from ..tools.base_tool import BaseTool
 from ..tools.base_toolset import BaseToolset
 from ..tools.function_tool import FunctionTool
 from ..workflow._base_node import _walk_static_nodes
 from ..workflow._base_node import BaseNode
+from .context_utils import create_tool_listing_context
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -54,8 +56,17 @@ class AgentInfo(pydantic.BaseModel):
 
 async def get_tools_info(
     tools: Sequence[ToolUnion | BaseNode],
+    readonly_context: ReadonlyContext | None = None,
 ) -> list[Any]:
-  """Returns the info for a given list of tools."""
+  """Returns the info for a given list of tools.
+
+  Args:
+    tools: Tools and toolsets to describe.
+    readonly_context: Context passed to toolsets while listing their tools.
+      Defaults to a stateless context so header providers still run.
+  """
+  if readonly_context is None:
+    readonly_context = create_tool_listing_context()
   final_tools = []
   for tool in tools:
     if isinstance(tool, BaseTool):
@@ -64,7 +75,7 @@ async def get_tools_info(
       final_tools.append(_wrap_base_node_as_tool(tool))
     elif isinstance(tool, BaseToolset):
       # Await the async coroutine call natively!
-      tools_res = await tool.get_tools()
+      tools_res = await tool.get_tools(readonly_context)
       final_tools.extend(tools_res)
     else:
       final_tools.append(FunctionTool(tool))
@@ -120,7 +131,9 @@ async def get_agents_dict(agent: LlmAgent | BaseNode) -> dict[str, AgentInfo]:
         name=node.name,
         description=node.description,
         instruction=node.instruction,
-        tools=await get_tools_info(node.tools),
+        tools=await get_tools_info(
+            node.tools, create_tool_listing_context(node)
+        ),
         sub_agents=_nearest_llm_sub_agent_names(node),
     )
 

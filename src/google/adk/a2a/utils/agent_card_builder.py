@@ -28,9 +28,11 @@ from ...agents.base_agent import BaseAgent
 from ...agents.llm_agent import LlmAgent
 from ...agents.loop_agent import LoopAgent
 from ...agents.parallel_agent import ParallelAgent
+from ...agents.readonly_context import ReadonlyContext
 from ...agents.sequential_agent import SequentialAgent
 from ...tools.base_tool import BaseTool
 from ...tools.example_tool import ExampleTool
+from ...utils.context_utils import create_tool_listing_context
 from ...workflow import BaseNode
 from ...workflow import START
 from ...workflow import Workflow
@@ -165,7 +167,8 @@ async def _build_llm_agent_skills(
   # without authentication, so the description comes from the agent's own
   # public description and never from its instructions.
   agent_description = _build_agent_description(agent)
-  agent_examples = await _extract_examples_from_agent(agent)
+  readonly_context = create_tool_listing_context(agent)
+  agent_examples = await _extract_examples_from_agent(agent, readonly_context)
 
   skills.append(
       _compat.build_agent_skill(
@@ -182,7 +185,9 @@ async def _build_llm_agent_skills(
 
   # 2. Tool skills
   if agent.tools:
-    tool_skills = await _build_tool_skills(agent, default_skill_security)
+    tool_skills = await _build_tool_skills(
+        agent, default_skill_security, readonly_context
+    )
     skills.extend(tool_skills)
 
   # 3. Planner skill
@@ -233,10 +238,13 @@ async def _build_sub_agent_skills(
 async def _build_tool_skills(
     agent: LlmAgent,
     default_skill_security: _SkillSecurity | None = None,
+    readonly_context: ReadonlyContext | None = None,
 ) -> list[AgentSkill]:
   """Build skills for agent tools."""
   tool_skills = []
-  canonical_tools = await agent.canonical_tools()
+  canonical_tools = await agent.canonical_tools(
+      readonly_context or create_tool_listing_context(agent)
+  )
 
   for tool in canonical_tools:
     # Skip example tools as they're handled separately
@@ -636,6 +644,7 @@ def _extract_inputs_from_examples(
 
 async def _extract_examples_from_agent(
     agent: BaseNode,
+    readonly_context: ReadonlyContext | None = None,
 ) -> list[dict[str, object]] | None:
   """Extract examples from example_tool if configured, otherwise none."""
   if not isinstance(agent, LlmAgent):
@@ -643,7 +652,9 @@ async def _extract_examples_from_agent(
 
   # First, try to find example_tool in tools
   try:
-    canonical_tools = await agent.canonical_tools()
+    canonical_tools = await agent.canonical_tools(
+        readonly_context or create_tool_listing_context(agent)
+    )
     for tool in canonical_tools:
       if isinstance(tool, ExampleTool):
         examples = _convert_example_tool_examples(tool)
