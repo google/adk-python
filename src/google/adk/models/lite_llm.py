@@ -1132,6 +1132,18 @@ def _convert_reasoning_value_to_parts(reasoning_value: Any) -> list[types.Part]:
         block_type = block.get("type", "")
         if block_type == "redacted":
           continue
+        if block_type == "redacted_thinking":
+          # Claude's redacted thinking has no text, only an encrypted blob.
+          # Keep it like AnthropicLlm does (thought part, blob in
+          # thought_signature, no text) so it is sent back with the turn.
+          data = block.get("data")
+          if data:
+            parts.append(
+                types.Part(
+                    thought=True, thought_signature=str(data).encode("utf-8")
+                )
+            )
+          continue
         if block_type == "thinking":
           thinking_text = block.get("thinking") or ""
           signature = block.get("signature")
@@ -1158,6 +1170,23 @@ def _convert_reasoning_value_to_parts(reasoning_value: Any) -> list[types.Part]:
   ]
 
 
+def _is_redacted_thought_part(part: types.Part) -> bool:
+  """Returns True for a redacted thinking part: a blob and no text."""
+  return bool(part.thought and part.text is None and part.thought_signature)
+
+
+def _redacted_thinking_block(
+    part: types.Part,
+) -> _RedactedThinkingBlock | None:
+  """Rebuilds Claude's redacted_thinking block from a redacted thought part."""
+  try:
+    data = (part.thought_signature or b"").decode("utf-8")
+  except UnicodeDecodeError:
+    # Not a Claude blob (for example a binary signature from another model).
+    return None
+  return _RedactedThinkingBlock(type="redacted_thinking", data=data)
+
+
 def _aggregate_streaming_thought_parts(
     thought_parts: Iterable[types.Part],
 ) -> list[types.Part]:
@@ -1174,6 +1203,12 @@ def _aggregate_streaming_thought_parts(
   aggregated: list[types.Part] = []
   current_texts: list[str] = []
   for part in parts_list:
+    if _is_redacted_thought_part(part):
+      if current_texts:
+        aggregated.append(types.Part(text="".join(current_texts), thought=True))
+        current_texts = []
+      aggregated.append(part)
+      continue
     if part.text:
       current_texts.append(part.text)
     if part.thought_signature:
@@ -1328,6 +1363,11 @@ class _ThinkingBlock(TypedDict):
   signature: NotRequired[str]
 
 
+class _RedactedThinkingBlock(TypedDict):
+  type: Required[Literal["redacted_thinking"]]
+  data: Required[str]
+
+
 _AssistantContentObject: TypeAlias = _ContentObject | _ThinkingBlock
 _AssistantContent: TypeAlias = str | Iterable[_AssistantContentObject] | None
 
@@ -1350,7 +1390,9 @@ class _AssistantMessagePayload(TypedDict):
   content: Required[_AssistantContent]
   tool_calls: NotRequired[list[_OutboundToolCall] | None]
   reasoning_content: NotRequired[str | None]
-  thinking_blocks: NotRequired[list[_ThinkingBlock] | None]
+  thinking_blocks: NotRequired[
+      list[_ThinkingBlock | _RedactedThinkingBlock] | None
+  ]
 
 
 class _GemmaToolMessagePayload(TypedDict):
@@ -1364,7 +1406,9 @@ def _assistant_message(
     content: _AssistantContent,
     tool_calls: list[_OutboundToolCall] | None = None,
     reasoning_content: str | None = None,
-    thinking_blocks: list[_ThinkingBlock] | None = None,
+    thinking_blocks: (
+        list[_ThinkingBlock | _RedactedThinkingBlock] | None
+    ) = None,
 ) -> Message:
   """Build an assistant payload including LiteLLM provider extensions."""
   payload = _AssistantMessagePayload(
@@ -2068,9 +2112,12 @@ async def _content_to_message_param(
     aggregated_parts: list[types.Part] | None = None
     if model and _is_anthropic_model(model) and reasoning_parts:
       aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
-      thinking_blocks: list[_ThinkingBlock] = []
+      thinking_blocks: list[_ThinkingBlock | _RedactedThinkingBlock] = []
       for part in aggregated_parts:
-        if part.text is not None and part.thought_signature:
+        if _is_redacted_thought_part(part):
+          if redacted := _redacted_thinking_block(part):
+            thinking_blocks.append(redacted)
+        elif part.text is not None and part.thought_signature:
           signature: str | bytes = part.thought_signature
           if isinstance(signature, bytes):
             signature = base64.b64encode(signature).decode("utf-8")
