@@ -716,11 +716,12 @@ class AgentRegistry:
 
     Names stay ASCII because AgentTool sends them to the model as function
     names. A display name without ASCII letters or digits falls back to the ID
-    in the resource name.
+    in the resource name. "user" is avoided because BaseAgent reserves it.
     """
-    return self._clean_name(display_name) or self._clean_name(
+    clean = self._clean_name(display_name) or self._clean_name(
         resource_name.rsplit("/", 1)[-1]
     )
+    return "agent_user" if clean == "user" else clean
 
   # --- MCP Server Methods ---
 

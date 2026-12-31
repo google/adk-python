@@ -15,6 +15,7 @@
 """Tests for BaseEnvironment."""
 
 from pathlib import Path
+from pathlib import PureWindowsPath
 from typing import Any
 import warnings
 
@@ -339,6 +340,36 @@ def test_resolve_sandbox_path_accepts_pathlike():
       resolve_sandbox_path(Path("notes.txt"), workspace_root="/workspace")
       == "/workspace/notes.txt"
   )
+
+
+# On Windows, Path is a WindowsPath, so remote environments receive this
+# form from `Path("notes/hello.txt")` or `env.working_dir / "name"`.
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (PureWindowsPath("notes/hello.txt"), "/workspace/notes/hello.txt"),
+        (
+            PureWindowsPath(r"sub\nested\file.txt"),
+            "/workspace/sub/nested/file.txt",
+        ),
+        (PureWindowsPath("/workspace/skills/x.txt"), "/workspace/skills/x.txt"),
+        (PureWindowsPath("/tmp/output.bin"), "/tmp/output.bin"),
+    ],
+)
+def test_resolve_sandbox_path_accepts_windows_path_objects(path, expected):
+  assert resolve_sandbox_path(path, workspace_root="/workspace") == expected
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        PureWindowsPath(r"..\outside.txt"),
+        PureWindowsPath(r"sub\..\..\etc\passwd"),
+    ],
+)
+def test_resolve_sandbox_path_rejects_windows_path_escape(path):
+  with pytest.raises(ValueError, match="escapes working directory"):
+    resolve_sandbox_path(path, workspace_root="/workspace")
 
 
 async def test_default_release_does_nothing():

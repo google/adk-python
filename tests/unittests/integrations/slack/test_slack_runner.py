@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from collections.abc import AsyncIterator
+import os
 import unittest
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -26,6 +27,7 @@ from google.adk.events.event import Event
 from google.adk.integrations.slack import slack_runner as slack_runner_module
 from google.adk.integrations.slack import SlackRunner
 from google.adk.runners import Runner
+from google.adk.utils._error_reporting import ENV_DEBUG_ERRORS
 from google.genai import types
 from slack_bolt.app.async_app import AsyncApp
 
@@ -177,33 +179,92 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
         text="Second thing.", thread_ts="1234567890.123456"
     )
 
-  @patch("google.adk.integrations.slack.slack_runner.logger")
-  async def test_handle_message_error(self, mock_logger):
-    mock_say = AsyncMock()
-    mock_say.return_value = {"ts": "thinking_ts"}
-    event = {
-        "text": "Trigger error",
-        "user": "U12345",
-        "channel": "C67890",
-        "ts": "1234567890.123456",
-    }
+  async def test_handle_message_error_redacts_exception_and_logs_error_id(
+      self,
+  ) -> None:
+    exc = RuntimeError("DB connection failed: /etc/secret/db.conf")
 
-    async def mock_run_async_error(*args, **kwargs):
-      raise Exception("Something went wrong")
-      yield  # To make it a generator
+    async def mock_run_async_error(
+        *args: object, **kwargs: object
+    ) -> AsyncIterator[Event]:
+      raise exc
+      yield
 
     self.mock_runner.run_async.side_effect = mock_run_async_error
+    say = AsyncMock(return_value={"ts": "thinking_ts"})
 
-    await self.slack_runner._handle_message(event, mock_say)
+    with (
+        patch.dict(os.environ, {ENV_DEBUG_ERRORS: ""}),
+        self.assertLogs(slack_runner_module.logger, level="ERROR") as logs,
+    ):
+      await self.slack_runner._handle_message(_make_thread_event("100.1"), say)
 
-    mock_say.assert_called_once_with(
+    say.assert_awaited_once_with(
         text="_Thinking..._", thread_ts="1234567890.123456"
     )
-    self.mock_slack_app.client.chat_update.assert_called_once()
-    self.assertIn(
-        "Sorry, I encountered an error",
-        self.mock_slack_app.client.chat_update.call_args[1]["text"],
+    self.mock_slack_app.client.chat_update.assert_awaited_once()
+    kwargs = self.mock_slack_app.client.chat_update.call_args.kwargs
+    self.assertEqual(kwargs["channel"], "C67890")
+    self.assertEqual(kwargs["ts"], "thinking_ts")
+    reply_text = kwargs["text"]
+    self.assertTrue(
+        reply_text.startswith("Sorry, I encountered an error. (error_id: ")
     )
+    self.assertNotIn("DB connection failed", reply_text)
+    self.assertNotIn("/etc/secret/db.conf", reply_text)
+    error_id = reply_text.split("error_id: ", 1)[1].rstrip(")")
+    self.assertEqual(len(logs.records), 1)
+    self.assertIn(f"[error_id={error_id}]", logs.records[0].getMessage())
+    self.assertIs(logs.records[0].exc_info[1], exc)
+
+  async def test_handle_message_error_via_say_redacts_exception(self) -> None:
+    async def mock_run_async_error(
+        *args: object, **kwargs: object
+    ) -> AsyncIterator[Event]:
+      raise RuntimeError("internal secret path /var/secrets/key")
+      yield
+
+    self.mock_runner.run_async.side_effect = mock_run_async_error
+    say = AsyncMock(return_value={})
+
+    with (
+        patch.dict(os.environ, {ENV_DEBUG_ERRORS: ""}),
+        self.assertLogs(slack_runner_module.logger, level="ERROR"),
+    ):
+      await self.slack_runner._handle_message(_make_thread_event("100.1"), say)
+
+    self.mock_slack_app.client.chat_update.assert_not_awaited()
+    self.assertEqual(say.await_count, 2)
+    reply_kwargs = say.await_args_list[1].kwargs
+    self.assertEqual(reply_kwargs["thread_ts"], "1234567890.123456")
+    self.assertTrue(
+        reply_kwargs["text"].startswith(
+            "Sorry, I encountered an error. (error_id: "
+        )
+    )
+    self.assertNotIn("internal secret path", reply_kwargs["text"])
+    self.assertNotIn("/var/secrets/key", reply_kwargs["text"])
+
+  async def test_handle_message_error_debug_flag_includes_exception(
+      self,
+  ) -> None:
+    async def mock_run_async_error(
+        *args: object, **kwargs: object
+    ) -> AsyncIterator[Event]:
+      raise RuntimeError("debug secret detail")
+      yield
+
+    self.mock_runner.run_async.side_effect = mock_run_async_error
+    say = AsyncMock(return_value={"ts": "thinking_ts"})
+
+    with (
+        patch.dict(os.environ, {ENV_DEBUG_ERRORS: "1"}),
+        self.assertLogs(slack_runner_module.logger, level="ERROR"),
+    ):
+      await self.slack_runner._handle_message(_make_thread_event("100.1"), say)
+
+    reply_text = self.mock_slack_app.client.chat_update.call_args.kwargs["text"]
+    self.assertIn("RuntimeError: debug secret detail", reply_text)
 
   async def _handle_events(self, *events: Event) -> AsyncMock:
     """Handles one Slack message with a run that yields `events`."""

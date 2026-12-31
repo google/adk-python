@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from unittest import mock
 
@@ -22,8 +23,11 @@ from google.adk.integrations.bigquery import metadata_tool
 from google.adk.integrations.bigquery.config import BigQueryToolConfig
 import google.auth
 from google.auth.exceptions import DefaultCredentialsError
+from google.auth.transport import requests as auth_requests
 from google.cloud import bigquery
 from google.oauth2.credentials import Credentials
+import pytest
+import requests
 
 
 @mock.patch.dict(os.environ, {}, clear=True)
@@ -306,3 +310,200 @@ def test_get_job_info_bq_client_creation(mock_get_bigquery_client):
       application_name,
       "get_job_info",
   ]
+
+
+@pytest.mark.parametrize(
+    ("call_tool", "response_payload", "expected"),
+    [
+        pytest.param(
+            lambda creds, settings: metadata_tool.list_dataset_ids(
+                "my_project_id", creds, settings
+            ),
+            {
+                "datasets": [{
+                    "datasetReference": {
+                        "projectId": "my_project_id",
+                        "datasetId": "dataset1",
+                    }
+                }]
+            },
+            ["dataset1"],
+            id="list_dataset_ids",
+        ),
+        pytest.param(
+            lambda creds, settings: metadata_tool.get_dataset_info(
+                "my_project_id", "dataset1", creds, settings
+            ),
+            {
+                "datasetReference": {
+                    "projectId": "my_project_id",
+                    "datasetId": "dataset1",
+                }
+            },
+            {
+                "datasetReference": {
+                    "projectId": "my_project_id",
+                    "datasetId": "dataset1",
+                }
+            },
+            id="get_dataset_info",
+        ),
+        pytest.param(
+            lambda creds, settings: metadata_tool.list_table_ids(
+                "my_project_id", "dataset1", creds, settings
+            ),
+            {
+                "tables": [{
+                    "tableReference": {
+                        "projectId": "my_project_id",
+                        "datasetId": "dataset1",
+                        "tableId": "table1",
+                    }
+                }]
+            },
+            ["table1"],
+            id="list_table_ids",
+        ),
+        pytest.param(
+            lambda creds, settings: metadata_tool.get_table_info(
+                "my_project_id", "dataset1", "table1", creds, settings
+            ),
+            {
+                "tableReference": {
+                    "projectId": "my_project_id",
+                    "datasetId": "dataset1",
+                    "tableId": "table1",
+                }
+            },
+            {
+                "tableReference": {
+                    "projectId": "my_project_id",
+                    "datasetId": "dataset1",
+                    "tableId": "table1",
+                }
+            },
+            id="get_table_info",
+        ),
+        pytest.param(
+            lambda creds, settings: metadata_tool.get_job_info(
+                "my_project_id", "job1", creds, settings
+            ),
+            {
+                "jobReference": {
+                    "projectId": "my_project_id",
+                    "jobId": "job1",
+                }
+            },
+            {
+                "jobReference": {
+                    "projectId": "my_project_id",
+                    "jobId": "job1",
+                }
+            },
+            id="get_job_info",
+        ),
+    ],
+)
+def test_metadata_tool_sets_finite_http_timeout(
+    call_tool, response_payload, expected
+):
+  """Metadata requests pass a finite HTTP timeout to the BigQuery transport."""
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
+  tool_settings = BigQueryToolConfig()
+  response = mock.create_autospec(requests.Response, instance=True)
+  response.status_code = 200
+  response.content = b"{}"
+  response.json.return_value = response_payload
+
+  with mock.patch.object(
+      auth_requests.AuthorizedSession,
+      "request",
+      autospec=True,
+      return_value=response,
+  ) as mock_request:
+    result = call_tool(credentials, tool_settings)
+
+  assert result == expected
+  mock_request.assert_called_once()
+  timeout = mock_request.call_args.kwargs["timeout"]
+  assert (
+      isinstance(timeout, (int, float))
+      and not isinstance(timeout, bool)
+      and math.isfinite(timeout)
+      and timeout > 0
+  )
+
+
+@pytest.mark.parametrize(
+    "call_tool",
+    [
+        pytest.param(
+            lambda creds, settings: metadata_tool.list_dataset_ids(
+                "my_project_id", creds, settings
+            ),
+            id="list_dataset_ids",
+        ),
+        pytest.param(
+            lambda creds, settings: metadata_tool.get_dataset_info(
+                "my_project_id", "dataset1", creds, settings
+            ),
+            id="get_dataset_info",
+        ),
+        pytest.param(
+            lambda creds, settings: metadata_tool.list_table_ids(
+                "my_project_id", "dataset1", creds, settings
+            ),
+            id="list_table_ids",
+        ),
+        pytest.param(
+            lambda creds, settings: metadata_tool.get_table_info(
+                "my_project_id", "dataset1", "table1", creds, settings
+            ),
+            id="get_table_info",
+        ),
+        pytest.param(
+            lambda creds, settings: metadata_tool.get_job_info(
+                "my_project_id", "job1", creds, settings
+            ),
+            id="get_job_info",
+        ),
+    ],
+)
+def test_metadata_tool_caps_timeout_retry_deadline(call_tool):
+  """Stalled metadata requests stop retrying well before the 600s default."""
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
+  tool_settings = BigQueryToolConfig()
+  elapsed = 0.0
+
+  def fake_monotonic():
+    return elapsed
+
+  def fake_sleep(seconds):
+    nonlocal elapsed
+    elapsed += seconds
+
+  def stalling_request(self, method, url, **kwargs):
+    nonlocal elapsed
+    del self, method, url
+    elapsed += kwargs["timeout"]
+    raise requests.exceptions.Timeout("timed out")
+
+  with (
+      mock.patch("time.monotonic", side_effect=fake_monotonic),
+      mock.patch("time.sleep", side_effect=fake_sleep),
+      mock.patch.object(
+          auth_requests.AuthorizedSession,
+          "request",
+          autospec=True,
+          side_effect=stalling_request,
+      ) as mock_request,
+  ):
+    result = call_tool(credentials, tool_settings)
+
+  assert result["status"] == "ERROR"
+  assert 2 <= mock_request.call_count <= 3
+  assert elapsed < 200
