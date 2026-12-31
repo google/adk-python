@@ -468,6 +468,25 @@ async def test_filter_bypass_when_under_remove_threshold():
   assert llm_request.contents == original_contents
 
 
+@pytest.mark.asyncio
+async def test_filter_removes_whole_batches_as_history_grows():
+  """Tests that the context start only moves when a batch is removed."""
+  plugin = ContextFilterPlugin(num_invocations_to_keep=2, remove_amount=3)
+  contents = []
+  first_prompts = []
+  for i in range(1, 9):
+    contents.append(_create_content("user", str(i)))
+    llm_request = LlmRequest(contents=list(contents))
+    await plugin.before_model_callback(
+        callback_context=mock.create_autospec(CallbackContext, instance=True),
+        llm_request=llm_request,
+    )
+    first_prompts.append(llm_request.contents[0].parts[0].text)
+    contents.append(_create_content("model", f"model_response_{i}"))
+
+  assert first_prompts == ["1", "1", "1", "1", "4", "4", "4", "7"]
+
+
 @pytest.mark.parametrize("num_to_keep", [0, -1])
 @pytest.mark.asyncio
 async def test_filter_with_non_positive_invocations_to_keep_does_not_truncate(
