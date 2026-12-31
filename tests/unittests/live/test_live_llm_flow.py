@@ -1423,6 +1423,48 @@ def test_run_live_ignores_output_schema(caplog):
   assert 'not supported in live mode' in caplog.text
 
 
+@pytest.mark.parametrize('use_callback', [False, True])
+async def test_run_live_saves_plain_text_with_output_schema(use_callback):
+  """Live replies are plain text even when the agent has an output schema."""
+  mock_model = testing_utils.MockModel.create([
+      LlmResponse(content=types.ModelContent('Sunny')),
+      LlmResponse(content=types.ModelContent(' today')),
+      LlmResponse(turn_complete=True),
+  ])
+  agent = LlmAgent(
+      name='weather_agent',
+      model=mock_model,
+      output_schema=_WeatherReport,
+      output_key='forecast',
+      before_agent_callback=(
+          (lambda callback_context: types.ModelContent('Cloudy'))
+          if use_callback
+          else None
+      ),
+  )
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(app_name='app', user_id='u')
+  runner = Runner(app_name='app', agent=agent, session_service=session_service)
+  queue = LiveRequestQueue()
+  queue.send_content(types.UserContent('Weather?'))
+
+  async with Aclosing(
+      runner.run_live(
+          user_id='u', session_id=session.id, live_request_queue=queue
+      )
+  ) as events:
+    async for event in events:
+      if event.turn_complete:
+        break
+
+  saved = await session_service.get_session(
+      app_name='app', user_id='u', session_id=session.id
+  )
+  assert saved.state['forecast'] == (
+      'Cloudy' if use_callback else 'Sunny today'
+  )
+
+
 def test_run_live_does_not_warn_for_task_mode_output_schema(caplog):
   """A task-mode agent reports output via finish_task, so no warning."""
   mock_model = testing_utils.MockModel.create([LlmResponse(turn_complete=True)])
