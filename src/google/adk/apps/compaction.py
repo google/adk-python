@@ -546,6 +546,35 @@ def _ensure_compaction_summarizer(
   config.summarizer = LlmEventSummarizer(llm=agent.canonical_model)
 
 
+def _is_same_or_below(branch: str, ancestor: str) -> bool:
+  """Whether branch is ancestor or lies below it."""
+  return branch == ancestor or branch.startswith(ancestor + '.')
+
+
+def _is_sub_agent_compaction(event: Event, events: list[Event]) -> bool:
+  """Whether a compaction event was written on a sub-agent tool branch."""
+  if not (event.actions and event.actions.compaction) or not event.branch:
+    return False
+  leaf = event.branch.rsplit('.', 1)[-1]
+  name, separator, call_id = leaf.rpartition('@')
+  if not separator or not call_id:
+    return False
+  return any(e.author == name and e.branch == event.branch for e in events)
+
+
+def _tool_sub_branch_of(
+    current_branch: str | None, agent_name: str
+) -> str | None:
+  """Returns current_branch if it is the tool branch the agent runs on."""
+  if not current_branch or not agent_name:
+    return None
+  leaf = current_branch.rsplit('.', 1)[-1]
+  name, separator, call_id = leaf.rpartition('@')
+  if not separator or name != agent_name or not call_id:
+    return None
+  return current_branch
+
+
 def _events_to_compact_for_token_threshold(
     *,
     events: list[Event],
@@ -869,6 +898,20 @@ async def _run_compaction_for_token_threshold_config(
   # isolated task/sub-agent events never leak into or out of another scope.
   rewound_events = get_active_events(session.events)
   events = [e for e in rewound_events if e.isolation_scope == isolation_scope]
+  tool_branch = _tool_sub_branch_of(current_branch, agent_name)
+  if tool_branch is None:
+    # Summaries written for a single-turn sub-agent live on its tool branch
+    # and only replace that sub-agent's history.
+    events = [e for e in events if not _is_sub_agent_compaction(e, events)]
+  else:
+    # A single-turn sub-agent runs on its own tool branch and only sees that
+    # branch. Summarizing the parent's events here would replace the
+    # sub-agent's task with the parent's history.
+    events = [
+        e
+        for e in events
+        if e.branch and _is_same_or_below(e.branch, tool_branch)
+    ]
 
   prompt_token_count = _latest_prompt_token_count(
       rewound_events,
@@ -914,6 +957,8 @@ async def _run_compaction_for_token_threshold_config(
       abort_signal is not None and abort_signal.is_set()
   ):
     compaction_event.isolation_scope = isolation_scope
+    if tool_branch is not None:
+      compaction_event.branch = tool_branch
     await session_service.append_event(session=session, event=compaction_event)
     logger.debug('Token-threshold event compactor finished.')
     return True
