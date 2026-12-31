@@ -281,6 +281,47 @@ def test_run_async_builds_a_client_per_event_loop(mocker):
   assert factory.call_count == 2
 
 
+def test_run_async_closes_cached_clients_on_their_owning_loop(
+    mocker, monkeypatch
+):
+  retrieval = VertexAiRagRetrieval(
+      name="rag_retrieval",
+      description="rag_retrieval",
+      rag_corpora=["c"],
+  )
+  monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "l")
+  opened_on = []
+  closed_on = []
+
+  def build_client(**_kwargs):
+    loop = asyncio.get_running_loop()
+    opened_on.append(loop)
+    client = mocker.Mock()
+    client.aio.rag.retrieve_contexts = mocker.AsyncMock(
+        return_value=SimpleNamespace(contexts=SimpleNamespace(contexts=[]))
+    )
+
+    async def record_close():
+      await asyncio.sleep(0)
+      closed_on.append(asyncio.get_running_loop())
+
+    client.aio.aclose = mocker.AsyncMock(side_effect=record_close)
+    return client
+
+  mocker.patch("agentplatform.Client", side_effect=build_client)
+
+  async def retrieve_across_projects():
+    for project in ("p1", "p2", "p1"):
+      monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", project)
+      await retrieval.run_async(args={"query": "q"}, tool_context=mocker.Mock())
+    assert asyncio.get_running_loop() not in closed_on
+
+  for loop_count in (1, 2):
+    asyncio.run(retrieve_across_projects())
+    assert len(opened_on) == loop_count * 2
+    assert closed_on == opened_on
+
+
 @pytest.mark.asyncio
 async def test_run_async_returns_matching_contexts(mocker):
   retrieval = VertexAiRagRetrieval(
