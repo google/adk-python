@@ -113,6 +113,17 @@ class TeamsRunner:
     if not text or not conversation_id or not user_id or not context.identity:
       return
 
+    session_id = _session_id_for(conversation_id)
+    if context.identity.allow_anonymous:
+      # Proactive continuation rejects anonymous identities in
+      # microsoft-agents-hosting-core >= 1.11; handle the turn inline instead.
+      lock = self._session_locks.setdefault(
+          (user_id, session_id), asyncio.Lock()
+      )
+      async with lock:
+        await self._run_agent(context, user_id, session_id, text)
+      return
+
     continuation = (
         activity.get_conversation_reference().get_continuation_activity()
     )
@@ -124,7 +135,7 @@ class TeamsRunner:
             identity=context.identity,
             continuation=continuation,
             user_id=user_id,
-            session_id=_session_id_for(conversation_id),
+            session_id=session_id,
             text=text,
         )
     )
