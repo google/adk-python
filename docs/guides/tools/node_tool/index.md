@@ -158,7 +158,12 @@ def process_refund(
     )
     return
 
-  decision = str(resume_input).strip().lower()
+  user_response = (
+      resume_input.get("text")
+      if isinstance(resume_input, dict)
+      else resume_input
+  )
+  decision = str(user_response).strip().lower()
   if decision in ("approved", "yes"):
     yield "Refund processed successfully."
   else:
@@ -177,6 +182,9 @@ app = App(
     resumability_config=ResumabilityConfig(is_resumable=True),
 )
 ```
+
+The approval check accepts both a text reply and a response dictionary with a
+`text` field, such as `{"text": "yes"}`.
 
 ## Limitations
 
