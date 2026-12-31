@@ -139,6 +139,10 @@ _VERSIONS_DIRNAME = "versions"
 
 _IS_WINDOWS = os.name == "nt"
 
+# Prefixes of the extended-length form of a Windows path.
+_WINDOWS_EXTENDED_PREFIX = "\\\\?\\"
+_WINDOWS_EXTENDED_UNC_PREFIX = "\\\\?\\UNC\\"
+
 # Characters Win32 does not allow in a file or directory name. Path separators
 # are left out: filenames may be nested.
 _WINDOWS_INVALID_NAME_CHARS = frozenset('<>:"|?*') | frozenset(
@@ -256,6 +260,41 @@ def _has_parent_reference(path_value: str) -> bool:
   )
 
 
+def _strip_added_extended_prefix(original: str, resolved: str) -> str:
+  r"""Removes a `\\?\` prefix that resolving added to a Windows path.
+
+  `os.path.realpath` normally removes the prefix itself, but keeps it if a
+  directory on the path is created by another thread or process while it runs.
+  The result then no longer compares as a child of a root resolved without it.
+
+  Args:
+    original: The path before it was resolved.
+    resolved: The path after it was resolved.
+
+  Returns:
+    `resolved` in its usual form, or unchanged if `original` already had the
+    prefix or if `resolved` has no usual form.
+  """
+  if original.startswith(_WINDOWS_EXTENDED_PREFIX):
+    return resolved
+  if resolved.startswith(_WINDOWS_EXTENDED_UNC_PREFIX):
+    return "\\\\" + resolved[len(_WINDOWS_EXTENDED_UNC_PREFIX) :]
+  if resolved.startswith(_WINDOWS_EXTENDED_PREFIX):
+    stripped = resolved[len(_WINDOWS_EXTENDED_PREFIX) :]
+    # Other forms, such as `Volume{guid}`, only exist with the prefix.
+    if stripped[1:2] == ":":
+      return stripped
+  return resolved
+
+
+def _resolve_path(path: Path) -> Path:
+  """Resolves `path`, tolerating concurrent directory creation on Windows."""
+  resolved = path.resolve(strict=False)
+  if not _IS_WINDOWS:
+    return resolved
+  return Path(_strip_added_extended_prefix(str(path), str(resolved)))
+
+
 def _resolve_scoped_artifact_path(
     scope_root: Path, filename: str
 ) -> tuple[Path, Path]:
@@ -290,11 +329,11 @@ def _resolve_scoped_artifact_path(
         f"Artifact filename {filename!r} must not contain parent traversal."
     )
 
-  scope_root_resolved = scope_root.resolve(strict=False)
+  scope_root_resolved = _resolve_path(scope_root)
   pure_path = _to_posix_path(stripped)
   candidate = scope_root_resolved / Path(pure_path)
 
-  candidate = candidate.resolve(strict=False)
+  candidate = _resolve_path(candidate)
 
   try:
     relative = candidate.relative_to(scope_root_resolved)
@@ -340,7 +379,7 @@ def _metadata_path(artifact_dir: Path, version: int) -> Path:
 def _canonical_uri(artifact_dir: Path, version: int) -> str:
   """Builds the canonical file:// URI for an artifact payload."""
   payload_path = _versions_dir(artifact_dir) / str(version) / artifact_dir.name
-  return payload_path.resolve().as_uri()
+  return _resolve_path(payload_path).as_uri()
 
 
 def _prune_empty_dirs(leaf: Path, stop_at: Path) -> None:
