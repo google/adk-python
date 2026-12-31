@@ -618,7 +618,12 @@ class DynamicNodeScheduler:
       # Rerun!
       run.state.resume_inputs = result.resume_inputs or {}
       logger.debug('node %s schedule: Rerunning execution.', node_path)
-      await self._replay_manager.release_pending_sequence(parent_path, key)
+      if run.recovered_state and run.recovered_state.route_precedes_response:
+        # A route flushed while paused occupies a result slot in the barrier.
+        # Release it now that this run will produce its result live.
+        await self._replay_manager.advance_sequence(parent_path, key)
+      else:
+        await self._replay_manager.release_pending_sequence(parent_path, key)
       actual_isolation_scope = (
           run.recovered_state.isolation_scope
           if (run.recovered_state and run.recovered_state.isolation_scope)
