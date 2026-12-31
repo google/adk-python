@@ -35,6 +35,7 @@ from pydantic import ValidationError
 from ..agents.base_agent import BaseAgent
 from ..apps.app import App
 from ..artifacts.base_artifact_service import BaseArtifactService
+from ..sessions.base_session_service import BaseSessionService
 from ..utils import _json_utils
 from ..utils.content_utils import extract_text_from_content
 from ..utils.context_utils import Aclosing
@@ -137,6 +138,7 @@ class AgentEvaluator:
       app_name: str | None = None,
       eval_set_results_manager: EvalSetResultsManager | None = None,
       parallelism: int | None = None,
+      session_service: BaseSessionService | None = None,
   ) -> None:
     """Evaluates an agent using the given EvalSet.
 
@@ -172,6 +174,8 @@ class AgentEvaluator:
       parallelism: Maximum number of eval cases to run in parallel during
         inference and metric evaluation. Overrides `eval_config.parallelism`;
         when neither is set, `LocalEvalService` uses its built-in default (4).
+      session_service: The session service the agent runs use. Defaults to an
+        in-memory service.
 
     Raises:
       TypeError: If `agent_module` is not a module path, `BaseNode`, or `App`,
@@ -255,6 +259,7 @@ class AgentEvaluator:
         app_name=app_name,
         live_model_config=live_model_config,
         artifact_service=artifact_service,
+        session_service=session_service,
         app=app,
         eval_set_results_manager=eval_set_results_manager,
         metric_evaluator_registry=metric_evaluator_registry,
@@ -800,6 +805,7 @@ class AgentEvaluator:
       metric_evaluator_registry: MetricEvaluatorRegistry | None = None,
       parallelism: int | None = None,
       enable_sse_streaming: bool = False,
+      session_service: BaseSessionService | None = None,
   ) -> dict[str, list[EvalCaseResult]]:
     """Returns EvalCaseResults grouped by eval case id.
 
@@ -823,6 +829,7 @@ class AgentEvaluator:
         ),
         user_simulator_provider=user_simulator_provider,
         artifact_service=artifact_service,
+        session_service=session_service,
         app=app,
         eval_set_results_manager=eval_set_results_manager,
         metric_evaluator_registry=metric_evaluator_registry,
