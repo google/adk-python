@@ -57,12 +57,14 @@ from ._capabilities import gemini_output_schema_and_tools
 from ._capabilities import LlmCapabilities
 from .base_llm import BaseLlm
 from .base_llm_connection import BaseLlmConnection
+from .cache_metadata import CacheMetadata
 from .gemini_llm_connection import GeminiLlmConnection
 from .llm_response import LlmResponse
 
 if TYPE_CHECKING:
   from google.genai import Client
 
+  from .gemini_context_cache_manager import GeminiContextCacheManager
   from .llm_request import LlmRequest
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -300,6 +302,8 @@ class Gemini(BaseLlm):
     # Handle context caching if configured
     cache_metadata = None
     cache_manager = None
+    uncached_contents = llm_request.contents
+    uncached_config = llm_request.config
     if llm_request.cache_config and not self.use_interactions_api:
       from ..telemetry.tracing import tracer
       from .gemini_context_cache_manager import GeminiContextCacheManager
@@ -315,6 +319,9 @@ class Gemini(BaseLlm):
         cache_manager = GeminiContextCacheManager(
             self.api_client, api_version=cache_api_version
         )
+        if uncached_config:
+          # Applying a cache strips fields from the config, so keep a copy.
+          uncached_config = uncached_config.model_copy()
         cache_metadata = await cache_manager.handle_context_caching(llm_request)
         if cache_metadata:
           if cache_metadata.cache_name:
@@ -341,6 +348,68 @@ class Gemini(BaseLlm):
           exclude_runtime_tag=self._exclude_runtime_tag(),
       )
 
+    has_yielded = False
+    try:
+      async with Aclosing(
+          self._send_request_once(
+              llm_request, model, stream, cache_manager, cache_metadata
+          )
+      ) as agen:
+        async for llm_response in agen:
+          has_yielded = True
+          yield llm_response
+      return
+    except ClientError as ce:
+      # Only a cache that ADK created can be left out: the request still holds
+      # everything in it. A cache the user created may hold more.
+      if (
+          has_yielded
+          or cache_metadata is None
+          or cache_metadata.cache_name is None
+          or cache_metadata.created_at is None
+      ):
+        raise
+      from .gemini_context_cache_manager import is_missing_cache_error
+
+      if not is_missing_cache_error(ce):
+        raise
+      logger.warning(
+          'Context cache %s no longer exists; sending the request without it.',
+          cache_metadata.cache_name,
+      )
+
+    # The session still names the lost cache, so every later request would fail
+    # until its TTL passes. Answer without the cache, and report metadata that
+    # no longer names it, which lets the next request create a new one.
+    http_options = llm_request.config.http_options
+    llm_request.contents = uncached_contents
+    llm_request.config = uncached_config
+    llm_request.config.http_options = http_options
+    llm_request.config.cached_content = None
+    async with Aclosing(
+        self._send_request_once(
+            llm_request,
+            model,
+            stream,
+            cache_manager,
+            CacheMetadata(
+                fingerprint=cache_metadata.fingerprint,
+                contents_count=cache_metadata.contents_count,
+            ),
+        )
+    ) as agen:
+      async for llm_response in agen:
+        yield llm_response
+
+  async def _send_request_once(
+      self,
+      llm_request: LlmRequest,
+      model: str,
+      stream: bool,
+      cache_manager: GeminiContextCacheManager | None,
+      cache_metadata: CacheMetadata | None,
+  ) -> AsyncGenerator[LlmResponse, None]:
+    """Sends a prepared request once and yields its responses."""
     try:
       # Use interactions API if enabled
       if self.use_interactions_api:

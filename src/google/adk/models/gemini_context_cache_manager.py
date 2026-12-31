@@ -20,12 +20,14 @@ from datetime import datetime
 import hashlib
 import json
 import logging
+import re
 import time
 from typing import Any
 from typing import cast
 from typing import TYPE_CHECKING
 
 from google.genai import types
+from google.genai.errors import ClientError
 
 from ..agents.context_cache_config import ContextCacheConfig
 from ..utils._genai_api_version import default_gemini_api_version as _default_gemini_api_version
@@ -47,6 +49,15 @@ _EXPLICIT_CACHING_UNSUPPORTED_SUBSTRINGS = (
 )
 _models_without_explicit_caching: set[tuple[str, str]] = set()
 
+# How the backends report that the cache a request names is gone:
+#   Gemini API: 403 "CachedContent not found (or permission denied)"
+#   Vertex AI: 400 "Cache content 123 is expired.",
+#              400 "Invalid resource state for cache content 123.",
+#              404 "Cached content 123 is not found."
+_MISSING_CACHE_CODES = (400, 403, 404)
+_MISSING_CACHE_SUBJECT = re.compile(r"cached? ?content")
+_MISSING_CACHE_STATES = ("not found", "expired", "invalid resource state")
+
 if TYPE_CHECKING:
   from google.genai import Client
 
@@ -66,6 +77,16 @@ def _is_explicit_caching_unsupported(error: Exception) -> bool:
   message = str(error).lower()
   return any(
       phrase in message for phrase in _EXPLICIT_CACHING_UNSUPPORTED_SUBSTRINGS
+  )
+
+
+def is_missing_cache_error(error: ClientError) -> bool:
+  """Return whether an API error reports that the request's cache is gone."""
+  if error.code not in _MISSING_CACHE_CODES:
+    return False
+  message = (error.message or "").lower()
+  return bool(_MISSING_CACHE_SUBJECT.search(message)) and any(
+      state in message for state in _MISSING_CACHE_STATES
   )
 
 

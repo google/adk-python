@@ -18,6 +18,7 @@ from functools import cached_property
 import logging
 import sys
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 from unittest.mock import AsyncMock
 
@@ -5518,3 +5519,182 @@ async def test_interactions_api_does_not_warn_on_any_mode_with_grounding_only(
       and "FunctionCallingConfigMode.ANY" in record.getMessage()
   ]
   assert not warnings_logged
+
+
+class _FakeCacheBackend:
+  """Serves generate_content and rejects requests that name a lost cache."""
+
+  def __init__(self, error: ClientError):
+    self.error = error
+    self.caches: set[str] = set()
+    self.created: list[str] = []
+    self.requests: list[tuple[list[types.Content], Any]] = []
+    self.client = mock.MagicMock(spec=Client)
+    self.client.vertexai = False
+    self.client.is_default_api_version = True
+    self.client.aio = SimpleNamespace(
+        caches=SimpleNamespace(
+            create=self._create, delete=mock.AsyncMock(return_value=None)
+        ),
+        models=SimpleNamespace(
+            generate_content=self._generate,
+            generate_content_stream=self._generate_stream,
+        ),
+    )
+
+  async def _create(self, *, model, config):
+    name = f"cachedContents/{len(self.created)}"
+    self.created.append(name)
+    self.caches.add(name)
+    return SimpleNamespace(name=name)
+
+  async def _generate(self, *, model, contents, config):
+    self.requests.append((list(contents), config.model_copy()))
+    if config.cached_content and config.cached_content not in self.caches:
+      raise self.error
+    return types.GenerateContentResponse(
+        candidates=[
+            types.Candidate(
+                content=types.Content(
+                    role="model", parts=[types.Part.from_text(text="ok")]
+                ),
+                finish_reason=types.FinishReason.STOP,
+            )
+        ]
+    )
+
+  async def _generate_stream(self, *, model, contents, config):
+    async def responses():
+      yield await self._generate(model=model, contents=contents, config=config)
+
+    return responses()
+
+
+def _missing_cache_error(
+    code: int = 403,
+    message: str = "CachedContent not found (or permission denied)",
+) -> ClientError:
+  return ClientError(code, {"error": {"code": code, "message": message}})
+
+
+async def _run_cached_turn(
+    backend: _FakeCacheBackend,
+    turn: int,
+    cache_metadata: CacheMetadata | None,
+    *,
+    stream: bool = False,
+    seed: str | None = None,
+) -> LlmResponse:
+  contents = []
+  for i in range(turn):
+    contents.append(types.UserContent(f"question {i}"))
+    contents.append(types.ModelContent(f"answer {i}"))
+  contents.append(types.UserContent(f"question {turn}"))
+  request = LlmRequest(
+      model="gemini-2.5-flash",
+      contents=contents,
+      config=types.GenerateContentConfig(
+          system_instruction="System instruction. " * 300,
+          tools=[
+              types.Tool(
+                  function_declarations=[types.FunctionDeclaration(name="t")]
+              )
+          ],
+          tool_config=types.ToolConfig(
+              function_calling_config=types.FunctionCallingConfig(
+                  mode=types.FunctionCallingConfigMode.AUTO
+              )
+          ),
+          cached_content=seed,
+      ),
+      cache_config=ContextCacheConfig(min_tokens=100),
+      cache_metadata=cache_metadata,
+      cacheable_contents_token_count=10_000,
+  )
+  gemini = Gemini(model="gemini-2.5-flash", client=backend.client)
+  responses = [
+      r async for r in gemini.generate_content_async(request, stream=stream)
+  ]
+  return responses[-1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "code, message",
+    [
+        (403, "CachedContent not found (or permission denied)"),
+        (400, "Cache content 7016131366404227072 is expired."),
+        (400, "Invalid resource state for cache content 7016131366404227072."),
+        (404, "Cached content 7016131366404227072 is not found."),
+    ],
+)
+@pytest.mark.asyncio
+async def test_missing_context_cache_is_replaced(stream, code, message):
+  """A lost cache costs one retry instead of failing until its TTL passes."""
+  backend = _FakeCacheBackend(_missing_cache_error(code, message))
+  first = await _run_cached_turn(backend, 0, None, stream=stream)
+  second = await _run_cached_turn(
+      backend, 1, first.cache_metadata, stream=stream
+  )
+  assert second.cache_metadata.cache_name == "cachedContents/0"
+
+  backend.caches.clear()
+  backend.requests.clear()
+  third = await _run_cached_turn(
+      backend, 2, second.cache_metadata, stream=stream
+  )
+
+  assert third.content.parts[0].text == "ok"
+  assert third.cache_metadata.cache_name is None
+  assert len(backend.requests) == 2
+  contents, config = backend.requests[-1]
+  assert [c.parts[0].text for c in contents] == [
+      "question 0",
+      "answer 0",
+      "question 1",
+      "answer 1",
+      "question 2",
+  ]
+  assert config.cached_content is None
+  assert config.system_instruction == "System instruction. " * 300
+  assert config.tools[0].function_declarations[0].name == "t"
+  assert config.tool_config is not None
+  assert config.http_options.headers
+
+  fourth = await _run_cached_turn(
+      backend, 3, third.cache_metadata, stream=stream
+  )
+  assert fourth.cache_metadata.cache_name == "cachedContents/1"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _missing_cache_error(403, "The caller does not have permission"),
+        _missing_cache_error(400, "Cached content is too small."),
+        _missing_cache_error(429, "Cached content quota not found"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_other_errors_with_context_cache_are_not_retried(error):
+  backend = _FakeCacheBackend(error)
+  first = await _run_cached_turn(backend, 0, None)
+  second = await _run_cached_turn(backend, 1, first.cache_metadata)
+  backend.caches.clear()
+  backend.requests.clear()
+
+  with pytest.raises(ClientError):
+    await _run_cached_turn(backend, 2, second.cache_metadata)
+
+  assert len(backend.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_missing_user_created_context_cache_is_reported():
+  """A user's cache may hold content that the request alone does not have."""
+  backend = _FakeCacheBackend(_missing_cache_error())
+
+  with pytest.raises(ClientError, match="CachedContent not found"):
+    await _run_cached_turn(backend, 0, None, seed="cachedContents/seed")
+
+  assert len(backend.requests) == 1
