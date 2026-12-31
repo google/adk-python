@@ -38,6 +38,7 @@ from typing import TypeAlias
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
+from pydantic import Field
 from pydantic import field_validator
 from pydantic import PrivateAttr
 from pydantic import StrictBool
@@ -45,6 +46,8 @@ from typing_extensions import TypeIs
 
 from ._schema_version import resolve_schema_version
 from ._schema_version import SCHEMA_VERSION_SEMCONV_ALIGNED
+from .sanitizers import StandardTelemetrySanitizer
+from .sanitizers import TelemetrySanitizer
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -225,7 +228,9 @@ class TelemetryConfig(BaseModel):
       ``ADK_EXPERIMENTAL_TELEMETRY_FEATURES``.
   """
 
-  model_config = ConfigDict(frozen=True, extra='forbid')
+  model_config = ConfigDict(
+      frozen=True, extra='forbid', arbitrary_types_allowed=True
+  )
 
   genai_semconv_stability_opt_in: Literal['stable', 'experimental'] | None = (
       None
@@ -233,6 +238,9 @@ class TelemetryConfig(BaseModel):
   capture_message_content: ContentCapturingMode | None = None
   adk_experimental_telemetry_opt_in: StrictBool | None = None
   experimental_features_opt_in: frozenset[str] | None = None
+  sanitizers: tuple[TelemetrySanitizer, ...] = Field(
+      default_factory=lambda: (StandardTelemetrySanitizer(),)
+  )
 
   _env_experimental_genai_semconv: bool = PrivateAttr()
   _env_content_capturing_mode: ContentCapturingMode = PrivateAttr()
