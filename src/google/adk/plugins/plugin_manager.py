@@ -26,6 +26,7 @@ from google.genai import types
 
 from ..agents._callback_metadata import _callback_scope
 from ..agents._callback_metadata import CallbackType
+from ..events.event import Event
 from .base_plugin import BasePlugin
 
 if TYPE_CHECKING:
@@ -159,7 +160,7 @@ class PluginManager:
 
   async def run_before_run_callback(
       self, *, invocation_context: InvocationContext
-  ) -> types.Content | None:
+  ) -> types.Content | Event | None:
     """Runs the `before_run_callback` for all plugins."""
     return await self._run_callbacks(
         "before_run_callback", invocation_context=invocation_context

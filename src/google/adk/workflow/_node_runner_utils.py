@@ -224,12 +224,17 @@ async def run_node_async(
         if yield_user_message and delta_event:
           yield delta_event
 
-      # Run before_run callbacks. A returned Content halts execution and ends
-      # the run with that content (same contract as the non-workflow path).
+      # Run before_run callbacks. A returned Content or Event halts execution.
       early_exit_result = await ic.plugin_manager.run_before_run_callback(
           invocation_context=ic
       )
-      if isinstance(early_exit_result, types.Content):
+      if isinstance(early_exit_result, Event):
+        yield await runner._process_and_append_event(  # pylint: disable=protected-access
+            event=early_exit_result,
+            invocation_context=ic,
+            is_live_call=False,
+        )
+      elif isinstance(early_exit_result, types.Content):
         early_exit_event = Event(
             invocation_id=ic.invocation_id,
             author="model",

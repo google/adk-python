@@ -134,7 +134,7 @@ class BasePlugin(ABC):
 
   async def before_run_callback(
       self, *, invocation_context: InvocationContext
-  ) -> types.Content | None:
+  ) -> types.Content | Event | None:
     """Callback executed before the ADK runner runs.
 
     This is the first callback to be called in the lifecycle, ideal for global

@@ -339,7 +339,7 @@ class MockPlugin(BasePlugin):
     super().__init__(name="mock_plugin")
     self.enable_user_message_callback = False
     self.enable_event_callback = False
-    self.before_run_response: types.Content | None = None
+    self.before_run_response: types.Content | Event | None = None
     self.user_content_seen_in_before_run_callback = None
 
   async def on_user_message_callback(
@@ -359,10 +359,14 @@ class MockPlugin(BasePlugin):
       self,
       *,
       invocation_context: InvocationContext,
-  ) -> types.Content | None:
+  ) -> types.Content | Event | None:
     self.user_content_seen_in_before_run_callback = (
         invocation_context.user_content
     )
+    if isinstance(self.before_run_response, Event):
+      return self.before_run_response.model_copy(
+          update={"invocation_id": invocation_context.invocation_id}
+      )
     return self.before_run_response
 
   async def on_event_callback(
@@ -1992,15 +1996,21 @@ class TestRunnerWithPlugins:
       ],
       ids=("legacy", "node", "live"),
   )
+  @pytest.mark.parametrize("return_event", [False, True])
   async def test_runner_processes_before_run_early_exit_with_event_callback(
-      self, agent_cls, is_live
+      self, agent_cls, is_live, return_event
   ):
     """Before-run early exits still pass through on-event hooks."""
     from google.adk.live import LiveRequestQueue
 
     plugin = MockPlugin()
-    plugin.before_run_response = types.Content(
+    early_exit_content = types.Content(
         role="model", parts=[types.Part(text="blocked by before_run")]
+    )
+    plugin.before_run_response = (
+        Event(author="plugin", content=early_exit_content)
+        if return_event
+        else early_exit_content
     )
     plugin.enable_event_callback = True
     session_service = InMemorySessionService()
