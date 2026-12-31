@@ -181,8 +181,9 @@ members naming where content is allowed to go.
 *   `SPAN_AND_EVENT` allows both.
 
 Its environment variable accepts the matching uppercase strings, and also
-accepts a legacy `true` or `1`, which is read as `EVENT_ONLY`. Any other value,
-including a typo, resolves to `NO_CONTENT` without a warning.
+accepts the legacy `true`/`1` (read as `EVENT_ONLY`) and `false`/`0` (read as
+`NO_CONTENT`). Any other value, including a typo, resolves to `NO_CONTENT` with
+a warning naming the variable and rejected value.
 
 **`genai_semconv_stability_opt_in`** switches between ADK's established
 `gcp.vertex.agent.*` span attributes and the experimental GenAI semantic
@@ -327,15 +328,15 @@ happened to want.
     replies, tool arguments and tool results leave the process with your traces
     until you set `ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=false` or pass
     `capture_message_content=NO_CONTENT`.
-*   **An unrecognized environment value fails quietly.** Anything outside the
-    four mode names, and the legacy `true` and `1`, resolves to `NO_CONTENT` with
-    no warning, so a typo silently disables capture.
-    `ADK_TELEMETRY_IGNORE_RUN_CONFIG` and `ADK_EXPERIMENTAL_TELEMETRY` behave
-    the same way in reverse: only `1` and `true` count as set, so
-    `ADK_EXPERIMENTAL_TELEMETRY=skills` enables nothing.
-    `ADK_EXPERIMENTAL_TELEMETRY_FEATURES` is the one exception to the silence:
-    a name it does not recognize is dropped with a warning naming it, so a
-    `skils` typo enables nothing but does say so in the logs.
+*   **An unrecognized environment value is reported.** Anything outside the four
+    mode names, and the legacy `true`/`1`/`false`/`0`, resolves to `NO_CONTENT`
+    with a warning naming the variable and rejected value, so a typo does not
+    silently disable capture. `ADK_TELEMETRY_IGNORE_RUN_CONFIG` and
+    `ADK_EXPERIMENTAL_TELEMETRY` still fail quietly in reverse: only `1` and
+    `true` count as set, so `ADK_EXPERIMENTAL_TELEMETRY=skills` enables nothing
+    without a warning. `ADK_EXPERIMENTAL_TELEMETRY_FEATURES` drops unrecognized
+    names with a warning naming them, so a `skils` typo enables nothing but does
+    say so in the logs.
 *   **`'stable'` cannot be expressed as an environment variable.** The semconv
     variable only supports opting in.
 *   **The granularity is the whole request.** There is no per-field or
