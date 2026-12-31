@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from enum import Enum
 import functools
 import inspect
@@ -63,6 +64,29 @@ def _enum_members_to_values(args: dict[str, Any]) -> dict[str, Any]:
           [to_value(item) for item in value]
           if isinstance(value, list)
           else to_value(value)
+      )
+      for name, value in args.items()
+  }
+
+
+def _dataclass_instances_to_raw(
+    args: dict[str, Any], raw_args: dict[str, Any]
+) -> dict[str, Any]:
+  """Returns args with each dataclass, alone or in a list, as it was sent."""
+
+  def is_instance(value: Any) -> bool:
+    return dataclasses.is_dataclass(value) and not isinstance(value, type)
+
+  return {
+      name: (
+          raw_args[name]
+          if name in raw_args
+          and (
+              any(map(is_instance, value))
+              if isinstance(value, list)
+              else is_instance(value)
+          )
+          else value
       )
       for name, value in args.items()
   }
@@ -193,8 +217,9 @@ class FunctionTool(BaseTool):
       require_confirmation: Whether this tool requires confirmation. A boolean or
         a callable that takes the function's arguments and returns a boolean. If
         the callable returns True, the tool will require confirmation from the
-        user. The callable gets Enum arguments as the values the model sent,
-        not as members, unless FUNCTION_TOOL_ARG_VALIDATION is on.
+        user. The callable gets Enum and dataclass arguments as the values the
+        model sent, not as members or instances, unless
+        FUNCTION_TOOL_ARG_VALIDATION is on.
     """
     self._spec = CallableSpec(func)
     name = _function_tool_declarations.get_callable_name(func)
@@ -441,7 +466,11 @@ class FunctionTool(BaseTool):
         # and list[Enum] parameters into members. The callable gets the values
         # back, as before_tool_callback does; only the tool function gets the
         # members. With validation on, it has always gotten the members.
-        preprocessed_args = _enum_members_to_values(preprocessed_args)
+        # Dataclass parameters likewise reach the callable as the model sent
+        # them, so a check such as args["amount"] keeps working.
+        preprocessed_args = _dataclass_instances_to_raw(
+            _enum_members_to_values(preprocessed_args), args
+        )
       args_to_call = self._prepare_invocation_args(
           preprocessed_args, tool_context
       )
