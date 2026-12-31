@@ -1938,10 +1938,14 @@ async def test_list_keys_preserves_user_prefix(
     ],
 )
 async def test_no_session_id_addresses_user_namespace(
-    service_type, artifact_service_factory
+    service_type, artifact_service_factory, tmp_path
 ):
   """session_id=None reaches the user namespace, as the "user:" prefix does."""
-  artifact_service = artifact_service_factory(service_type)
+  if service_type == ArtifactServiceType.FILE:
+    # A temporary directory can have a component starting with "0".
+    artifact_service = FileArtifactService(root_dir=tmp_path / "0artifacts")
+  else:
+    artifact_service = artifact_service_factory(service_type)
   app_name = "app0"
   user_id = "user0"
 
@@ -1987,7 +1991,10 @@ async def test_no_session_id_addresses_user_namespace(
           filename="profile.txt",
       )
   ]
-  assert uri_v1 == uri_v0.replace("/0", "/1")
+  # Only replace the version segment, not any earlier directory prefix.
+  uri_prefix, uri_suffix = uri_v0.rsplit("/0", 1)
+  assert uri_suffix in ("", "/profile.txt")
+  assert uri_v1 == f"{uri_prefix}/1{uri_suffix}"
   loaded = await artifact_service.load_artifact(
       app_name=app_name,
       user_id=user_id,
