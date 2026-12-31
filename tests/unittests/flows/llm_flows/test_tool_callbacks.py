@@ -19,6 +19,7 @@ from unittest import mock
 
 from google.adk.agents import CallbackType
 from google.adk.agents.llm_agent import Agent
+from google.adk.events.event import TOOL_RESPONSE_SOURCES_METADATA_KEY
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
@@ -701,4 +702,56 @@ def test_before_tool_callback_contextvars_isolated_between_parallel_calls():
               name='read_ambient_value', response={'result': 'call-2'}
           ),
       ],
+  )
+
+def _function_response_events(events):
+  return [event for event in events if event.get_function_responses()]
+
+
+def test_before_tool_callback_answer_is_marked_in_event_metadata():
+  """A response supplied by a before_tool_callback is marked on the event."""
+  responses = [
+      types.Part.from_function_call(name='simple_function', args={}),
+      'response1',
+  ]
+  mock_model = testing_utils.MockModel.create(responses=responses)
+  agent = Agent(
+      name='root_agent',
+      model=mock_model,
+      before_tool_callback=MockBeforeToolCallback(
+          mock_response={'error': 'refused by policy'}
+      ),
+      tools=[simple_function],
+  )
+
+  runner = testing_utils.InMemoryRunner(agent)
+  (response_event,) = _function_response_events(runner.run('test'))
+
+  (function_response,) = response_event.get_function_responses()
+  assert response_event.custom_metadata[TOOL_RESPONSE_SOURCES_METADATA_KEY] == {
+      function_response.id: 'before_tool_callback'
+  }
+
+
+def test_tool_answer_is_not_marked_in_event_metadata():
+  """A response produced by the tool itself carries no marker."""
+  responses = [
+      types.Part.from_function_call(
+          name='simple_function', args={'input_str': 'value'}
+      ),
+      'response1',
+  ]
+  mock_model = testing_utils.MockModel.create(responses=responses)
+  agent = Agent(
+      name='root_agent',
+      model=mock_model,
+      before_tool_callback=noop_callback,
+      tools=[simple_function],
+  )
+
+  runner = testing_utils.InMemoryRunner(agent)
+  (response_event,) = _function_response_events(runner.run('test'))
+
+  assert TOOL_RESPONSE_SOURCES_METADATA_KEY not in (
+      response_event.custom_metadata or {}
   )

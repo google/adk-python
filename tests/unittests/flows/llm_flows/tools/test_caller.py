@@ -26,6 +26,7 @@ from unittest import mock
 
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.events.event import TOOL_RESPONSE_SOURCES_METADATA_KEY
 from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows import functions
 from google.adk.flows.llm_flows.tools import _caller as _tool_caller
@@ -846,3 +847,36 @@ async def test_cancelled_call_runs_all_plugins_and_agent_callbacks() -> None:
   assert plugin_c.errors == [('slow_tool', asyncio.CancelledError)]
   assert plugin_d.errors == [('slow_tool', asyncio.CancelledError)]
   assert agent_called == ['first:slow_tool', 'second:slow_tool']
+
+@pytest.mark.asyncio
+async def test_parallel_merge_keeps_marker_only_for_refused_call() -> None:
+  def allowed() -> dict[str, str]:
+    return {'answer': 'from the tool'}
+
+  def blocked() -> dict[str, str]:
+    return {'answer': 'should not run'}
+
+  def refuse_blocked(
+      tool: BaseTool, args: dict[str, Any], tool_context: ToolContext
+  ) -> dict[str, str] | None:
+    if tool.name == 'blocked':
+      return {'error': 'refused by policy'}
+    return None
+
+  agent = LlmAgent(name='test_agent', before_tool_callback=refuse_blocked)
+  invocation_context = await testing_utils.create_invocation_context(agent)
+
+  merged_event = await functions.handle_function_call_list_async(
+      invocation_context,
+      [
+          types.FunctionCall(name='allowed', id='call-1'),
+          types.FunctionCall(name='blocked', id='call-2'),
+      ],
+      {'allowed': FunctionTool(allowed), 'blocked': FunctionTool(blocked)},
+  )
+
+  assert merged_event is not None
+  assert len(merged_event.get_function_responses()) == 2
+  assert merged_event.custom_metadata[TOOL_RESPONSE_SOURCES_METADATA_KEY] == {
+      'call-2': 'before_tool_callback'
+  }
