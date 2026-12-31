@@ -5348,6 +5348,54 @@ async def test_metadata_and_payload_share_permissions(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("service_type", list(ArtifactServiceType))
+@pytest.mark.parametrize(
+    "malformed_artifact, error_message",
+    [
+        (
+            types.Part(inline_data=types.Blob(mime_type="image/png")),
+            "inline_data must contain data",
+        ),
+        (
+            types.Part(file_data=types.FileData(file_uri="")),
+            "file_data must have a file_uri",
+        ),
+        (
+            types.Part(file_data=types.FileData(mime_type="image/png")),
+            "file_data must have a file_uri",
+        ),
+    ],
+    ids=["inline_data_none", "file_uri_empty", "file_uri_none"],
+)
+async def test_save_artifact_rejects_malformed_part(
+    service_type, malformed_artifact, error_message, artifact_service_factory
+):
+  """Every service rejects a part without content and stores no version."""
+  service = artifact_service_factory(service_type)
+  scope = {"app_name": "app", "user_id": "user", "session_id": "session"}
+
+  with pytest.raises(InputValidationError, match=error_message):
+    await service.save_artifact(
+        **scope, filename="img.png", artifact=malformed_artifact
+    )
+
+  assert await service.list_artifact_keys(**scope) == []
+
+
+@pytest.mark.asyncio
+async def test_in_memory_save_artifact_allows_explicitly_empty_inline_data():
+  """An explicitly empty payload is not malformed and round-trips."""
+  service = InMemoryArtifactService()
+  scope = {"app_name": "app", "user_id": "user", "session_id": "session"}
+  artifact = types.Part(inline_data=types.Blob(mime_type="image/png", data=b""))
+
+  await service.save_artifact(**scope, filename="empty.png", artifact=artifact)
+
+  loaded = await service.load_artifact(**scope, filename="empty.png")
+  assert loaded == artifact
+
+
+@pytest.mark.asyncio
 async def test_save_artifact_rejects_inline_data_without_data(tmp_path):
   """`inline_data` with no data is malformed and must not store an empty file."""
   service = FileArtifactService(root_dir=tmp_path)
