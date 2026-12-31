@@ -24,8 +24,11 @@ import weakref
 
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
+from google.adk.events._abort_events import build_abort_events
 from google.adk.events.event import Event
+from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.mcp_tool._agent_to_mcp import _connection_key
@@ -33,9 +36,14 @@ from google.adk.tools.mcp_tool._agent_to_mcp import _MAX_REAP_ATTEMPTS
 from google.adk.tools.mcp_tool._agent_to_mcp import _reap_orphaned_sessions
 from google.adk.tools.mcp_tool._agent_to_mcp import _run_agent
 from google.adk.tools.mcp_tool._agent_to_mcp import to_mcp_server
+from google.adk.workflow import FunctionNode
+from google.adk.workflow import RetryConfig
+from google.adk.workflow import START
+from google.adk.workflow import Workflow
 from google.genai import types
 import pytest
 
+from ... import testing_utils
 from ._in_memory_session import connected_client_session
 from ._sdk_compat import field
 
@@ -209,6 +217,152 @@ async def test_call_tool_runs_agent_end_to_end():
 
   assert not field(result, "isError")
   assert "hello from the agent" in result.content[0].text
+
+
+def _blocked_agent(name: str, **kwargs: Any) -> LlmAgent:
+  """An agent whose model reply is stopped for safety, as Gemini reports it."""
+  blocked = LlmResponse.create(
+      types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  finish_reason=types.FinishReason.SAFETY,
+                  finish_message="Blocked by the safety filter.",
+              )
+          ]
+      )
+  )
+  return LlmAgent(
+      name=name, model=testing_utils.MockModel.create([blocked]), **kwargs
+  )
+
+
+async def _call(
+    agent: BaseAgent | App, runner: Any = None
+) -> tuple[bool, list[str]]:
+  """Calls the served agent over MCP; returns the error flag and the texts."""
+  async with connected_client_session(
+      to_mcp_server(agent, name="assistant", runner=runner)
+  ) as client:
+    result = await client.call_tool("assistant", {"request": "hi"})
+  return bool(field(result, "isError")), [b.text for b in result.content]
+
+
+@pytest.mark.asyncio
+async def test_call_tool_fails_when_the_model_reply_is_blocked():
+  """A run that ends in an error is not reported as an empty success."""
+  is_error, texts = await _call(_blocked_agent("agent"))
+
+  assert is_error
+  assert texts == ["Agent run failed: SAFETY: Blocked by the safety filter."]
+
+
+@pytest.mark.asyncio
+async def test_call_tool_reports_a_code_when_the_error_has_only_a_message():
+  """A colon in the message cannot make its first words look like the code."""
+  error = Event(author="a", error_message="Remote task failed: timed out")
+
+  is_error, texts = await _call(
+      _EchoAgent(name="a"), runner=_FakeRunner([error])
+  )
+
+  assert is_error
+  assert texts == [
+      "Agent run failed: UNKNOWN_ERROR: Remote task failed: timed out"
+  ]
+
+
+@pytest.mark.asyncio
+async def test_call_tool_fails_when_a_later_workflow_step_is_blocked():
+  """An earlier step's answer is kept but does not hide the later failure."""
+  first = LlmAgent(
+      name="first", model=testing_utils.MockModel.create(["first answer"])
+  )
+  second = _blocked_agent("second")
+  workflow = Workflow(name="steps", edges=[(START, first), (first, second)])
+
+  is_error, texts = await _call(App(name="steps_app", root_agent=workflow))
+
+  assert is_error
+  assert texts == [
+      "first answer",
+      "Agent run failed: SAFETY: Blocked by the safety filter.",
+  ]
+
+
+@pytest.mark.asyncio
+async def test_call_tool_succeeds_when_the_run_has_no_output_and_no_error():
+  """An empty result is a failure only if the run reported an error."""
+
+  def save() -> None:
+    pass
+
+  node = FunctionNode(func=save, name="save")
+  workflow = Workflow(name="saving", edges=[(START, node)])
+
+  is_error, texts = await _call(App(name="save_app", root_agent=workflow))
+
+  assert not is_error
+  assert texts == []
+
+
+@pytest.mark.asyncio
+async def test_call_tool_succeeds_when_a_workflow_node_recovers_on_retry():
+  """A node that fails once and then returns a value does not fail the call."""
+  attempts = []
+
+  def flaky() -> dict[str, bool]:
+    attempts.append(1)
+    if len(attempts) == 1:
+      raise ConnectionError("transient failure")
+    return {"saved": True}
+
+  node = FunctionNode(
+      func=flaky,
+      name="flaky",
+      retry_config=RetryConfig(max_attempts=2, initial_delay=0, jitter=0),
+  )
+  workflow = Workflow(name="retrying", edges=[(START, node)])
+
+  is_error, texts = await _call(App(name="retry_app", root_agent=workflow))
+
+  assert len(attempts) == 2
+  assert not is_error
+  assert texts == []
+
+
+@pytest.mark.asyncio
+async def test_call_tool_succeeds_when_the_parent_answers_after_a_failure():
+  """A blocked sub-agent does not fail the call once the root answers."""
+  root = LlmAgent(
+      name="root",
+      model=testing_utils.MockModel.create([
+          types.Part.from_function_call(name="helper", args={"request": "try"}),
+          "answer without the helper",
+      ]),
+      sub_agents=[_blocked_agent("helper", mode="single_turn")],
+  )
+
+  is_error, texts = await _call(root)
+
+  assert not is_error
+  assert texts == ["answer without the helper"]
+
+
+@pytest.mark.asyncio
+async def test_call_tool_fails_when_the_run_was_aborted():
+  """An aborted run is not a success, even if a step had already answered."""
+  abort_events = build_abort_events(
+      [], invocation_id="inv", root_agent_name="a", branch=None
+  )
+  runner = _FakeRunner([_text_event("partial work"), *abort_events])
+
+  is_error, texts = await _call(_EchoAgent(name="a"), runner=runner)
+
+  assert is_error
+  assert texts == [
+      "partial work",
+      "Agent run failed: INVOCATION_ABORTED: Invocation was aborted by client.",
+  ]
 
 
 @pytest.mark.asyncio
