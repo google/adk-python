@@ -711,9 +711,16 @@ class AgentRegistry:
       clean = "_" + clean
     return clean
 
-  def _clean_agent_name(self, name: str) -> str:
-    """Cleans a name and avoids "user", which BaseAgent reserves."""
-    clean = self._clean_name(name)
+  def _clean_agent_name(self, display_name: str, resource_name: str) -> str:
+    """Turns a registry display name into a valid ADK agent name.
+
+    Names stay ASCII because AgentTool sends them to the model as function
+    names. A display name without ASCII letters or digits falls back to the ID
+    in the resource name. "user" is avoided because BaseAgent reserves it.
+    """
+    clean = self._clean_name(display_name) or self._clean_name(
+        resource_name.rsplit("/", 1)[-1]
+    )
     return "agent_user" if clean == "user" else clean
 
   # --- MCP Server Methods ---
@@ -993,7 +1000,7 @@ class AgentRegistry:
     if card.get("type") == "A2A_AGENT_CARD" and card_content:
       agent_card = _compat.parse_agent_card(card_content)
       # Clean the name to be a valid identifier
-      name = self._clean_agent_name(agent_card.name)
+      name = self._clean_agent_name(agent_card.name, agent_name)
 
       return RemoteA2aAgent(
           name=name,
@@ -1004,7 +1011,9 @@ class AgentRegistry:
           auth_credential=auth_credential,
       )
 
-    name = self._clean_agent_name(agent_info.get("displayName", agent_name))
+    name = self._clean_agent_name(
+        agent_info.get("displayName", agent_name), agent_name
+    )
     description = agent_info.get("description", "")
     version = agent_info.get("version", "")
 
