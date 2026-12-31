@@ -1419,9 +1419,10 @@ class EvaluationGenerator:
 
         if event.author not in app_details.agent_details:
           agent_name = event.author
+          instruction = llm_request.config.system_instruction
           app_details.agent_details[agent_name] = AgentDetails(
               name=agent_name,
-              instructions=llm_request.config.system_instruction,
+              instructions=instruction if instruction is not None else "",
               tool_declarations=llm_request.config.tools or [],
           )
 
