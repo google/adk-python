@@ -133,6 +133,7 @@ async def run_input_file(
     credential_service: BaseCredentialService,
     input_path: str,
     memory_service: BaseMemoryService | None = None,
+    jsonl: bool = False,
 ) -> Session:
   app = _to_app(agent_or_app, app_name)
   runner = Runner(
@@ -150,7 +151,8 @@ async def run_input_file(
       app_name=app_name, user_id=user_id, state=input_file.state
   )
   for query in input_file.queries:
-    click.echo(f'[user]: {query}')
+    if not jsonl:
+      click.echo(f'[user]: {query}')
     content = types.Content(role='user', parts=[types.Part(text=query)])
     async with Aclosing(
         runner.run_async(
@@ -158,7 +160,9 @@ async def run_input_file(
         )
     ) as agen:
       async for event in agen:
-        if event.content and event.content.parts:
+        if jsonl:
+          _print_event(event, jsonl=True, session_id=session.id)
+        elif event.content and event.content.parts:
           if text := ''.join(part.text or '' for part in event.content.parts):
             click.echo(f'[{event.author}]: {text}')
   return session
@@ -672,6 +676,7 @@ async def run_cli(
         'Auto-reload enabled - watching for file changes in'
         f' {agent_folder_name}...',
         fg='green',
+        err=jsonl,
     )
 
   try:
@@ -686,6 +691,7 @@ async def run_cli(
           memory_service=memory_service,
           credential_service=credential_service,
           input_path=input_file,
+          jsonl=jsonl,
       )
     elif saved_session_file:
       # Load the saved session from file
@@ -749,7 +755,12 @@ async def run_cli(
       )
 
     if save_session:
-      session_id = session_id or input('Session ID to save: ')
+      if not session_id:
+        session_id = (
+            click.prompt('Session ID to save', err=True)
+            if jsonl
+            else input('Session ID to save: ')
+        )
       session_path = agent_root / f'{session_id}.session.json'
 
       # Fetch the session again to get all the details.
@@ -767,7 +778,7 @@ async def run_cli(
           encoding='utf-8',
       )
 
-      print('Session saved to', session_path)
+      click.echo(f'Session saved to {session_path}', err=jsonl)
   finally:
     if observer:
       observer.stop()

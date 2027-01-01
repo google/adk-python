@@ -57,19 +57,20 @@ def _create_symlink(symlink_path: str, target_path: str) -> bool:
 
 
 def _try_create_latest_log_symlink(
-    log_dir: str, log_file_prefix: str, log_filepath: str
+    log_dir: str, log_file_prefix: str, log_filepath: str, *, err: bool = False
 ) -> None:
   """Attempts to create a 'latest' symlink and prints access instructions."""
   latest_log_link = os.path.join(log_dir, f'{log_file_prefix}.latest.log')
   if _create_symlink(latest_log_link, log_filepath):
-    click.echo(f'To access latest log: tail -F {latest_log_link}')
+    click.echo(f'To access latest log: tail -F {latest_log_link}', err=err)
   else:
-    click.echo(f'To access latest log: tail -F {log_filepath}')
+    click.echo(f'To access latest log: tail -F {log_filepath}', err=err)
 
 
 def log_to_tmp_folder(
     level: int = logging.INFO,
     *,
+    err: bool = False,
     sub_folder: str = 'agents_log',
     log_file_prefix: str = 'agent',
     log_file_timestamp: str = time.strftime('%Y%m%d_%H%M%S'),
@@ -77,6 +78,7 @@ def log_to_tmp_folder(
   """Logs to system temp folder, instead of logging to stderr.
 
   Args
+    err: Whether to print log setup messages to stderr.
     sub_folder: str = 'agents_log',
     log_file_prefix: str = 'agent',
     log_file_timestamp: str = time.strftime('%Y%m%d_%H%M%S'),
@@ -99,7 +101,9 @@ def log_to_tmp_folder(
   root_logger.handlers = []  # Clear handles to disable logging to stderr
   root_logger.addHandler(file_handler)
 
-  click.echo(f'Log setup complete: {log_filepath}')
-  _try_create_latest_log_symlink(log_dir, log_file_prefix, log_filepath)
+  click.echo(f'Log setup complete: {log_filepath}', err=err)
+  _try_create_latest_log_symlink(
+      log_dir, log_file_prefix, log_filepath, err=err
+  )
 
   return log_filepath
