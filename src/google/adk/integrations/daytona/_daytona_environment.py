@@ -20,6 +20,7 @@ from collections.abc import AsyncGenerator
 from collections.abc import AsyncIterator
 import contextlib
 import logging
+import math
 import os
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -128,10 +129,35 @@ class DaytonaEnvironment(BaseEnvironment):
       timeout: float | None = None,
       ctx: Context | None = None,
   ) -> ExecutionResult:
-    sandbox = await self._ensure_sandbox()
+    """Execute a shell command in the Daytona sandbox.
 
-    # timeout needs to be int for daytona SDK
-    timeout_int = int(timeout) if timeout is not None else self._timeout
+    Args:
+      command: The shell command string to execute.
+      timeout: Command timeout in seconds. Fractional values are rounded up
+        to the next whole second, and explicit values are at least one
+        second, so ``0`` enforces a one-second limit. ``None`` uses the
+        environment's configured timeout.
+      ctx: Context of the calling agent run, or ``None`` when called outside
+        an agent run.
+
+    Returns:
+      An ``ExecutionResult`` with exit code, stdout, stderr, and timeout
+      status.
+
+    Raises:
+      ValueError: If ``timeout`` is negative.
+    """
+    # Daytona's timeout is whole seconds. Round explicit timeouts up with a
+    # minimum of one second so they never become 0 (which disables the limit)
+    # or expire early.
+    if timeout is None:
+      timeout_int = self._timeout
+    elif timeout < 0:
+      raise ValueError("timeout must be non-negative")
+    else:
+      timeout_int = max(1, math.ceil(timeout))
+
+    sandbox = await self._ensure_sandbox()
 
     try:
       response: ExecuteResponse = await sandbox.process.exec(

@@ -164,6 +164,54 @@ async def test_execute_timeout(daytona_patch, sandbox):
   assert result.timed_out is True
 
 
+@pytest.mark.parametrize(
+    ("timeout", "expected"),
+    [
+        (0.75, 1),
+        (1.75, 2),
+        (2.0, 2),
+        (0, 1),
+    ],
+)
+async def test_execute_rounds_explicit_timeout_up_to_whole_seconds(
+    daytona_patch, sandbox, timeout, expected
+):
+  sandbox.process.exec.return_value = mock.Mock(exit_code=0, artifacts=None)
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  await env.execute("echo bounded", timeout=timeout)
+
+  sandbox.process.exec.assert_awaited_once_with(
+      command="echo bounded", timeout=expected
+  )
+
+
+async def test_execute_without_timeout_uses_environment_default(
+    daytona_patch, sandbox
+):
+  sandbox.process.exec.return_value = mock.Mock(exit_code=0, artifacts=None)
+  env = DaytonaEnvironment(timeout=45)
+  await env.initialize()
+
+  await env.execute("echo default")
+
+  sandbox.process.exec.assert_awaited_once_with(
+      command="echo default", timeout=45
+  )
+
+
+async def test_execute_rejects_negative_timeout(daytona_patch, sandbox):
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  with pytest.raises(ValueError, match="non-negative"):
+    await env.execute("true", timeout=-1)
+
+  sandbox.refresh_activity.assert_not_awaited()
+  sandbox.process.exec.assert_not_awaited()
+
+
 async def test_read_file_returns_bytes(daytona_patch, sandbox):
   sandbox.fs.download_file.return_value = b"data"
   env = DaytonaEnvironment()
