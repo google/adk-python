@@ -402,6 +402,110 @@ async def test_mid_workflow_compaction_does_not_stale_later_node_append():
 
 
 @pytest.mark.asyncio
+async def test_workflow_nodes_keep_their_input_after_mid_workflow_compaction():
+  """Compaction before a node's model call leaves the node its own input.
+
+  Workflow LlmAgent nodes send only the current turn by default.
+  """
+  first_model = testing_utils.MockModel.create(responses=["draft"])
+  second_model = testing_utils.MockModel.create(responses=["final"])
+  app = App(
+      name="test_app",
+      root_agent=Workflow(
+          name="wf",
+          edges=[(
+              START,
+              Agent(name="first", model=first_model),
+              Agent(name="second", model=second_model),
+          )],
+      ),
+      events_compaction_config=EventsCompactionConfig(
+          token_threshold=1,
+          event_retention_size=1,
+          summarizer=LlmEventSummarizer(
+              llm=testing_utils.MockModel.create(responses=["summary"] * 10)
+          ),
+      ),
+  )
+  session_service = InMemorySessionService()
+  await session_service.create_session(
+      app_name="test_app", user_id="u1", session_id="s1"
+  )
+
+  async for _ in Runner(app=app, session_service=session_service).run_async(
+      user_id="u1",
+      session_id="s1",
+      new_message=types.UserContent("write about compaction"),
+  ):
+    pass
+
+  assert [request.contents for request in first_model.requests] == [
+      [Content(role="user", parts=[Part(text="write about compaction")])]
+  ]
+  assert [request.contents for request in second_model.requests] == [
+      [Content(role="user", parts=[Part(text="draft")])]
+  ]
+
+
+@pytest.mark.asyncio
+async def test_resumed_task_keeps_reply_and_tool_result_after_compaction():
+  """A resumed task still sees the user's reply once a summary covers it."""
+
+  def book() -> dict[str, str]:
+    return {"result": "booked"}
+
+  model = testing_utils.MockModel.create(
+      responses=[
+          "Which city?",
+          Part.from_function_call(name="book", args={}),
+          Part.from_function_call(name="finish_task", args={"result": "ok"}),
+      ]
+  )
+  task = Agent(
+      name="task",
+      mode="task",
+      include_contents="none",
+      model=model,
+      tools=[book],
+  )
+  app = App(
+      name="test_app",
+      root_agent=Workflow(name="wf", edges=[(START, task)]),
+      events_compaction_config=EventsCompactionConfig(
+          token_threshold=1,
+          event_retention_size=1,
+          summarizer=LlmEventSummarizer(
+              llm=testing_utils.MockModel.create(responses=["summary"] * 10)
+          ),
+      ),
+  )
+  session_service = InMemorySessionService()
+  await session_service.create_session(
+      app_name="test_app", user_id="u1", session_id="s1"
+  )
+  runner = Runner(app=app, session_service=session_service)
+
+  for message in ("Book a flight", "Paris please"):
+    async for _ in runner.run_async(
+        user_id="u1", session_id="s1", new_message=types.UserContent(message)
+    ):
+      pass
+
+  parts = [
+      part for content in model.requests[2].contents for part in content.parts
+  ]
+  assert [part.text for part in parts if part.text] == [
+      "Paris please",
+      "summary",
+  ]
+  assert [
+      part.function_response.response
+      for part in parts
+      if part.function_response
+  ] == [{"result": "booked"}]
+
+
+@pytest.mark.asyncio
 async def test_turn_that_regrows_after_mid_turn_compaction_is_compacted_again():
   """A turn that grows past the threshold again is compacted when it ends."""
 

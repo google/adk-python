@@ -30,6 +30,7 @@ from ....events._isolation_scope import find_finished_scope_runs
 from ....events._node_path_builder import NodePathBuilder
 from ....events._rewind_events import get_active_events
 from ....events.event import Event
+from ....events.event_actions import EventCompaction
 from ....models.base_llm import BaseLlm
 from ....models.llm_request import LlmRequest
 from ....utils._agent_mode import AgentMode
@@ -781,10 +782,24 @@ def _get_current_turn_contents(
   )
 
   turn_start: int | None = None
+  summaries: list[EventCompaction] = []
   unmatched_response_ids: set[str] = set()
   tool_call_ids = collect_function_call_ids(scoped_events)
   for i in range(len(scoped_events) - 1, -1, -1):
     event = scoped_events[i]
+    if event.actions.compaction:
+      # Compaction can run mid-turn and its summary is authored by the user.
+      # Anchoring there would drop the turn's own input and tool results.
+      if _should_include_event_in_context(
+          current_branch,
+          event,
+          isolation_scope=isolation_scope,
+          node_path=node_path,
+      ) and not is_tool_sub_branch_event(
+          current_branch, event, agent_name, tool_call_ids
+      ):
+        summaries.append(event.actions.compaction)
+      continue
     unmatched_response_ids -= {
         function_call.id
         for function_call in event.get_function_calls()
@@ -826,25 +841,42 @@ def _get_current_turn_contents(
   # in-scope event; the caller's delegating call is not its task.
   task_input_events = [] if is_single_turn else turn_events
   if turn_start is None:
-    if isolation_scope is None:
+    if isolation_scope is None and not summaries:
       return []
     # A scoped task's input lives outside its scope (the delegating call or
     # `user_content`), so its first turn has no in-scope anchor. Everything in
     # this run's scope belongs to that turn; `_get_contents` prepends the task
-    # input.
-    turn_start = 0
-  elif (
-      user_content
-      and scoped_events[turn_start].author == 'user'
-      and (start_content := scoped_events[turn_start].content)
-      and start_content.parts == user_content.parts
-  ):
-    # A reply that resumes a paused task is also the invocation's
-    # `user_content`; falling back to it would send the reply twice.
-    user_content = None
+    # input. Likewise, a partially loaded session may hold a summary but not the
+    # turn's first event.
+    current_turn_events = scoped_events
+  else:
+    start_event = scoped_events[turn_start]
+    # A summary that ends before the turn is conversation history.
+    current_turn_events = [
+        event
+        for event in scoped_events[turn_start:]
+        if not event.actions.compaction
+        or event.actions.compaction.end_timestamp >= start_event.timestamp
+    ]
+    start_was_summarized = any(
+        summary.start_timestamp
+        <= start_event.timestamp
+        <= summary.end_timestamp
+        for summary in summaries
+    )
+    if (
+        user_content
+        and not start_was_summarized
+        and start_event.author == 'user'
+        and start_event.content
+        and start_event.content.parts == user_content.parts
+    ):
+      # A reply that resumes a paused task is also the invocation's
+      # `user_content`; falling back to it would send the reply twice.
+      user_content = None
   return _get_contents(
       current_branch,
-      scoped_events[turn_start:],
+      current_turn_events,
       agent_name,
       preserve_function_call_ids=preserve_function_call_ids,
       isolation_scope=isolation_scope,
