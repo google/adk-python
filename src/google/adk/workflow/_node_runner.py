@@ -44,6 +44,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger("google_adk." + __name__)
 
 
+def _is_current_task_cancelling() -> bool:
+  """Whether this task is unwinding from a cancellation request."""
+  task = asyncio.current_task()
+  return task is not None and task.cancelling() > 0
+
+
 def _has_non_output_content(event: Event) -> bool:
   if event.content is not None or event.error_code or event.error_message:
     return True
@@ -198,6 +204,10 @@ class NodeRunner:
           from ..events.event import Event
 
           logger.exception("Node execution failed with exception")
+          # A node that turns cancellation into another exception must not
+          # park on the event queue after the runner stops consuming it.
+          if _is_current_task_cancelling():
+            raise
           # Prefer the API's own canonical status (e.g. "PERMISSION_DENIED") over
           # the Python class name so structured error codes reach clients. The
           # isinstance guard matters: aiohttp's `.status`, for one, is an int
