@@ -20,7 +20,6 @@ from google.adk.telemetry.setup import _get_otel_metrics_exporter
 from google.adk.telemetry.setup import _get_otel_span_exporter
 from google.adk.telemetry.setup import maybe_set_otel_providers
 from google.adk.telemetry.setup import OTelHooks
-from opentelemetry import _logs
 from opentelemetry.sdk._logs import LoggerProvider
 import pytest
 
@@ -125,64 +124,11 @@ def test_maybe_set_otel_providers(
   assert logs_provider_mock.call_count == (1 if should_setup_logs else 0)
 
 
-@pytest.mark.parametrize(
-    "env_vars",
-    [
-        {},
-        {"OTEL_EXPORTER_OTLP_ENDPOINT": "some-endpoint"},
-    ],
-)
-def test_maybe_set_otel_providers_preserves_application_owned_providers(
-    env_vars: dict[str, str],
+def test_maybe_set_otel_providers_does_not_create_unused_otlp_processors(
     monkeypatch: pytest.MonkeyPatch,
     mock_os_environ,  # pylint: disable=unused-argument,redefined-outer-name
 ):
-  """ADK hooks are added to application-owned SDK providers."""
-  for key, value in env_vars.items():
-    monkeypatch.setenv(key, value)
-
-  tracer_provider = mock.MagicMock()
-  logger_provider = mock.MagicMock(spec=LoggerProvider)
-  monkeypatch.setattr(
-      "opentelemetry.trace.get_tracer_provider", lambda: tracer_provider
-  )
-  monkeypatch.setattr(
-      "opentelemetry._logs.get_logger_provider", lambda: logger_provider
-  )
-  set_tracer_provider = mock.MagicMock()
-  set_logger_provider = mock.MagicMock()
-  monkeypatch.setattr(
-      "opentelemetry.trace.set_tracer_provider", set_tracer_provider
-  )
-  monkeypatch.setattr(
-      "opentelemetry._logs.set_logger_provider", set_logger_provider
-  )
-  monkeypatch.setattr(
-      "google.adk.telemetry.setup._get_otel_exporters", OTelHooks
-  )
-  span_processor = mock.MagicMock()
-  log_record_processor = mock.MagicMock()
-
-  maybe_set_otel_providers([
-      OTelHooks(
-          span_processors=[span_processor],
-          log_record_processors=[log_record_processor],
-      )
-  ])
-
-  tracer_provider.add_span_processor.assert_called_once_with(span_processor)
-  logger_provider.add_log_record_processor.assert_called_once_with(
-      log_record_processor
-  )
-  set_tracer_provider.assert_not_called()
-  set_logger_provider.assert_not_called()
-
-
-def test_maybe_set_otel_providers_does_not_duplicate_otlp_exports(
-    monkeypatch: pytest.MonkeyPatch,
-    mock_os_environ,  # pylint: disable=unused-argument,redefined-outer-name
-):
-  """Existing providers receive only ADK processors, not generic OTLP ones."""
+  """Application-owned providers do not create discarded OTLP processors."""
   monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "some-endpoint")
   tracer_provider = mock.MagicMock()
   logger_provider = mock.MagicMock(spec=LoggerProvider)
@@ -192,86 +138,25 @@ def test_maybe_set_otel_providers_does_not_duplicate_otlp_exports(
   monkeypatch.setattr(
       "opentelemetry._logs.get_logger_provider", lambda: logger_provider
   )
-  otlp_span_processor = mock.MagicMock()
-  otlp_log_record_processor = mock.MagicMock()
+  get_span_exporter = mock.MagicMock()
+  get_logs_exporter = mock.MagicMock()
   monkeypatch.setattr(
       "google.adk.telemetry.setup._get_otel_span_exporter",
-      lambda: otlp_span_processor,
+      get_span_exporter,
   )
   monkeypatch.setattr(
       "google.adk.telemetry.setup._get_otel_logs_exporter",
-      lambda: otlp_log_record_processor,
+      get_logs_exporter,
   )
   monkeypatch.setattr(
       "google.adk.telemetry.setup._get_otel_metrics_exporter",
       lambda: None,
   )
-  adk_span_processor = mock.MagicMock()
-  adk_log_record_processor = mock.MagicMock()
 
-  maybe_set_otel_providers([
-      OTelHooks(
-          span_processors=[adk_span_processor],
-          log_record_processors=[adk_log_record_processor],
-      )
-  ])
+  maybe_set_otel_providers([OTelHooks()])
 
-  tracer_provider.add_span_processor.assert_called_once_with(adk_span_processor)
-  logger_provider.add_log_record_processor.assert_called_once_with(
-      adk_log_record_processor
-  )
-  assert (
-      otlp_span_processor
-      not in tracer_provider.add_span_processor.call_args.args
-  )
-  assert (
-      otlp_log_record_processor
-      not in logger_provider.add_log_record_processor.call_args.args
-  )
-
-
-def test_maybe_set_otel_providers_extends_custom_logger_provider(
-    monkeypatch: pytest.MonkeyPatch,
-):
-  """A custom logger provider is extended when it exposes the add method."""
-  logger_provider = mock.Mock()
-  monkeypatch.setattr(
-      "opentelemetry._logs.get_logger_provider", lambda: logger_provider
-  )
-  set_logger_provider = mock.MagicMock()
-  monkeypatch.setattr(
-      "opentelemetry._logs.set_logger_provider", set_logger_provider
-  )
-  log_record_processor = mock.MagicMock()
-
-  maybe_set_otel_providers(
-      [OTelHooks(log_record_processors=[log_record_processor])]
-  )
-
-  logger_provider.add_log_record_processor.assert_called_once_with(
-      log_record_processor
-  )
-  set_logger_provider.assert_not_called()
-
-
-def test_maybe_set_otel_providers_preserves_noop_logger_provider(
-    monkeypatch: pytest.MonkeyPatch,
-):
-  """A NoOpLoggerProvider is not replaced by ADK telemetry setup."""
-  logger_provider = _logs.NoOpLoggerProvider()
-  monkeypatch.setattr(
-      "opentelemetry._logs.get_logger_provider", lambda: logger_provider
-  )
-  set_logger_provider = mock.MagicMock()
-  monkeypatch.setattr(
-      "opentelemetry._logs.set_logger_provider", set_logger_provider
-  )
-
-  maybe_set_otel_providers(
-      [OTelHooks(log_record_processors=[mock.MagicMock()])]
-  )
-
-  set_logger_provider.assert_not_called()
+  get_span_exporter.assert_not_called()
+  get_logs_exporter.assert_not_called()
 
 
 @pytest.mark.parametrize(

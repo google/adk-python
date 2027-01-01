@@ -6435,6 +6435,221 @@ def test_setup_gcp_telemetry_requests_cloud_platform_scope(monkeypatch):
   auth_default.assert_called_once_with(scopes=[_CLOUD_PLATFORM_SCOPE])
 
 
+def test_setup_gcp_telemetry_exports_each_span_once_for_owned_provider(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Cloud exporters are not added to an application-owned provider twice."""
+  from google.adk.cli.api_server import _setup_telemetry
+  from google.adk.telemetry.setup import OTelHooks
+  from opentelemetry.sdk.trace import TracerProvider
+  from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+  from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+  application_exporter = InMemorySpanExporter()
+  web_ui_exporter = InMemorySpanExporter()
+  cloud_exporter = InMemorySpanExporter()
+  tracer_provider = TracerProvider()
+  tracer_provider.add_span_processor(SimpleSpanProcessor(application_exporter))
+  monkeypatch.setattr(
+      "opentelemetry.trace.get_tracer_provider", lambda: tracer_provider
+  )
+  monkeypatch.setattr(
+      "google.auth.default", lambda **kwargs: ("creds", "project-id")
+  )
+  monkeypatch.setattr(
+      "google.adk.telemetry.google_cloud.get_gcp_resource",
+      lambda project_id: MagicMock(),
+  )
+  monkeypatch.setattr(
+      "google.adk.telemetry.google_cloud.get_gcp_exporters",
+      lambda enable_cloud_tracing, **kwargs: OTelHooks(
+          span_processors=(
+              [SimpleSpanProcessor(cloud_exporter)]
+              if enable_cloud_tracing
+              else []
+          )
+      ),
+  )
+  monkeypatch.setattr(
+      "google.adk.cli.api_server._setup_instrumentation_lib_if_installed",
+      lambda: None,
+  )
+
+  _setup_telemetry(
+      otel_to_cloud=True,
+      internal_processors=OTelHooks(
+          span_processors=[SimpleSpanProcessor(web_ui_exporter)]
+      ),
+  )
+
+  tracer = tracer_provider.get_tracer("test")
+  with tracer.start_as_current_span("one-span"):
+    pass
+
+  assert len(application_exporter.get_finished_spans()) == 1
+  assert len(web_ui_exporter.get_finished_spans()) == 1
+  assert len(cloud_exporter.get_finished_spans()) == 0
+
+
+def test_web_ui_trace_with_application_owned_providers_shows_content_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Owned providers retain one app export and feed content to ADK Web."""
+  from collections import Counter
+
+  from google.adk.telemetry.setup import OTelHooks
+  from opentelemetry import _logs
+  from opentelemetry import trace
+  from opentelemetry.sdk._logs import LoggerProvider
+  from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
+  from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
+  from opentelemetry.sdk.resources import Resource
+  from opentelemetry.sdk.trace import TracerProvider
+  from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+  from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+  monkeypatch.setattr(Runner, "run_async", _ORIGINAL_RUNNER_RUN_ASYNC)
+  agents_dir = tmp_path / "agents"
+  agent_dir = agents_dir / "probe"
+  agent_dir.mkdir(parents=True)
+  (agent_dir / "__init__.py").write_text("from . import agent\n")
+  (agent_dir / "agent.py").write_text("""from google.adk.agents import LlmAgent
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types
+
+
+class EchoLlm(BaseLlm):
+  async def generate_content_async(self, llm_request, stream=False):
+    del llm_request, stream
+    yield LlmResponse(
+        content=types.Content(
+            role="model", parts=[types.Part(text="the answer")]
+        )
+    )
+
+
+root_agent = LlmAgent(name="probe", model=EchoLlm(model="echo"))
+""")
+
+  application_span_exporter = InMemorySpanExporter()
+  application_log_exporter = InMemoryLogRecordExporter()
+  cloud_span_exporter = InMemorySpanExporter()
+  cloud_log_exporter = InMemoryLogRecordExporter()
+  tracer_provider = TracerProvider()
+  tracer_provider.add_span_processor(
+      SimpleSpanProcessor(application_span_exporter)
+  )
+  logger_provider = LoggerProvider()
+  logger_provider.add_log_record_processor(
+      SimpleLogRecordProcessor(application_log_exporter)
+  )
+  monkeypatch.setattr(trace, "get_tracer_provider", lambda: tracer_provider)
+  monkeypatch.setattr(_logs, "get_logger_provider", lambda: logger_provider)
+  monkeypatch.setattr(
+      trace,
+      "get_tracer",
+      lambda *args, **kwargs: tracer_provider.get_tracer(*args, **kwargs),
+  )
+  monkeypatch.setattr(
+      _logs,
+      "get_logger",
+      lambda *args, **kwargs: logger_provider.get_logger(*args, **kwargs),
+  )
+  monkeypatch.setattr(
+      "google.adk.telemetry.tracing.tracer", tracer_provider.get_tracer("adk")
+  )
+  monkeypatch.setattr(
+      "google.adk.telemetry.tracing.otel_logger",
+      logger_provider.get_logger("adk"),
+  )
+  monkeypatch.setattr(
+      "google.auth.default", lambda **kwargs: ("creds", "project-id")
+  )
+  monkeypatch.setattr(
+      "google.adk.telemetry.google_cloud.get_gcp_resource",
+      lambda project_id: Resource.get_empty(),
+  )
+  cloud_exporter_flags = []
+
+  def get_gcp_exporters(
+      *, enable_cloud_tracing, enable_cloud_logging, **kwargs
+  ):
+    cloud_exporter_flags.append((enable_cloud_tracing, enable_cloud_logging))
+    return OTelHooks(
+        span_processors=(
+            [SimpleSpanProcessor(cloud_span_exporter)]
+            if enable_cloud_tracing
+            else []
+        ),
+        log_record_processors=(
+            [SimpleLogRecordProcessor(cloud_log_exporter)]
+            if enable_cloud_logging
+            else []
+        ),
+    )
+
+  monkeypatch.setattr(
+      "google.adk.telemetry.google_cloud.get_gcp_exporters",
+      get_gcp_exporters,
+  )
+  monkeypatch.setattr(
+      "google.adk.cli.api_server._setup_instrumentation_lib_if_installed",
+      lambda: None,
+  )
+
+  app = get_fast_api_app(
+      agents_dir=str(agents_dir),
+      web=True,
+      session_service_uri="memory://",
+      artifact_service_uri="memory://",
+      memory_service_uri="memory://",
+      use_local_storage=False,
+      otel_to_cloud=True,
+  )
+  with TestClient(app) as client:
+    session_response = client.post("/apps/probe/users/user/sessions", json={})
+    assert session_response.status_code == 200
+    session_id = session_response.json()["id"]
+    run_response = client.post(
+        "/run",
+        json={
+            "app_name": "probe",
+            "user_id": "user",
+            "session_id": session_id,
+            "new_message": {
+                "role": "user",
+                "parts": [{"text": "the question"}],
+            },
+        },
+    )
+    assert run_response.status_code == 200, run_response.text
+    trace_response = client.get(
+        f"/dev/apps/probe/debug/trace/session/{session_id}"
+    )
+
+  assert trace_response.status_code == 200
+  assert application_span_exporter.get_finished_spans(), run_response.text
+  trace_json = trace_response.json()
+  serialized_trace = json.dumps(trace_json)
+  assert "the question" in serialized_trace
+  assert "the answer" in serialized_trace
+  exported_spans = application_span_exporter.get_finished_spans()
+  assert exported_spans
+  assert all(
+      count == 1
+      for count in Counter(
+          span.context.span_id for span in exported_spans
+      ).values()
+  )
+  assert cloud_exporter_flags == [(False, False)]
+  assert cloud_span_exporter.get_finished_spans() == ()
+  assert cloud_log_exporter.get_finished_logs() == ()
+  tracer_provider.shutdown()
+  logger_provider.shutdown()
+
+
 @pytest.fixture
 def test_app_auto_session(
     mock_session_service,
@@ -7825,6 +8040,71 @@ def test_setup_telemetry_adds_span_processors_when_supported(monkeypatch):
       internal_processors=OTelHooks(span_processors=[exporter]),
   )
   provider.add_span_processor.assert_called_once_with(exporter)
+
+
+def test_setup_telemetry_adds_web_processors_to_owned_trace_and_log_providers(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Web UI processors are added without replacing application providers."""
+  from google.adk.cli.api_server import _setup_telemetry
+  from google.adk.telemetry.setup import OTelHooks
+  from opentelemetry import _logs
+  from opentelemetry import trace
+  from opentelemetry.sdk._logs import LoggerProvider
+
+  tracer_provider = MagicMock()
+  logger_provider = MagicMock(spec=LoggerProvider)
+  monkeypatch.setattr(trace, "get_tracer_provider", lambda: tracer_provider)
+  monkeypatch.setattr(_logs, "get_logger_provider", lambda: logger_provider)
+  set_tracer_provider = MagicMock()
+  set_logger_provider = MagicMock()
+  monkeypatch.setattr(trace, "set_tracer_provider", set_tracer_provider)
+  monkeypatch.setattr(_logs, "set_logger_provider", set_logger_provider)
+  span_processor = MagicMock()
+  log_record_processor = MagicMock()
+
+  _setup_telemetry(
+      internal_processors=OTelHooks(
+          span_processors=[span_processor],
+          log_record_processors=[log_record_processor],
+      )
+  )
+
+  tracer_provider.add_span_processor.assert_called_once_with(span_processor)
+  logger_provider.add_log_record_processor.assert_called_once_with(
+      log_record_processor
+  )
+  set_tracer_provider.assert_not_called()
+  set_logger_provider.assert_not_called()
+
+
+def test_setup_telemetry_preserves_noop_trace_and_log_providers(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """No-op providers are not replaced when Web UI processors are supplied."""
+  from google.adk.cli.api_server import _setup_telemetry
+  from google.adk.telemetry.setup import OTelHooks
+  from opentelemetry import _logs
+  from opentelemetry import trace
+
+  tracer_provider = trace.NoOpTracerProvider()
+  logger_provider = _logs.NoOpLoggerProvider()
+  monkeypatch.setattr(trace, "get_tracer_provider", lambda: tracer_provider)
+  monkeypatch.setattr(_logs, "get_logger_provider", lambda: logger_provider)
+  set_tracer_provider = MagicMock()
+  set_logger_provider = MagicMock()
+  monkeypatch.setattr(trace, "set_tracer_provider", set_tracer_provider)
+  monkeypatch.setattr(_logs, "set_logger_provider", set_logger_provider)
+
+  _setup_telemetry(
+      internal_processors=OTelHooks(
+          span_processors=[MagicMock()],
+          log_record_processors=[MagicMock()],
+      )
+  )
+
+  set_tracer_provider.assert_not_called()
+  set_logger_provider.assert_not_called()
 
 
 #################################################
