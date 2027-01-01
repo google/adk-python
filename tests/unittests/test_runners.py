@@ -3131,6 +3131,42 @@ async def test_run_async_teardown_on_aclose():
   assert was_cancelled["value"] is True
 
 
+@pytest.mark.asyncio
+async def test_cleanup_root_task_propagates_caller_cancellation():
+  """Cancelling the caller while it waits for root cleanup is not swallowed."""
+  cleaning = asyncio.Event()
+  release = asyncio.Event()
+
+  async def root() -> None:
+    try:
+      await asyncio.sleep(60)
+    except asyncio.CancelledError:
+      cleaning.set()
+      await release.wait()
+      raise
+
+  runner = Runner(
+      app_name=TEST_APP_ID,
+      agent=MockAgent("root"),
+      session_service=InMemorySessionService(),
+  )
+  root_task = asyncio.create_task(root())
+  await asyncio.sleep(0)
+  cleanup_task = asyncio.create_task(
+      runner._cleanup_root_task(  # pylint: disable=protected-access
+          root_task, "root"
+      )
+  )
+  await cleaning.wait()
+  cleanup_task.cancel()
+  try:
+    with pytest.raises(asyncio.CancelledError):
+      await cleanup_task
+  finally:
+    release.set()
+    await asyncio.gather(root_task, return_exceptions=True)
+
+
 def test_run_teardown_on_close():
   """Closing the sync run() generator cancels the running agent task."""
   session_service = InMemorySessionService()
