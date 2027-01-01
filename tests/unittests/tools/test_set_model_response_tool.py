@@ -332,6 +332,40 @@ def test_get_declaration_preserves_list_item_field_descriptions_default_mode():
   )
 
 
+def test_get_declaration_preserves_aliased_field_descriptions():
+  """Descriptions of aliased fields reach the schema, at the top and nested."""
+
+  class Address(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel)
+    zip_code: str = Field(description='Postal code')
+
+  class Order(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel)
+    unit_price: float = Field(description='Price in EUR, without VAT')
+    kind: str = Field(alias='type', description='One of: refund, sale')
+    ship_to: Address = Field(description='Delivery address')
+
+  tool = SetModelResponseTool(Order)
+  declaration = tool._get_declaration()
+
+  assert declaration is not None
+  schema = declaration.model_dump(exclude_none=True)['parameters_json_schema']
+  descriptions = {
+      name: prop.get('description')
+      for name, prop in schema['properties'].items()
+  }
+  assert descriptions == {
+      'unit_price': 'Price in EUR, without VAT',
+      'kind': 'One of: refund, sale',
+      'ship_to': 'Delivery address',
+  }
+  # Nested models are declared by alias, unlike the top-level parameters.
+  assert (
+      schema['$defs']['Address']['properties']['zipCode']['description']
+      == 'Postal code'
+  )
+
+
 @pytest.mark.asyncio
 async def test_run_async_valid_data():
   """Test tool execution with valid data."""

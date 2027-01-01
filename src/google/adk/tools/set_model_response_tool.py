@@ -242,7 +242,8 @@ class SetModelResponseTool(BaseTool):
     if isinstance(self.output_schema, type) and issubclass(
         self.output_schema, BaseModel
     ):
-      source_schema = self.output_schema.model_json_schema()
+      # The declaration lists field names, so match on them, not on aliases.
+      source_schema = self.output_schema.model_json_schema(by_alias=False)
       if function_decl.parameters_json_schema is not None:
         _merge_json_schema_descriptions(
             function_decl.parameters_json_schema, source_schema
