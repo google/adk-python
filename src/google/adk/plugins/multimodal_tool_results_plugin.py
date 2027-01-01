@@ -21,7 +21,7 @@ from google.genai import types
 
 from ..agents.callback_context import CallbackContext
 from ..flows.llm_flows.tools import _caller
-from ..models.llm_request import _last_non_transient_content
+from ..models._transient_user_content import last_conversation_content
 from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
 from ..tools.base_tool import BaseTool
@@ -197,7 +197,7 @@ class MultimodalToolResultsPlugin(BasePlugin):
 
       if parts_to_attach:
         last_content = (
-            _last_non_transient_content(llm_request) or llm_request.contents[-1]
+            last_conversation_content(llm_request) or llm_request.contents[-1]
         )
         if last_content.parts is None:
           last_content.parts = []
@@ -208,7 +208,7 @@ class MultimodalToolResultsPlugin(BasePlugin):
       temp_key = PARTS_RETURNED_BY_TOOLS_ID
       if temp_parts := callback_context.state.get(temp_key, None):
         last_content = (
-            _last_non_transient_content(llm_request) or llm_request.contents[-1]
+            last_conversation_content(llm_request) or llm_request.contents[-1]
         )
         if last_content.parts is None:
           last_content.parts = []

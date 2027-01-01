@@ -23,6 +23,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.sequential_agent import SequentialAgent
 from google.adk.models._transient_user_content import append_tool_content
 from google.adk.models._transient_user_content import is_tool_appended_content
+from google.adk.models._transient_user_content import last_conversation_content
 from google.adk.models.llm_request import _is_transient_user_content
 from google.adk.models.llm_request import _last_non_transient_content
 from google.adk.models.llm_request import LlmRequest
@@ -997,6 +998,33 @@ def test_append_tool_content_preserves_order_and_identity():
   assert _last_non_transient_content(copied) is copied.contents[2]
 
 
+def test_last_conversation_content_skips_transient_and_tool_appended():
+  function_response = types.Content(
+      role='user',
+      parts=[
+          types.Part(
+              function_response=types.FunctionResponse(
+                  name='load_artifacts', response={'artifact_names': ['a.pdf']}
+              )
+          )
+      ],
+  )
+  request = LlmRequest(contents=[_user_text('hi'), function_response])
+  request._insert_transient_user_content([_user_text('dynamic instruction')])
+  append_tool_content(request, _user_text('Artifact a.pdf is:'))
+
+  assert last_conversation_content(request) is function_response
+  assert _last_non_transient_content(request) is request.contents[-1]
+
+
+def test_last_conversation_content_is_none_without_conversation_content():
+  request = LlmRequest()
+  request._insert_transient_user_content([_user_text('dynamic instruction')])
+  append_tool_content(request, _user_text('Artifact a.pdf is:'))
+
+  assert last_conversation_content(request) is None
+
+
 def test_transient_helpers_handle_mock_and_duck_typed_requests():
   content = _user_text('hello')
   appended = _user_text('attached')
@@ -1015,6 +1043,7 @@ def test_transient_helpers_handle_mock_and_duck_typed_requests():
     assert not _is_transient_user_content(request, content)
     assert not is_tool_appended_content(request, content)
     assert _last_non_transient_content(request) is content
+    assert last_conversation_content(request) is content
     append_tool_content(request, appended)
     assert request.contents == [content, appended]
     assert not is_tool_appended_content(request, appended)

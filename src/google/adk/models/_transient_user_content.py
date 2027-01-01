@@ -52,6 +52,22 @@ def last_non_transient_content(
   return None
 
 
+def last_conversation_content(
+    llm_request: LlmRequest,
+) -> types.Content | None:
+  """Returns the last content that is neither transient nor tool-appended.
+
+  This is the latest turn of the conversation itself, such as the function
+  response content, even when loader tools appended contents after it.
+  """
+  for content in reversed(llm_request.contents or ()):
+    if not is_transient_user_content(
+        llm_request, content
+    ) and not is_tool_appended_content(llm_request, content):
+      return content
+  return None
+
+
 def append_tool_content(
     llm_request: LlmRequest, content: types.Content
 ) -> None:

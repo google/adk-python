@@ -20,8 +20,7 @@ from typing import TYPE_CHECKING
 
 from google.genai import types
 
-from ..models._transient_user_content import is_tool_appended_content
-from ..models._transient_user_content import is_transient_user_content
+from ..models._transient_user_content import last_conversation_content
 
 if TYPE_CHECKING:
   from ..models.llm_request import LlmRequest
@@ -40,14 +39,7 @@ def find_function_responses(
   as either and stop the walk, so an earlier turn's responses are never picked
   up even when no model reply separated the turns.
   """
-  content = None
-  for candidate in reversed(llm_request.contents or ()):
-    if is_transient_user_content(
-        llm_request, candidate
-    ) or is_tool_appended_content(llm_request, candidate):
-      continue
-    content = candidate
-    break
+  content = last_conversation_content(llm_request)
   if content is None or not content.parts:
     return []
   return [
