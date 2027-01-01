@@ -8166,6 +8166,54 @@ async def test_run_async_tool_error_keeps_result_of_completed_parallel_call():
   ]
 
 
+@pytest.mark.asyncio
+async def test_run_async_tool_error_does_not_hang_nested_workflow_cleanup():
+  """A nested workflow whose cancellation cleanup raises still finishes.
+
+  A parallel sibling fails while this tool is waiting inside a nested
+  Workflow. Cancelling the nested runner stops its event consumer, and the
+  node's finally block raises a cleanup error instead of CancelledError.
+  NodeRunner must not park that error event for an exited consumer.
+  """
+  step_started = asyncio.Event()
+  never = asyncio.Event()
+
+  async def step(node_input):
+    del node_input
+    try:
+      step_started.set()
+      await never.wait()
+    finally:
+      raise ConnectionError("cleanup failed")
+
+  nested_workflow = Workflow(name="nested", edges=[(START, step)])
+
+  async def nested_tool() -> str:
+    nested_runner = runners.InMemoryRunner(
+        app_name="nested_app", node=nested_workflow
+    )
+    await nested_runner.session_service.create_session(
+        app_name="nested_app", user_id="u", session_id="s"
+    )
+    async for _ in nested_runner.run_async(
+        user_id="u",
+        session_id="s",
+        new_message=types.Content(role="user", parts=[types.Part(text="go")]),
+    ):
+      pass
+    return "nested finished"
+
+  async def failing_tool() -> str:
+    await step_started.wait()
+    raise RuntimeError("sibling failed")
+
+  agent = _parallel_calls_agent([nested_tool, failing_tool], lambda *_: None)
+  runner = _abort_runner(agent)
+
+  with pytest.raises(RuntimeError, match="sibling failed"):
+    await asyncio.wait_for(_run_turn(runner, "s", "Run"), timeout=5)
+
+
 async def _assert_persisted_invariants(
     runner: Runner, invocation_id: str | None = None
 ) -> None:
