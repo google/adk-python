@@ -2759,3 +2759,223 @@ def test_get_contents_pairs_results_posted_together_for_calls_from_two_turns():
       ["both done"],
       ["thanks"],
   ]
+
+
+def _compaction_event(
+    start: float, end: float, timestamp: float, text: str = "summary"
+) -> Event:
+  return Event(
+      invocation_id="compaction",
+      author="user",
+      timestamp=timestamp,
+      actions=EventActions(
+          compaction=EventCompaction(
+              start_timestamp=start,
+              end_timestamp=end,
+              compacted_content=types.ModelContent(text),
+          )
+      ),
+  )
+
+
+async def _current_turn_contents(
+    events: list[Event], *, previous_interaction_id: str | None
+) -> list[types.Content]:
+  """Builds the contents of a request that carries only the current turn."""
+  agent = Agent(
+      model="gemini-2.5-flash",
+      name="test_agent",
+      include_contents="default" if previous_interaction_id else "none",
+  )
+  llm_request = LlmRequest(
+      model="gemini-2.5-flash", previous_interaction_id=previous_interaction_id
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.session.events = events
+  async for _ in contents.request_processor.run_async(
+      invocation_context, llm_request
+  ):
+    pass
+  return llm_request.contents
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_interaction_id", [None, "interaction-1"])
+async def test_current_turn_keeps_user_message_compacted_after(
+    previous_interaction_id,
+):
+  """A summary written before the model call does not replace the message."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          timestamp=1.0,
+          content=types.UserContent("First message"),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="test_agent",
+          timestamp=2.0,
+          content=types.ModelContent("First response"),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="user",
+          timestamp=3.0,
+          content=types.UserContent("Current message"),
+      ),
+      _compaction_event(1.0, 2.0, timestamp=4.0),
+  ]
+
+  result = await _current_turn_contents(
+      events, previous_interaction_id=previous_interaction_id
+  )
+
+  assert result == [types.UserContent("Current message")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_interaction_id", [None, "interaction-1"])
+async def test_current_turn_keeps_tool_result_after_mid_turn_compaction(
+    previous_interaction_id,
+):
+  """A summary covering the turn's start leaves its later tool result."""
+  call = types.Part(
+      function_call=types.FunctionCall(id="call_1", name="lookup", args={})
+  )
+  response = types.Part(
+      function_response=types.FunctionResponse(
+          id="call_1", name="lookup", response={"answer": 42}
+      )
+  )
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          timestamp=1.0,
+          content=types.UserContent("Look it up"),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="test_agent",
+          timestamp=2.0,
+          content=types.Content(role="model", parts=[call]),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="test_agent",
+          timestamp=3.0,
+          content=types.Content(role="user", parts=[response]),
+      ),
+      _compaction_event(1.0, 1.0, timestamp=4.0),
+  ]
+
+  result = await _current_turn_contents(
+      events, previous_interaction_id=previous_interaction_id
+  )
+
+  assert result[0] == types.ModelContent("summary")
+  assert [
+      part.function_response.response
+      for content in result
+      for part in content.parts
+      if part.function_response
+  ] == [{"answer": 42}]
+
+
+@pytest.mark.asyncio
+async def test_current_turn_falls_back_to_loaded_events_without_turn_start():
+  """A session loaded without the turn's first event keeps what it has."""
+  call = types.Part(
+      function_call=types.FunctionCall(id="call_1", name="lookup", args={})
+  )
+  response = types.Part(
+      function_response=types.FunctionResponse(
+          id="call_1", name="lookup", response={"answer": 42}
+      )
+  )
+  events = [
+      _compaction_event(1.0, 2.0, timestamp=3.0),
+      Event(
+          invocation_id="inv1",
+          author="test_agent",
+          timestamp=4.0,
+          content=types.Content(role="model", parts=[call]),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="test_agent",
+          timestamp=5.0,
+          content=types.Content(role="user", parts=[response]),
+      ),
+  ]
+
+  result = await _current_turn_contents(events, previous_interaction_id=None)
+
+  assert result == [
+      types.ModelContent("summary"),
+      types.Content(role="model", parts=[call]),
+      types.Content(role="user", parts=[response]),
+  ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "branch", "start", "end"),
+    [
+        ("other_task", None, 1.0, 3.0),
+        ("task", "lookup@call_1", 1.0, 3.0),
+        ("task", None, 0.0, 0.5),
+        ("task", None, 2.0, 3.0),
+    ],
+    ids=["other_scope", "tool_branch", "before_reply", "after_reply"],
+)
+async def test_resumed_task_sends_reply_once_when_summary_does_not_cover_it(
+    scope, branch, start, end
+):
+  """A summary that leaves the reply in place does not duplicate it."""
+  reply = types.UserContent("Paris please")
+  summary = _compaction_event(start, end, timestamp=4.0)
+  summary.isolation_scope = scope
+  summary.branch = branch
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=Agent(
+          model="gemini-2.5-flash", name="test_agent", include_contents="none"
+      )
+  )
+  invocation_context.isolation_scope = "task"
+  invocation_context.user_content = reply
+  invocation_context.session.events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          timestamp=1.0,
+          isolation_scope="task",
+          content=reply,
+      ),
+      Event(
+          invocation_id="inv1",
+          author="test_agent",
+          timestamp=2.0,
+          isolation_scope="task",
+          content=types.ModelContent(
+              types.Part(
+                  function_call=types.FunctionCall(
+                      id="call_1", name="lookup", args={}
+                  )
+              )
+          ),
+      ),
+      summary,
+  ]
+  llm_request = LlmRequest(model="gemini-2.5-flash")
+
+  async for _ in contents.request_processor.run_async(
+      invocation_context, llm_request
+  ):
+    pass
+
+  texts = [part.text for c in llm_request.contents for part in c.parts]
+  assert texts.count("Paris please") == 1
