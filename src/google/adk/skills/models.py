@@ -46,7 +46,8 @@ class Frontmatter(BaseModel):
       compatibility: Compatibility information for the skill (optional).
       allowed_tools: A space-delimited list of tools that are pre-approved to
         run (optional, experimental). Accepts both ``allowed_tools`` and the
-        YAML-friendly ``allowed-tools`` key. For more details, see
+        YAML-friendly ``allowed-tools`` key. A YAML list is joined into the
+        space-delimited form. For more details, see
         https://agentskills.io/specification#allowed-tools-field.
       metadata: Key-value pairs for client-specific properties (defaults to
         empty dict). For example, to include additional tools, use the
@@ -84,6 +85,15 @@ class Frontmatter(BaseModel):
         raise ValueError("adk_additional_tools must be a list of strings")
     if "adk_inject_state" in v and not isinstance(v["adk_inject_state"], bool):
       raise ValueError("adk_inject_state must be a bool")
+    return v
+
+  @field_validator("allowed_tools", mode="before")
+  @classmethod
+  def _join_allowed_tools(cls, v: Any) -> Any:
+    # The specification defines a space-delimited string, but many published
+    # skills write a YAML list.
+    if isinstance(v, list) and all(isinstance(tool, str) for tool in v):
+      return " ".join(v)
     return v
 
   @field_validator("name")

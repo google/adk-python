@@ -213,7 +213,7 @@ rather than being written into the system instruction.
 | `description` | `str` | *required* | What the skill does and when to use it, at most 1024 characters. |
 | `license` | `str \| None` | `None` | License of the skill content. Not interpreted by ADK. |
 | `compatibility` | `str \| None` | `None` | Free text, at most 500 characters. Not interpreted by ADK. |
-| `allowed_tools` | `str \| None` | `None` | Space-delimited list of pre-approved tools. Also accepted as the YAML key `allowed-tools`. |
+| `allowed_tools` | `str \| None` | `None` | Space-delimited list of pre-approved tools. Also accepted as the YAML key `allowed-tools`. A YAML list is joined with spaces. |
 | `metadata` | `dict[str, Any]` | `{}` | Client-specific properties. ADK reads two keys from it, below. |
 
 **`description` is the field that decides whether your skill is ever used.** It

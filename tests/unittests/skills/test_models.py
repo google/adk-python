@@ -214,6 +214,25 @@ def test_allowed_tools_serialization_alias():
   assert dumped["allowed-tools"] == "tool-pattern"
 
 
+def test_allowed_tools_list_is_joined_with_spaces():
+  """A YAML list of tools is stored in the space-delimited form."""
+  fm = models.Frontmatter.model_validate({
+      "name": "my-skill",
+      "description": "desc",
+      "allowed-tools": ["Read", "Bash(git:*)"],
+  })
+  assert fm.allowed_tools == "Read Bash(git:*)"
+
+
+def test_allowed_tools_list_with_non_string_rejected():
+  with pytest.raises(ValidationError, match="allowed-tools"):
+    models.Frontmatter.model_validate({
+        "name": "my-skill",
+        "description": "desc",
+        "allowed-tools": ["Read", 1],
+    })
+
+
 def test_metadata_adk_additional_tools_list():
   fm = models.Frontmatter.model_validate({
       "name": "my-skill",
