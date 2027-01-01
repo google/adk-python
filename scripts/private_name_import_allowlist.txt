@@ -320,7 +320,6 @@ src/google/adk/skills/__init__.py: google.adk.skills._utils._list_skills_in_dir
 src/google/adk/skills/__init__.py: google.adk.skills._utils._list_skills_in_dir_async
 src/google/adk/skills/__init__.py: google.adk.skills._utils._list_skills_in_gcs_dir
 src/google/adk/skills/__init__.py: google.adk.skills._utils._list_skills_in_gcs_dir_async
-src/google/adk/skills/__init__.py: google.adk.skills._utils._load_skill_from_dir
 src/google/adk/skills/__init__.py: google.adk.skills._utils._load_skill_from_dir_async
 src/google/adk/skills/__init__.py: google.adk.skills._utils._load_skill_from_gcs_dir
 src/google/adk/skills/__init__.py: google.adk.skills._utils._load_skill_from_gcs_dir_async

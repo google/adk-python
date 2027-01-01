@@ -76,6 +76,9 @@ class LlmEventSummarizer(BaseEventsSummarizer):
       'at the top of your summary (e.g., "Conversation Language: English"). '
       '2. If the agent called any tools, accurately list the exact tool names '
       'used to maintain tool grounding. '
+      '3. Copy exact identifiers and values verbatim (for example IDs, codes, '
+      'numbers, amounts, dates, URLs and file paths) that may be needed later; '
+      'never shorten, round or invent them. '
       'The rest of the summary should be concise and capture the'
       ' essence of the interaction.\n\n{conversation_history}'
   )

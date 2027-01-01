@@ -17,6 +17,7 @@
 import asyncio
 from collections.abc import Iterator
 import copy
+import functools
 import json
 from typing import Any
 from typing import AsyncGenerator
@@ -47,6 +48,8 @@ from google.adk.workflow import RetryConfig
 from google.adk.workflow import START
 from google.adk.workflow._node_status import NodeStatus
 from google.adk.workflow._workflow import Workflow
+from google.adk.workflow.utils import _replay_manager
+from google.adk.workflow.utils import _replay_sequence_barrier
 from google.adk.workflow.utils._rehydration_utils import _wrap_response
 from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
 from google.genai import types
@@ -3159,3 +3162,346 @@ async def test_resume_keeps_branch_retried_while_sibling_waited_for_input(
       'flaky': 'flaky_ok',
       'asker': 'answered_yes',
   } in workflow_testing_utils.get_outputs(events2)
+
+
+async def _run_replay_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    edges: list[Any],
+    *,
+    resumable: bool = True,
+    timeout_sec: float = 0.25,
+    max_turns: int = 2,
+    skip_id: str | None = None,
+) -> tuple[int, list[Any]]:
+  monkeypatch.setattr(
+      _replay_manager,
+      'ReplaySequenceBarrier',
+      functools.partial(
+          _replay_sequence_barrier.ReplaySequenceBarrier,
+          timeout_sec=timeout_sec,
+      ),
+  )
+  app = App(
+      name=name,
+      root_agent=Workflow(name=name, edges=edges),
+      resumability_config=(
+          ResumabilityConfig(is_resumable=True) if resumable else None
+      ),
+  )
+  runner = testing_utils.InMemoryRunner(app=app)
+  message = testing_utils.get_user_content('start')
+  questions = 0
+  outputs: list[Any] = []
+  ids: list[str] = []
+  for _ in range(max_turns):
+    events = await asyncio.wait_for(runner.run_async(message), timeout=5.0)
+    assert not [e.error_message for e in events if e.error_code]
+    outputs = workflow_testing_utils.get_outputs(events)
+    ids = [
+        iid
+        for e in events
+        for iid in sorted(extract_event_interrupt_ids(e))
+        if iid != skip_id
+    ]
+    if not ids:
+      break
+    questions += 1
+    message = types.Content(
+        role='user',
+        parts=[create_request_input_response(ids[0], {'ok': True})],
+    )
+  assert not ids
+  return questions, outputs
+
+
+def _make_asker_node(*, gate: asyncio.Event | None = None) -> BaseNode:
+  @node(rerun_on_resume=True)
+  def ask(ctx: Context) -> Iterator[RequestInput | str]:
+    if ctx.resume_inputs:
+      yield 'answered'
+      return
+    yield RequestInput(message='ok?')
+
+  @node(rerun_on_resume=True)
+  async def asker(ctx: Context, node_input: Any) -> AsyncGenerator[str, None]:
+    if gate is not None:
+      await gate.wait()
+    yield f'asker:{await ctx.run_node(ask, node_input=node_input)}'
+
+  return asker
+
+
+@pytest.mark.asyncio
+async def test_resume_consumes_finished_replay_before_new_loop_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Resuming a loop with a join holds reruns until earlier joins replay."""
+
+  async def _yield_a_few_times(label: str) -> str:
+    for _ in range(3):
+      await asyncio.sleep(0)
+    return label
+
+  @node()
+  async def a() -> str:
+    return await _yield_a_few_times('a')
+
+  @node()
+  async def b() -> str:
+    return await _yield_a_few_times('b')
+
+  @node()
+  def loop(ctx: Context) -> Iterator[Event]:
+    visits = (ctx.state.get('visits') or 0) + 1
+    ctx.state['visits'] = visits
+    yield Event(output=visits, route='back' if visits < 3 else 'done')
+
+  first = _TestingNode(name='first', message='first')
+  c = _TestingNode(name='c', message='c')
+  end = _TestingNode(name='end', message='end')
+  asker = _make_asker_node()
+  join = JoinNode(name='join')
+  questions, _ = await _run_replay_workflow(
+      monkeypatch,
+      'loop_join_resume_wf',
+      [
+          (START, first),
+          (first, (a, b)),
+          (a, (b, join, asker)),
+          (b, (join, c)),
+          (c, loop),
+          (loop, {'back': first}),
+          ((join, asker), end),
+      ],
+      timeout_sec=0.5,
+      max_turns=6,
+  )
+  assert questions == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('mode', 'resumable'),
+    [
+        ('non_resumable', False),
+        ('nested_workflow', False),
+        ('indirect_predecessor', True),
+        ('unresolved_rerun_before_join', False),
+    ],
+)
+async def test_resume_holds_barrier_blocked_rerun(
+    monkeypatch: pytest.MonkeyPatch, mode: str, resumable: bool
+) -> None:
+  """Barrier-blocked reruns wait until earlier joins and done tasks finish."""
+  h0_done, h1_done, b1_emitted = (
+      asyncio.Event(),
+      asyncio.Event(),
+      asyncio.Event(),
+  )
+  a_done, join_done, b2_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+  b_runs = 0
+  unresolved_b2 = mode == 'unresolved_rerun_before_join'
+  use_h1 = mode in ('non_resumable', 'unresolved_rerun_before_join')
+
+  @node()
+  async def h1() -> AsyncGenerator[str, None]:
+    await h0_done.wait()
+    yield 'h1'
+    h1_done.set()
+
+  @node()
+  async def b() -> AsyncGenerator[Any, None]:
+    nonlocal b_runs
+    b_runs += 1
+    if b_runs == 1:
+      await (h1_done if use_h1 else h0_done).wait()
+      yield 'b1'
+      b1_emitted.set()
+      await a_done.wait()
+      return
+    if unresolved_b2:
+      yield RequestInput(interrupt_id='b2_int', message='b2?')
+    else:
+      await join_done.wait()
+      yield 'b2'
+    b2_done.set()
+
+  @node()
+  async def a_leaf() -> str:
+    await b1_emitted.wait()
+    return 'a'
+
+  @node()
+  def end(node_input: Any) -> str | None:
+    if node_input == 'h0':
+      h0_done.set()
+    elif node_input in ('a', 'a2'):
+      a_done.set()
+    elif isinstance(node_input, dict):
+      join_done.set()
+    return None if unresolved_b2 else 'end'
+
+  h0 = _TestingNode(name='h0', message='h0')
+  a2 = _TestingNode(name='a2', message='a2')
+  if mode == 'nested_workflow':
+    a_node: BaseNode = Workflow(name='a', edges=[(START, a_leaf), (a_leaf, a2)])
+    extra_edges: list[Any] = [(START, a_node)]
+  elif mode == 'indirect_predecessor':
+    a_node, extra_edges = a2, [(START, a_leaf), (a_leaf, a2)]
+  else:
+    a_node = a_leaf.model_copy(update={'name': 'a'})
+    extra_edges = [(h1, end)]
+
+  class _GatedJoin(JoinNode):
+
+    @override
+    async def _run_impl(
+        self, *, ctx: Context, node_input: Any
+    ) -> AsyncGenerator[Any, None]:
+      if unresolved_b2:
+        await b2_done.wait()
+      yield Event(output=node_input, branch=ctx._invocation_context.branch)
+
+  join = _GatedJoin(name='join')
+  asker = _make_asker_node(gate=None if unresolved_b2 else b2_done)
+  if unresolved_b2:
+    start_nodes: tuple[BaseNode, ...] = (a_node, b, h1, h0)
+    extra_edges.append((join, asker))
+  elif mode == 'non_resumable':
+    start_nodes = (a_node, b, h1, h0, asker)
+  else:
+    start_nodes = (h0, b, asker)
+  questions, outputs = await _run_replay_workflow(
+      monkeypatch,
+      f'held_rerun_{mode}',
+      [
+          (START, start_nodes),
+          *extra_edges,
+          (h0, b),
+          ((b, a_node), join),
+          ((h0, a_node, join, asker), end),
+      ],
+      resumable=resumable,
+      skip_id='b2_int' if unresolved_b2 else None,
+  )
+  assert questions == 1
+  assert 'asker:answered' in outputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('recorded_join', 'expected_b'), [(True, 'b1'), (False, 'b2')]
+)
+async def test_resume_rerun_waits_only_for_recorded_join(
+    monkeypatch: pytest.MonkeyPatch, recorded_join: bool, expected_b: str
+) -> None:
+  """A rerun waits for a recorded join to consume its prior run, not others."""
+  b1_done, w_done, join_done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+  b2_done = asyncio.Event()
+  join_inputs: list[Any] = []
+  b_runs = 0
+
+  @node()
+  async def b() -> AsyncGenerator[Any, None]:
+    nonlocal b_runs
+    b_runs += 1
+    if b_runs == 1:
+      yield 'b1'
+      b1_done.set()
+      return
+    if recorded_join:
+      yield RequestInput(interrupt_id='b2_int', message='b2?')
+      return
+    await w_done.wait()
+    yield 'b2'
+    b2_done.set()
+
+  @node()
+  async def h() -> str:
+    await b1_done.wait()
+    return 'h'
+
+  @node()
+  def w_leaf() -> str:
+    w_done.set()
+    return 'w'
+
+  @node()
+  def end(node_input: Any) -> str | None:
+    if not isinstance(node_input, dict):
+      return None
+    join_inputs.append(node_input)
+    join_done.set()
+    return 'end'
+
+  w = Workflow(name='w', edges=[(START, w_leaf)])
+  join = JoinNode(name='join')
+  asker = _make_asker_node(gate=join_done if recorded_join else b2_done)
+  if recorded_join:
+    edges = [(START, (b, w, asker)), (asker, b), ((w, b), join), (join, end)]
+  else:
+    edges = [
+        (START, (b, h)),
+        (h, (w, b, asker)),
+        ((asker, b), join),
+        ((w, join), end),
+    ]
+  questions, outputs = await _run_replay_workflow(
+      monkeypatch, 'rerun_join_wf', edges, skip_id='b2_int'
+  )
+  assert questions == 1
+  assert 'end' in outputs
+  assert join_inputs[-1]['b'] == expected_b
+
+
+@pytest.mark.asyncio
+async def test_resume_does_not_hold_rerun_a_later_join_consumed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """A rerun recorded before the join that consumed it is not held for it."""
+  b1_done, x_done = asyncio.Event(), asyncio.Event()
+  join_inputs: list[Any] = []
+  b_runs = 0
+
+  @node()
+  async def b() -> str:
+    nonlocal b_runs
+    b_runs += 1
+    if b_runs == 1:
+      b1_done.set()
+      return 'b1'
+    await x_done.wait()
+    return 'b2'
+
+  @node()
+  async def h() -> str:
+    await b1_done.wait()
+    return 'h'
+
+  @node()
+  def x() -> str:
+    x_done.set()
+    return 'x'
+
+  class _AskingJoin(JoinNode):
+
+    @override
+    async def _run_impl(
+        self, *, ctx: Context, node_input: Any
+    ) -> AsyncGenerator[Any, None]:
+      if not ctx.resume_inputs:
+        yield RequestInput(message='join?')
+        return
+      join_inputs.append(node_input)
+      yield Event(output='joined')
+
+  join = _AskingJoin(name='join', rerun_on_resume=True)
+  questions, outputs = await _run_replay_workflow(
+      monkeypatch,
+      'later_join_wf',
+      [(START, (b, h)), (h, (x, b)), ((x, b), join)],
+  )
+  assert questions == 1
+  assert 'joined' in outputs
+  assert join_inputs == [{'x': 'x', 'b': 'b2'}]

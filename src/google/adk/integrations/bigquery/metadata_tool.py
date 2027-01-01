@@ -22,6 +22,10 @@ from google.cloud import bigquery
 from . import client
 from .config import BigQueryToolConfig
 
+# google-cloud-bigquery defaults to timeout=None and a 600s retry deadline.
+_DEFAULT_TIMEOUT_SECONDS = 60
+_DEFAULT_RETRY = bigquery.DEFAULT_RETRY.with_deadline(120)
+
 
 def list_dataset_ids(
     project_id: str, credentials: Credentials, settings: BigQueryToolConfig
@@ -57,7 +61,11 @@ def list_dataset_ids(
     )
 
     datasets = []
-    for dataset in bq_client.list_datasets(project_id):
+    for dataset in bq_client.list_datasets(
+        project_id,
+        retry=_DEFAULT_RETRY,
+        timeout=_DEFAULT_TIMEOUT_SECONDS,
+    ):
       datasets.append(dataset.dataset_id)
     return datasets
   except Exception as ex:
@@ -128,7 +136,9 @@ def get_dataset_info(
         user_agent=[settings.application_name, "get_dataset_info"],
     )
     dataset = bq_client.get_dataset(
-        bigquery.DatasetReference(project_id, dataset_id)
+        bigquery.DatasetReference(project_id, dataset_id),
+        retry=_DEFAULT_RETRY,
+        timeout=_DEFAULT_TIMEOUT_SECONDS,
     )
     return dataset.to_api_repr()
   except Exception as ex:
@@ -169,7 +179,9 @@ def list_table_ids(
 
     tables = []
     for table in bq_client.list_tables(
-        bigquery.DatasetReference(project_id, dataset_id)
+        bigquery.DatasetReference(project_id, dataset_id),
+        retry=_DEFAULT_RETRY,
+        timeout=_DEFAULT_TIMEOUT_SECONDS,
     ):
       tables.append(table.table_id)
     return tables
@@ -292,7 +304,9 @@ def get_table_info(
     return bq_client.get_table(
         bigquery.TableReference(
             bigquery.DatasetReference(project_id, dataset_id), table_id
-        )
+        ),
+        retry=_DEFAULT_RETRY,
+        timeout=_DEFAULT_TIMEOUT_SECONDS,
     ).to_api_repr()
   except Exception as ex:
     return {
@@ -584,7 +598,11 @@ def get_job_info(
         user_agent=[settings.application_name, "get_job_info"],
     )
 
-    job = bq_client.get_job(job_id)
+    job = bq_client.get_job(
+        job_id,
+        retry=_DEFAULT_RETRY,
+        timeout=_DEFAULT_TIMEOUT_SECONDS,
+    )
     # We need to use _properties to get the job info because it contains all
     # the job info.
     # pylint: disable=protected-access

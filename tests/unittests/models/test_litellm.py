@@ -13622,6 +13622,47 @@ async def test_generate_content_async_passes_http_options_extra_body(
   assert kwargs["extra_body"]["priority"] == "high"
 
 
+@pytest.mark.asyncio
+async def test_generate_content_async_merges_extra_body_with_constructor(
+    mock_acompletion, mock_client
+):
+  """http_options.extra_body is merged into the constructor's extra_body."""
+  constructor_extra_body = {"metadata": {"team": "a"}, "priority": "low"}
+  lite_llm_instance = LiteLlm(
+      model="test_model",
+      llm_client=mock_client,
+      extra_body=constructor_extra_body,
+  )
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Test prompt")]
+          )
+      ],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              extra_body={"priority": "high", "custom_field": "custom_value"}
+          )
+      ),
+  )
+
+  async for _ in lite_llm_instance.generate_content_async(llm_request):
+    pass
+
+  mock_acompletion.assert_called_once()
+  _, kwargs = mock_acompletion.call_args
+  assert kwargs["extra_body"] == {
+      "metadata": {"team": "a"},
+      "priority": "high",
+      "custom_field": "custom_value",
+  }
+  # The constructor's dict is not mutated across requests.
+  assert constructor_extra_body == {
+      "metadata": {"team": "a"},
+      "priority": "low",
+  }
+
+
 def _split_into_chunks(text, sizes):
   pieces = []
   pos = 0
@@ -16196,3 +16237,130 @@ async def test_generate_content_async_ignores_non_mapping_body_fields(
   )
 
   assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
+
+
+_JSON_REFUSAL = '{"name": "delete_all", "arguments": {}}'
+
+
+@pytest.mark.parametrize(
+    "message, expected_texts",
+    [
+        pytest.param(
+            {"content": None, "refusal": "I cannot answer."},
+            ["I cannot answer."],
+            id="message_refusal",
+        ),
+        pytest.param(
+            {
+                "content": None,
+                "provider_specific_fields": {"refusal": "I cannot answer."},
+            },
+            ["I cannot answer."],
+            id="provider_specific_fields_refusal",
+        ),
+        pytest.param(
+            {"content": "Partial answer.", "refusal": "Cannot continue."},
+            ["Partial answer.", "Cannot continue."],
+            id="content_and_refusal",
+        ),
+        pytest.param(
+            {"content": None, "refusal": _JSON_REFUSAL},
+            [_JSON_REFUSAL],
+            id="json_refusal_not_parsed_as_tool_call",
+        ),
+    ],
+)
+def test_model_response_preserves_refusal(message, expected_texts):
+  """Non-streaming refusals are preserved as plain text parts."""
+  response = ModelResponse(
+      model="gpt-4o",
+      choices=[
+          Choices(
+              index=0,
+              finish_reason="stop",
+              message={"role": "assistant", **message},
+          )
+      ],
+  )
+
+  llm_response = _model_response_to_generate_content_response(response)
+
+  assert llm_response.finish_reason == types.FinishReason.STOP
+  assert llm_response.error_code is None
+  assert [p.text for p in llm_response.content.parts] == expected_texts
+  assert all(p.function_call is None for p in llm_response.content.parts)
+
+
+@pytest.mark.parametrize(
+    "chunks, expected_partial_texts, expected_final_texts",
+    [
+        pytest.param(
+            _reasoning_stream_chunks(
+                [{"refusal": "I cannot "}, {"refusal": "answer."}]
+            ),
+            ["I cannot ", "answer."],
+            ["I cannot answer."],
+            id="refusal_only",
+        ),
+        pytest.param(
+            [
+                ModelResponseStream(
+                    choices=[
+                        StreamingChoices(
+                            finish_reason="stop",
+                            delta=Delta(role="assistant", refusal="Refused."),
+                        )
+                    ]
+                )
+            ],
+            ["Refused."],
+            ["Refused."],
+            id="refusal_same_chunk_as_stop",
+        ),
+        pytest.param(
+            _reasoning_stream_chunks([
+                {"content": "Partial answer."},
+                {"refusal": "Cannot continue."},
+            ]),
+            ["Partial answer.", "Cannot continue."],
+            ["Partial answer.", "Cannot continue."],
+            id="content_and_refusal",
+        ),
+        pytest.param(
+            _reasoning_stream_chunks([{"refusal": _JSON_REFUSAL}]),
+            [_JSON_REFUSAL],
+            [_JSON_REFUSAL],
+            id="json_refusal_not_parsed_as_tool_call",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_generate_content_async_streaming_preserves_refusal(
+    mock_completion,
+    mock_client,
+    chunks,
+    expected_partial_texts,
+    expected_final_texts,
+):
+  """Streamed refusals are yielded as partial text and kept in the final."""
+  mock_completion.return_value = chunks
+  lite_llm = LiteLlm(model="openai/gpt-4o", llm_client=mock_client)
+  request = LlmRequest(
+      model="openai/gpt-4o",
+      contents=[types.Content(role="user", parts=[types.Part(text="Hello")])],
+  )
+
+  responses = [
+      r async for r in lite_llm.generate_content_async(request, stream=True)
+  ]
+
+  *partials, final = responses
+  assert all(r.partial for r in partials)
+  assert [p.text for r in partials for p in r.content.parts] == (
+      expected_partial_texts
+  )
+  assert not final.partial
+  assert final.finish_reason == types.FinishReason.STOP
+  assert final.error_code is None
+  assert [p.text for p in final.content.parts] == expected_final_texts
+  assert all(p.function_call is None for p in final.content.parts)

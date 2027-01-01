@@ -27,6 +27,7 @@ from langgraph.graph.state import CompiledStateGraph
 from pydantic import ConfigDict
 from typing_extensions import override
 
+from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..sessions._session_util import derive_scoped_session_id
 from .base_agent import BaseAgent
@@ -89,6 +90,12 @@ class LangGraphAgent(BaseAgent):
   (app name, user id) pair. Checkpoints written by earlier releases, which
   keyed the thread on the session id alone, are not reused: with a persistent
   checkpointer the first turn after upgrading resumes from empty graph state.
+
+  Events undone by a session rewind are left out of the messages sent to the
+  graph. Without a checkpointer that drops the rewound turns entirely. With
+  one, ``self.graph.checkpointer`` still holds the messages of rewound turns,
+  since a rewind does not change checkpointer state, so the graph keeps
+  seeing them.
   """
 
   model_config = ConfigDict(
@@ -132,7 +139,7 @@ class LangGraphAgent(BaseAgent):
         else []
     )
     # Add events to messages (evaluating the memory used; parent agent vs checkpointer)
-    messages += self._get_messages(ctx.session.events)
+    messages += self._get_messages(get_active_events(ctx.session.events))
 
     # Use the Runnable
     final_state = await self.graph.ainvoke({'messages': messages}, config)

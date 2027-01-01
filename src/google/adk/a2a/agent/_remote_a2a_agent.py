@@ -104,6 +104,7 @@ from .config import ParametersConfig
 from .config import RequestInterceptor
 from .interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from .interceptors.new_integration_extension import _new_integration_extension_interceptor
+from .interceptors.new_integration_extension import merge_extension_into_service_parameters
 from .utils import execute_after_request_interceptors
 from .utils import execute_before_card_request_interceptors
 from .utils import execute_before_request_interceptors
@@ -1042,6 +1043,7 @@ class RemoteA2aAgent(BaseAgent):
         else None
     )
 
+    self._use_legacy = use_legacy
     if not use_legacy:
       if self._config.request_interceptors is None:
         self._config.request_interceptors = []
@@ -2283,6 +2285,16 @@ class RemoteA2aAgent(BaseAgent):
         if self._a2a_request_meta_provider:
           parameters.request_metadata = self._a2a_request_meta_provider(
               ctx, a2a_request
+          )
+
+        # The 1.x transports only send `service_parameters`. Merged here rather
+        # than in the interceptor so later interceptors cannot be overridden.
+        if _compat.IS_A2A_V1 and not self._use_legacy:
+          if parameters.client_call_context is None:
+            parameters.client_call_context = _compat.ClientCallContext()
+          merge_extension_into_service_parameters(
+              parameters.client_call_context,
+              default_headers=getattr(self._httpx_client, "headers", None),
           )
 
         # TODO: Add support for requested_extension and

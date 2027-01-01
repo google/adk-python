@@ -26,6 +26,7 @@ from typing_extensions import override
 
 from ....agents.invocation_context import InvocationContext
 from ....events._branch_path import _BranchPath
+from ....events._isolation_scope import find_finished_scope_runs
 from ....events._node_path_builder import NodePathBuilder
 from ....events._rewind_events import get_active_events
 from ....events.event import Event
@@ -185,6 +186,7 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
           is_single_turn=is_single_turn,
           user_content=invocation_context.user_content,
           include_thoughts_from_other_agents=False,
+          invocation_id=invocation_context.invocation_id,
       )
 
     if run_config is not None and run_config.model_input_context:
@@ -341,8 +343,15 @@ def _build_task_input_user_content(
         return types.Content(role='user', parts=parts)
 
   # Fallback: workflow-node task with no originating FC.  Use the
-  # node_input that the wrapper stamped onto ``ic.user_content``.
-  if not is_single_turn and user_content and user_content.parts:
+  # node_input that the wrapper stamped onto ``ic.user_content``. A tool
+  # result that resumed the task is not its input, and would sit ahead of
+  # the call it answers.
+  if (
+      not is_single_turn
+      and user_content
+      and user_content.parts
+      and not any(part.function_response for part in user_content.parts)
+  ):
     return types.Content(role='user', parts=list(user_content.parts))
   return None
 
@@ -483,6 +492,7 @@ def _get_contents(
     is_single_turn: bool = False,
     user_content: types.Content | None = None,
     include_thoughts_from_other_agents: bool = False,
+    task_input_events: list[Event] | None = None,
 ) -> list[types.Content]:
   """Get the contents for the LLM request.
 
@@ -501,6 +511,9 @@ def _get_contents(
       task case).
     include_thoughts_from_other_agents: Whether to include thought parts from
       other agents when presenting their messages as user context.
+    task_input_events: Events searched for the originating task-delegation
+      call; defaults to the live (non-rewound) ``events``. Pass the full
+      session history when ``events`` is a slice of it.
 
   Returns:
     A list of processed contents.
@@ -511,9 +524,10 @@ def _get_contents(
   # Filter out events that are annulled by a rewind, so the rewound history is
   # never sent to the LLM. This is the same rewind logic the context compactor
   # applies, keeping the two consistent (see google.adk.events._rewind_events).
+  active_events = get_active_events(events)
   rewind_filtered_events = _filter_single_turn_node_events(
       current_branch,
-      get_active_events(events),
+      active_events,
       is_single_turn=is_single_turn,
       node_path=node_path,
       allow_ancestor_node_paths=True,
@@ -666,7 +680,7 @@ def _get_contents(
   # X" instead of starting cold from system instruction only.
   if isolation_scope is not None:
     leading = _build_task_input_user_content(
-        events,
+        active_events if task_input_events is None else task_input_events,
         isolation_scope,
         is_single_turn=is_single_turn,
         user_content=user_content,
@@ -712,6 +726,7 @@ def _get_current_turn_contents(
     node_path: str | None = None,
     user_content: types.Content | None = None,
     include_thoughts_from_other_agents: bool = False,
+    invocation_id: str | None = None,
 ) -> list[types.Content]:
   """Get contents for the current turn only (no conversation history).
 
@@ -730,6 +745,8 @@ def _get_current_turn_contents(
     preserve_function_call_ids: Whether to preserve function call ids.
     include_thoughts_from_other_agents: Whether to include thought parts from
       other agents when presenting their messages as user context.
+    invocation_id: The current invocation id; its scoped run is never dropped
+      as finished.
 
   Returns:
     A list of contents for the current turn only, preserving context needed
@@ -741,10 +758,24 @@ def _get_current_turn_contents(
   # on while a long-running tool is pending, so an ordinary user turn can sit
   # between the two, and anchoring there would leave the result orphaned.
   # Rewound events are dropped first, as in `_get_contents`, so a rewound user
-  # message can never become the anchor.
+  # message can never become the anchor or supply the task input.
+  active_events = get_active_events(events)
+  turn_events = active_events
+  if isolation_scope is not None:
+    # Earlier finished runs of a reused scope are not part of this turn. The
+    # current invocation's run is kept even if it looks finished, so a retry
+    # still sees its own tool calls.
+    finished_runs = find_finished_scope_runs(active_events)
+    turn_events = [
+        event
+        for event in active_events
+        if event.isolation_scope != isolation_scope
+        or event.invocation_id == invocation_id
+        or (event.isolation_scope, event.invocation_id) not in finished_runs
+    ]
   scoped_events = _filter_single_turn_node_events(
       current_branch,
-      get_active_events(events),
+      turn_events,
       is_single_turn=is_single_turn,
       node_path=node_path,
   )
@@ -785,19 +816,32 @@ def _get_current_turn_contents(
             current_branch, event, agent_name, tool_call_ids
         )
     ):
-      # Keep the newest qualifying event as a fallback of last resort so
-      # scoped agents still enter `_get_contents` and receive `user_content`
-      # when no earlier relayable start exists.
-      if turn_start is None:
-        turn_start = i
       if not is_other_reply or _has_relayable_other_agent_content(
           event, include_thoughts=include_thoughts_from_other_agents
       ):
         turn_start = i
         break
 
+  # A single-turn agent shares its caller's scope and gets its input as an
+  # in-scope event; the caller's delegating call is not its task.
+  task_input_events = [] if is_single_turn else turn_events
   if turn_start is None:
-    return []
+    if isolation_scope is None:
+      return []
+    # A scoped task's input lives outside its scope (the delegating call or
+    # `user_content`), so its first turn has no in-scope anchor. Everything in
+    # this run's scope belongs to that turn; `_get_contents` prepends the task
+    # input.
+    turn_start = 0
+  elif (
+      user_content
+      and scoped_events[turn_start].author == 'user'
+      and (start_content := scoped_events[turn_start].content)
+      and start_content.parts == user_content.parts
+  ):
+    # A reply that resumes a paused task is also the invocation's
+    # `user_content`; falling back to it would send the reply twice.
+    user_content = None
   return _get_contents(
       current_branch,
       scoped_events[turn_start:],
@@ -808,6 +852,7 @@ def _get_current_turn_contents(
       is_single_turn=is_single_turn,
       user_content=user_content,
       include_thoughts_from_other_agents=include_thoughts_from_other_agents,
+      task_input_events=task_input_events,
   )
 
 

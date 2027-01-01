@@ -557,3 +557,53 @@ class TestOAuth2CredentialUtil:
     # Should not raise any exceptions when oauth2 is None
     update_credential_with_tokens(credential, tokens)
     assert credential.oauth2 is None
+
+  @pytest.mark.parametrize(
+      "refresh_token_field",
+      [
+          pytest.param({}, id="omitted"),
+          pytest.param({"refresh_token": None}, id="null"),
+          pytest.param({"refresh_token": ""}, id="empty"),
+      ],
+  )
+  def test_refresh_keeps_refresh_token_when_not_rotated(
+      self, refresh_token_field: dict[str, str | None]
+  ) -> None:
+    """A refresh response without a new refresh token keeps the old one.
+
+    RFC 6749 section 6 makes issuing a new refresh token optional, and the
+    submitted one stays valid until one is issued.
+    """
+    credential = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(
+            client_id="test_client_id",
+            client_secret="test_client_secret",
+            redirect_uri="https://example.com/callback",
+            access_token="old_access_token",
+            refresh_token="old_refresh_token",
+        ),
+    )
+    client, token_endpoint = create_oauth2_session(
+        self._oauth2_scheme_with_scopes(), credential
+    )
+    assert client is not None
+
+    response = Mock()
+    response.status_code = 200
+    response.json.return_value = {
+        "access_token": "new_access_token",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+        **refresh_token_field,
+    }
+    client.send = Mock(return_value=response)
+    tokens = client.refresh_token(
+        token_endpoint, refresh_token="old_refresh_token"
+    )
+
+    update_credential_with_tokens(credential, tokens)
+
+    assert credential.oauth2 is not None
+    assert credential.oauth2.access_token == "new_access_token"
+    assert credential.oauth2.refresh_token == "old_refresh_token"

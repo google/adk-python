@@ -36,9 +36,9 @@ _parse_request_target = _url_validator.parse_request_target
 # Default timeout in seconds for HTTP requests. This bounds the connect phase
 # and the gap between two received chunks, but not the total transfer time.
 _DEFAULT_TIMEOUT_SECONDS = 30
-# Total wall-clock budget in seconds for reading a response body. This bounds
-# drip-feed responses that keep resetting the per-chunk read timeout.
-_MAX_BODY_READ_SECONDS = 60
+# Shared fetch budget in seconds, checked before each address attempt, before
+# reading the body, and after each streamed chunk (not a hard wall-clock cap).
+_MAX_FETCH_SECONDS = 90
 # Maximum number of response body bytes buffered in memory.
 _MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 # Chunk size used while streaming a response body.
@@ -121,12 +121,13 @@ def _declared_content_length(response: requests.Response) -> int:
     return 0
 
 
-def _read_capped_content(response: requests.Response) -> bytes:
+def _read_capped_content(response: requests.Response, deadline: float) -> bytes:
   """Buffers a streamed response body under a size and a time limit."""
   if _declared_content_length(response) > _MAX_RESPONSE_BYTES:
     raise ValueError(f'Response body is too large: {response.url}')
+  if time.monotonic() > deadline:
+    raise ValueError(f'Timed out reading response body: {response.url}')
 
-  deadline = time.monotonic() + _MAX_BODY_READ_SECONDS
   chunks: list[bytes] = []
   buffered_bytes = 0
   for chunk in response.iter_content(chunk_size=_RESPONSE_CHUNK_BYTES):
@@ -139,10 +140,12 @@ def _read_capped_content(response: requests.Response) -> bytes:
   return b''.join(chunks)
 
 
-def _read_successful_response(response: requests.Response) -> bytes:
+def _read_successful_response(
+    response: requests.Response, deadline: float
+) -> bytes:
   if response.status_code != 200:
     raise ValueError(f'Unexpected response status: {response.status_code}')
-  return _read_capped_content(response)
+  return _read_capped_content(response, deadline)
 
 
 def _rewrite_url_host(parsed_url: ParseResult, hostname: str) -> str:
@@ -162,8 +165,12 @@ def _fetch_direct_content(
     resolved_addresses: tuple[_url_validator.ResolvedAddress, ...],
 ) -> bytes:
   """Fetches a url over a connection pinned to an already vetted address."""
+  deadline = time.monotonic() + _MAX_FETCH_SECONDS
   last_error: requests.RequestException | None = None
   for address in resolved_addresses:
+    remaining_seconds = deadline - time.monotonic()
+    if remaining_seconds <= 0:
+      break
     session = requests.Session()
     adapter = _PinnedAddressAdapter(
         rewritten_url=_rewrite_url_host(target.parsed_url, str(address)),
@@ -179,10 +186,10 @@ def _fetch_direct_content(
           allow_redirects=False,
           # requests types reject None, which requests documents as no proxy.
           proxies={'http': None, 'https': None},  # type: ignore[dict-item]
-          timeout=_DEFAULT_TIMEOUT_SECONDS,
+          timeout=min(_DEFAULT_TIMEOUT_SECONDS, remaining_seconds),
           stream=True,
       ) as response:
-        return _read_successful_response(response)
+        return _read_successful_response(response, deadline)
     except requests.RequestException as exc:
       last_error = exc
     finally:
@@ -194,13 +201,14 @@ def _fetch_direct_content(
 
 
 def _fetch_proxied_content(url: str) -> bytes:
+  deadline = time.monotonic() + _MAX_FETCH_SECONDS
   with requests.get(
       url,
       allow_redirects=False,
       timeout=_DEFAULT_TIMEOUT_SECONDS,
       stream=True,
   ) as response:
-    return _read_successful_response(response)
+    return _read_successful_response(response, deadline)
 
 
 def _fetch_content(url: str) -> bytes:

@@ -2604,6 +2604,49 @@ async def test_generate_content_async_stream_keeps_server_side_tool_parts():
 
 
 @pytest.mark.asyncio
+async def test_generate_content_async_stream_drops_empty_text_after_function_call(
+    llm_request,
+):
+  """An empty closing text chunk adds no part to the final response."""
+  gemini = Gemini(model="gemini-2.5-flash")
+  call = Part(
+      function_call=types.FunctionCall(
+          name="get_weather", args={"city": "Paris"}, id="call-1"
+      )
+  )
+  chunks = [
+      types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(content=Content(role="model", parts=[call]))
+          ]
+      ),
+      types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=Content(role="model", parts=[Part(text="")]),
+                  finish_reason=types.FinishReason.STOP,
+              )
+          ]
+      ),
+  ]
+
+  with mock.patch.object(
+      gemini.api_client.aio.models, "generate_content_stream", autospec=True
+  ) as generate_content_stream:
+    generate_content_stream.return_value = MockAsyncIterator(chunks)
+    responses = [
+        response
+        async for response in gemini.generate_content_async(
+            llm_request, stream=True
+        )
+    ]
+
+  assert not responses[-1].partial
+  assert responses[-1].finish_reason == types.FinishReason.STOP
+  assert responses[-1].content.parts == [call]
+
+
+@pytest.mark.asyncio
 async def test_generate_content_async_stream_aggregated_content_regardless_of_finish_reason():
   """Test that aggregated content is generated regardless of finish_reason."""
   gemini_llm = Gemini(model="gemini-2.5-flash")
