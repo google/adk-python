@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for _get_transfer_targets in agent_transfer module."""
+"""Regression tests for get_transfer_targets in agent_transfer module."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from google.adk.agents.llm_agent import Agent
 from google.adk.agents.loop_agent import LoopAgent
 from google.adk.agents.parallel_agent import ParallelAgent
 from google.adk.agents.sequential_agent import SequentialAgent
-from google.adk.flows.llm_flows.extensions._agent_transfer import _get_transfer_targets
+from google.adk.flows.llm_flows.extensions._agent_transfer import get_transfer_targets
 
 from .... import testing_utils
 
@@ -28,7 +28,7 @@ from .... import testing_utils
 def test_loop_agent_peer_does_not_raise_attribute_error():
   """LoopAgent as a peer agent must not raise AttributeError.
 
-  LoopAgent has no 'mode' attribute; _get_transfer_targets must not crash
+  LoopAgent has no 'mode' attribute; get_transfer_targets must not crash
   when iterating over peer agents of an LlmAgent.
   """
   mock_model = testing_utils.MockModel.create(responses=['response'])
@@ -42,7 +42,7 @@ def test_loop_agent_peer_does_not_raise_attribute_error():
       sub_agents=[llm_agent, loop_peer],
   )
 
-  targets = _get_transfer_targets(llm_agent)
+  targets = get_transfer_targets(llm_agent)
   target_names = [t.name for t in targets]
   assert 'loop_peer' in target_names
 
@@ -58,7 +58,7 @@ def test_loop_agent_sub_agent_does_not_raise_attribute_error():
       sub_agents=[loop_sub],
   )
 
-  targets = _get_transfer_targets(llm_agent)
+  targets = get_transfer_targets(llm_agent)
   target_names = [t.name for t in targets]
   assert 'loop_sub' in target_names
 
@@ -79,7 +79,7 @@ def test_sequential_agent_peer_does_not_raise_attribute_error():
       sub_agents=[llm_agent, seq_peer],
   )
 
-  targets = _get_transfer_targets(llm_agent)
+  targets = get_transfer_targets(llm_agent)
   target_names = [t.name for t in targets]
   assert 'seq_peer' in target_names
 
@@ -100,7 +100,7 @@ def test_parallel_agent_peer_does_not_raise_attribute_error():
       sub_agents=[llm_agent, par_peer],
   )
 
-  targets = _get_transfer_targets(llm_agent)
+  targets = get_transfer_targets(llm_agent)
   target_names = [t.name for t in targets]
   assert 'par_peer' in target_names
 
@@ -124,6 +124,6 @@ def test_single_turn_peer_is_excluded_from_transfer_targets():
       sub_agents=[llm_agent, single_turn_peer],
   )
 
-  targets = _get_transfer_targets(llm_agent)
+  targets = get_transfer_targets(llm_agent)
   target_names = [t.name for t in targets]
   assert 'single_turn_peer' not in target_names

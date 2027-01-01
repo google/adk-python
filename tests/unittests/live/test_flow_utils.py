@@ -25,7 +25,7 @@ from google.adk.live import _flow_utils
 from google.adk.live._active_background_tool import ActiveBackgroundTool
 from google.adk.live._flow_utils import handle_control_event_flush
 from google.adk.live._flow_utils import require_live_request_queue
-from google.adk.live._flow_utils import wait_for_tool_calls
+from google.adk.live._flow_utils import wait_for_tool_calls_to_finish
 from google.adk.live.live_request_queue import LiveRequestQueue
 from google.adk.models.llm_response import LlmResponse
 import pytest
@@ -97,7 +97,7 @@ async def test_handle_control_event_flush_flushes_both_on_turn_complete():
   )
 
 
-async def test_wait_for_tool_calls_logs_calls_still_running(
+async def test_wait_for_tool_calls_to_finish_logs_calls_still_running(
     caplog: pytest.LogCaptureFixture,
 ):
   """Logs the calls still running when the wait times out."""
@@ -115,7 +115,7 @@ async def test_wait_for_tool_calls_logs_calls_still_running(
         mock.patch.object(_flow_utils, '_TOOL_FINISH_TIMEOUT_SECONDS', 0),
         caplog.at_level(logging.WARNING),
     ):
-      await wait_for_tool_calls(invocation_context)
+      await wait_for_tool_calls_to_finish(invocation_context)
   finally:
     task.cancel()
 

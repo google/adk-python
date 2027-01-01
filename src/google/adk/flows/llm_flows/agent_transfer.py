@@ -28,7 +28,7 @@ from .extensions._agent_transfer import _build_transfer_instruction_body as _bui
 from .extensions._agent_transfer import _build_transfer_instructions as _build_transfer_instructions
 from .extensions._agent_transfer import _build_transfer_tool as _build_transfer_tool
 from .extensions._agent_transfer import _get_incompatible_builtin_tool_error as _get_incompatible_builtin_tool_error
-from .extensions._agent_transfer import _get_transfer_targets as _get_transfer_targets
+from .extensions._agent_transfer import get_transfer_targets as _get_transfer_targets
 from .extensions._agent_transfer import line_break as line_break
 from .extensions._agent_transfer import request_processor as request_processor
 

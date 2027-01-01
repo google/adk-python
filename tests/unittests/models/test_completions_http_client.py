@@ -16,6 +16,7 @@ import asyncio
 import atexit
 import gc
 import json
+import logging
 from typing import Any
 from unittest import mock
 from unittest.mock import AsyncMock
@@ -1515,9 +1516,9 @@ async def test_cleanup_client_retains_pending_task():
 
 
 def _tool_argument_chunk(
-    arguments: str | None, index: int = 0
+    arguments: str | None, index: int = 0, name: str = 'weather'
 ) -> dict[str, Any]:
-  function = {'name': 'weather'}
+  function = {'name': name}
   if arguments is not None:
     function['arguments'] = arguments
   return {
@@ -1669,22 +1670,100 @@ def test_completed_streaming_tool_arguments_are_preserved(
 
 
 @pytest.mark.parametrize('finish_reason', ['tool_calls', 'stop', 'unknown'])
-def test_non_length_argument_merge_fallback_is_unchanged(
-    finish_reason: str,
+@pytest.mark.parametrize(
+    'fragments',
+    [
+        ['{"city":"Paris"}', '{"country":'],
+        ['{"country":', '{"city":"Paris"}'],
+        ['[', '{"city":"Paris"}'],
+        ['{"city":"Paris"}', '[1, 2]'],
+        ['[1, 2]', '{"city":"Paris"}'],
+        ['{"city":"Paris"}', 'null'],
+        ['{"city":"Paris"}', '"extra"'],
+    ],
+)
+def test_non_length_partial_delta_merge_is_reported_malformed(
+    finish_reason: str, fragments: list[str]
 ) -> None:
-  """Only length termination rejects a bad delta in the legacy fallback."""
+  """Per-delta fallback rejects the call when any delta fails to merge."""
   handler = ChatCompletionsResponseHandler()
-  for fragment in ['{"city":"Paris"}', '{"country":']:
+  for fragment in fragments:
     list(handler.process_chunk(_tool_argument_chunk(fragment)))
   responses = list(
       handler.process_chunk(
           {'choices': [{'delta': {}, 'finish_reason': finish_reason}]}
       )
   )
+
   assert responses[0].partial is True
-  (call,) = responses[-1].get_function_calls()
-  assert call.args == {'city': 'Paris'}
-  assert responses[-1].error_code is None
+  final = responses[-1]
+  assert not final.partial
+  assert final.content is None
+  assert not final.get_function_calls()
+  assert final.finish_reason == types.FinishReason.MALFORMED_FUNCTION_CALL
+  assert final.error_code == types.FinishReason.MALFORMED_FUNCTION_CALL
+  assert final.error_message is not None
+  assert 'weather' in final.error_message
+
+
+@pytest.mark.parametrize('bad_index', [0, 1])
+@pytest.mark.parametrize(
+    'bad_fragments',
+    [
+        ['{"city":"Paris"}', '{"country":'],
+        ['{"city":"Paris"}', '[1, 2]'],
+    ],
+)
+def test_partial_delta_merge_drops_only_malformed_call(
+    bad_index: int, bad_fragments: list[str]
+) -> None:
+  """A bad delta drops only its own call and keeps text and valid siblings."""
+  handler = ChatCompletionsResponseHandler()
+  list(
+      handler.process_chunk({'choices': [{'delta': {'content': 'Checking.'}}]})
+  )
+  calls: list[tuple[str, list[str]]] = [
+      ('good_tool', ['{"city":"Lyon"}', '{"country":"FR"}']),
+      ('good_tool', ['{"city":"Lyon"}', '{"country":"FR"}']),
+  ]
+  calls[bad_index] = ('bad_tool', bad_fragments)
+  for index, (name, fragments) in enumerate(calls):
+    for fragment in fragments:
+      list(handler.process_chunk(_tool_argument_chunk(fragment, index, name)))
+  *_, final = handler.process_chunk(
+      {'choices': [{'delta': {}, 'finish_reason': 'tool_calls'}]}
+  )
+
+  assert final.content is not None
+  assert final.content.parts is not None
+  assert final.content.parts[0].text == 'Checking.'
+  assert [(call.name, call.args) for call in final.get_function_calls()] == [
+      ('good_tool', {'city': 'Lyon', 'country': 'FR'})
+  ]
+  assert final.finish_reason == types.FinishReason.MALFORMED_FUNCTION_CALL
+  assert final.error_code == types.FinishReason.MALFORMED_FUNCTION_CALL
+  assert final.error_message is not None
+  assert 'bad_tool' in final.error_message
+  assert 'good_tool' not in final.error_message
+
+
+@pytest.mark.parametrize(
+    'fragments',
+    [
+        ['{"city":"Paris"}', '{"country":'],
+        ['{"city":"Paris"}', '[1, 2]'],
+    ],
+)
+def test_get_content_parts_rejects_partial_delta_merge(
+    fragments: list[str],
+) -> None:
+  """Accumulated content parts raise when any merged argument delta is bad."""
+  handler = ChatCompletionsResponseHandler()
+  for fragment in fragments:
+    list(handler.process_chunk(_tool_argument_chunk(fragment)))
+
+  with pytest.raises(ValueError, match='Invalid JSON in tool call arguments'):
+    handler._get_content_parts()
 
 
 @pytest.mark.parametrize(
@@ -2175,3 +2254,404 @@ async def test_apigee_non_streaming_truncation_with_mocked_transport() -> None:
   assert response.usage_metadata is not None
   assert response.usage_metadata.total_token_count == 7
   assert response.model_version == 'gpt-4o'
+
+
+def _three_tool_declarations() -> list[types.Tool]:
+  return [
+      types.Tool(
+          function_declarations=[
+              types.FunctionDeclaration(name='lookup_order'),
+              types.FunctionDeclaration(name='check_status'),
+              types.FunctionDeclaration(name='issue_refund'),
+          ]
+      )
+  ]
+
+
+async def _send_apigee_chat_request(
+    config: types.GenerateContentConfig, *, stream: bool = False
+) -> dict[str, Any]:
+  """Sends one ApigeeLlm chat completions request and returns its JSON body."""
+  captured_payloads: list[dict[str, Any]] = []
+
+  def respond(request: httpx.Request) -> httpx.Response:
+    captured_payloads.append(json.loads(request.content))
+    if stream:
+      sse = (
+          'data: {"choices": [{"delta": {"role": "assistant",'
+          ' "content": "ok"}, "finish_reason": "stop"}]}\n\n'
+          'data: [DONE]\n\n'
+      )
+      return httpx.Response(
+          200,
+          content=sse.encode('utf-8'),
+          headers={'content-type': 'text/event-stream'},
+      )
+    return httpx.Response(
+        200,
+        json={
+            'choices': [{
+                'message': {'role': 'assistant', 'content': 'ok'},
+                'finish_reason': 'stop',
+            }]
+        },
+    )
+
+  llm = ApigeeLlm(
+      model='apigee/openai/gpt-4o',
+      proxy_url='https://apigee.test/v1',
+      api_type='chat_completions',
+  )
+  llm_request = LlmRequest(
+      model=llm.model,
+      contents=[
+          types.Content(
+              role='user', parts=[types.Part.from_text(text='Check order.')]
+          )
+      ],
+      config=config,
+  )
+  async with httpx.AsyncClient(
+      transport=httpx.MockTransport(respond)
+  ) as http_client:
+    with mock.patch(
+        'google.adk.models.apigee_llm.httpx.AsyncClient',
+        return_value=http_client,
+    ):
+      try:
+        _ = [
+            resp
+            async for resp in llm.generate_content_async(
+                llm_request, stream=stream
+            )
+        ]
+      finally:
+        await llm._completions_http_client.aclose()
+
+  assert len(captured_payloads) == 1
+  return captured_payloads[0]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize(
+    ('function_calling_config', 'expected_tool_choice'),
+    [
+        (None, None),
+        (types.FunctionCallingConfig(), None),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.MODE_UNSPECIFIED
+            ),
+            None,
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.NONE
+            ),
+            'none',
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.AUTO
+            ),
+            'auto',
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.AUTO,
+                allowed_function_names=[],
+            ),
+            'auto',
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.AUTO,
+                allowed_function_names=['lookup_order'],
+            ),
+            {
+                'type': 'allowed_tools',
+                'allowed_tools': {
+                    'mode': 'auto',
+                    'tools': [{
+                        'type': 'function',
+                        'function': {'name': 'lookup_order'},
+                    }],
+                },
+            },
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.VALIDATED
+            ),
+            'auto',
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.VALIDATED,
+                allowed_function_names=[],
+            ),
+            'auto',
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.VALIDATED,
+                allowed_function_names=['lookup_order'],
+            ),
+            {
+                'type': 'allowed_tools',
+                'allowed_tools': {
+                    'mode': 'auto',
+                    'tools': [{
+                        'type': 'function',
+                        'function': {'name': 'lookup_order'},
+                    }],
+                },
+            },
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.VALIDATED,
+                allowed_function_names=['lookup_order', 'check_status'],
+            ),
+            {
+                'type': 'allowed_tools',
+                'allowed_tools': {
+                    'mode': 'auto',
+                    'tools': [
+                        {
+                            'type': 'function',
+                            'function': {'name': 'lookup_order'},
+                        },
+                        {
+                            'type': 'function',
+                            'function': {'name': 'check_status'},
+                        },
+                    ],
+                },
+            },
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.ANY
+            ),
+            'required',
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.ANY,
+                allowed_function_names=[],
+            ),
+            'required',
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.ANY,
+                allowed_function_names=['lookup_order'],
+            ),
+            {'type': 'function', 'function': {'name': 'lookup_order'}},
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.ANY,
+                allowed_function_names=['lookup_order', 'lookup_order'],
+            ),
+            {'type': 'function', 'function': {'name': 'lookup_order'}},
+        ),
+        (
+            types.FunctionCallingConfig(
+                mode=types.FunctionCallingConfigMode.ANY,
+                allowed_function_names=[
+                    'lookup_order',
+                    'check_status',
+                    'lookup_order',
+                ],
+            ),
+            {
+                'type': 'allowed_tools',
+                'allowed_tools': {
+                    'mode': 'required',
+                    'tools': [
+                        {
+                            'type': 'function',
+                            'function': {'name': 'lookup_order'},
+                        },
+                        {
+                            'type': 'function',
+                            'function': {'name': 'check_status'},
+                        },
+                    ],
+                },
+            },
+        ),
+    ],
+)
+async def test_apigee_tool_choice_maps_function_calling_config(
+    function_calling_config: types.FunctionCallingConfig | None,
+    expected_tool_choice: str | dict[str, Any] | None,
+    stream: bool,
+) -> None:
+  """FunctionCallingConfig maps to Chat Completions tool_choice without dropping tools."""
+  tool_config = (
+      types.ToolConfig(function_calling_config=function_calling_config)
+      if function_calling_config is not None
+      else None
+  )
+  payload = await _send_apigee_chat_request(
+      types.GenerateContentConfig(
+          tools=_three_tool_declarations(),
+          tool_config=tool_config,
+      ),
+      stream=stream,
+  )
+
+  assert [t['function']['name'] for t in payload['tools']] == [
+      'lookup_order',
+      'check_status',
+      'issue_refund',
+  ]
+  if expected_tool_choice is None:
+    assert 'tool_choice' not in payload
+  else:
+    assert payload['tool_choice'] == expected_tool_choice
+
+
+@pytest.mark.parametrize(
+    'mode',
+    [
+        types.FunctionCallingConfigMode.ANY,
+        types.FunctionCallingConfigMode.AUTO,
+        types.FunctionCallingConfigMode.VALIDATED,
+    ],
+)
+@pytest.mark.parametrize(
+    'allowed_function_names',
+    [
+        ['missing_tool'],
+        ['lookup_order', 'missing_tool'],
+    ],
+)
+async def test_apigee_tool_choice_rejects_undeclared_allowed_function_names(
+    mode: types.FunctionCallingConfigMode,
+    allowed_function_names: list[str],
+) -> None:
+  """Undeclared names in allowed_function_names raise ValueError before sending."""
+  config = types.GenerateContentConfig(
+      tools=_three_tool_declarations(),
+      tool_config=types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(
+              mode=mode,
+              allowed_function_names=allowed_function_names,
+          )
+      ),
+  )
+
+  with pytest.raises(ValueError, match="undeclared.*'missing_tool'"):
+    await _send_apigee_chat_request(config)
+
+
+@pytest.mark.parametrize(
+    ('mode', 'expected_tool_choice'),
+    [
+        (types.FunctionCallingConfigMode.NONE, 'none'),
+        (types.FunctionCallingConfigMode.MODE_UNSPECIFIED, None),
+        (None, None),
+    ],
+)
+async def test_apigee_tool_choice_warns_when_allowed_function_names_ignored(
+    mode: types.FunctionCallingConfigMode | None,
+    expected_tool_choice: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """allowed_function_names logs a warning when paired with NONE or unspecified mode."""
+  config = types.GenerateContentConfig(
+      tools=_three_tool_declarations(),
+      tool_config=types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(
+              mode=mode,
+              allowed_function_names=['lookup_order'],
+          )
+      ),
+  )
+
+  with caplog.at_level(logging.WARNING):
+    payload = await _send_apigee_chat_request(config)
+
+  if expected_tool_choice is None:
+    assert 'tool_choice' not in payload
+  else:
+    assert payload['tool_choice'] == expected_tool_choice
+  assert any(
+      'allowed_function_names' in record.message for record in caplog.records
+  )
+
+
+@pytest.mark.parametrize(
+    'mode',
+    [
+        types.FunctionCallingConfigMode.ANY,
+        types.FunctionCallingConfigMode.AUTO,
+        types.FunctionCallingConfigMode.VALIDATED,
+    ],
+)
+async def test_apigee_tool_choice_rejects_allowed_names_without_declared_tools(
+    mode: types.FunctionCallingConfigMode,
+) -> None:
+  """allowed_function_names raises ValueError when no function tools exist."""
+  config = types.GenerateContentConfig(
+      tool_config=types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(
+              mode=mode,
+              allowed_function_names=['lookup_order'],
+          )
+      )
+  )
+
+  with pytest.raises(ValueError, match="undeclared.*'lookup_order'"):
+    await _send_apigee_chat_request(config)
+
+
+async def test_apigee_tool_choice_warns_for_any_without_declared_tools(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """ANY with no declared tools warns and omits tool_choice."""
+  config = types.GenerateContentConfig(
+      tool_config=types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(
+              mode=types.FunctionCallingConfigMode.ANY,
+          )
+      )
+  )
+
+  with caplog.at_level(logging.WARNING):
+    payload = await _send_apigee_chat_request(config)
+
+  assert 'tools' not in payload
+  assert 'tool_choice' not in payload
+  assert any(
+      'FunctionCallingConfigMode.ANY' in record.message
+      for record in caplog.records
+  )
+
+
+@pytest.mark.parametrize(
+    'mode',
+    [
+        types.FunctionCallingConfigMode.NONE,
+        types.FunctionCallingConfigMode.AUTO,
+        types.FunctionCallingConfigMode.VALIDATED,
+    ],
+)
+async def test_apigee_tool_choice_omitted_without_declared_tools(
+    mode: types.FunctionCallingConfigMode,
+) -> None:
+  """Requests without declared tools omit tool_choice for non-ANY modes."""
+  config = types.GenerateContentConfig(
+      tool_config=types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(mode=mode)
+      )
+  )
+
+  payload = await _send_apigee_chat_request(config)
+
+  assert 'tools' not in payload
+  assert 'tool_choice' not in payload

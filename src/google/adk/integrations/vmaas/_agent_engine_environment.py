@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import AsyncIterator
+import contextlib
 import logging
 import math
 import os
@@ -99,7 +101,8 @@ class AgentEngineEnvironment(BaseEnvironment):
   because its time to live ran out while it was paused, a new sandbox is
   created and the old sandbox's files are lost. A command sent to a paused
   sandbox, for example one paused by another process, waits for the sandbox to
-  resume and then runs.
+  resume and then runs. ``pause()`` pauses the sandbox without closing the
+  environment, so the next command resumes it.
 
   Each instance owns one sandbox, so every session that uses the instance
   shares that sandbox and its files.
@@ -123,6 +126,7 @@ class AgentEngineEnvironment(BaseEnvironment):
       sandbox_name: str | None = None,
       sandbox_template_name: str | None = None,
       sandbox_ttl_seconds: int | None = None,
+      idle_pause_seconds: float | None = None,
       vertexai_client: agentplatform.Client | None = None,
   ):
     """Creates an Agent Engine environment.
@@ -146,13 +150,29 @@ class AgentEngineEnvironment(BaseEnvironment):
           projects/{project}/locations/{location}/reasoningEngines/{id}/sandboxEnvironmentTemplates/{id}
       sandbox_ttl_seconds: Time to live of a created sandbox. If None, the
         service default applies.
+      idle_pause_seconds: How long the sandbox must go unused after an
+        operation before it is paused in the background. If None, idle pauses
+        are not scheduled. The timer lives in local process memory, so use this
+        only in single-process or sticky-session deployments.
       vertexai_client: Agent Platform client. If None, one is created on first
-        use from ``project_id`` and ``location``. An environment given a
-        client cannot be pickled, since an Agent Platform client cannot be;
-        pass ``project_id`` and ``location`` instead to pickle it, for example
-        to deploy it. A client the environment created is not pickled, and the
+        use from ``project_id`` and ``location``. An environment given a client
+        cannot be pickled, since an Agent Platform client cannot be; pass
+        ``project_id`` and ``location`` instead to pickle it, for example to
+        deploy it. A client the environment created is not pickled, and the
         unpickled environment creates a new one.
+
+    Raises:
+      ValueError: If ``idle_pause_seconds`` is negative or not finite.
     """
+    if idle_pause_seconds is not None and (
+        isinstance(idle_pause_seconds, bool)
+        or not math.isfinite(idle_pause_seconds)
+        or idle_pause_seconds < 0
+    ):
+      raise ValueError(
+          "idle_pause_seconds must be a finite non-negative number, got"
+          f" {idle_pause_seconds!r}."
+      )
     self._manager = SandboxManager(
         project_id=project_id,
         location=location,
@@ -164,14 +184,44 @@ class AgentEngineEnvironment(BaseEnvironment):
     self._owns_sandbox = False
     self._sandbox_template_name = sandbox_template_name
     self._sandbox_ttl_seconds = sandbox_ttl_seconds
-    # Serializes initialize() and close(), so concurrent callers create one
-    # sandbox and never pause it while it is being set up.
+    self._idle_pause_seconds = idle_pause_seconds
+    self._init_runtime_state()
+
+  def _init_runtime_state(self) -> None:
+    # Serializes initialize(), close() and pause(), so concurrent callers
+    # create one sandbox and never pause it while it is being set up.
     self._lifecycle_lock = asyncio.Lock()
+    # Operations in flight, which pause() waits for so that it does not cut
+    # one off, and a gate that holds new operations back while a pause is
+    # under way, so they run after it and resume the sandbox instead of being
+    # cut off. An operation is a command, or a file read or write that can
+    # take several commands.
+    self._active_commands = 0
+    self._pending_pauses = 0
+    self._commands_idle = asyncio.Event()
+    self._commands_idle.set()
+    self._commands_allowed = asyncio.Event()
+    self._commands_allowed.set()
+    self._pause_lock = asyncio.Lock()
+    # Pause scheduled after idle_pause_seconds, cancelled by the next command,
+    # and when the sandbox was last used, which its idle period counts from.
+    self._scheduled_pause: asyncio.Task[None] | None = None
+    self._last_used = time.monotonic()
 
   def __getstate__(self) -> dict[str, Any]:
     state = self.__dict__.copy()
-    # The lock belongs to this process.
-    del state["_lifecycle_lock"]
+    # Locks, events, and scheduled pause tasks belong to this process.
+    for attr in (
+        "_lifecycle_lock",
+        "_active_commands",
+        "_pending_pauses",
+        "_commands_idle",
+        "_commands_allowed",
+        "_pause_lock",
+        "_scheduled_pause",
+        "_last_used",
+    ):
+      del state[attr]
     # A sandbox this environment created stays with this environment, so an
     # unpickled copy, such as a deployed agent, does not share its files.
     if self._owns_sandbox:
@@ -181,7 +231,7 @@ class AgentEngineEnvironment(BaseEnvironment):
 
   def __setstate__(self, state: dict[str, Any]) -> None:
     self.__dict__.update(state)
-    self._lifecycle_lock = asyncio.Lock()
+    self._init_runtime_state()
     # A named sandbox may have been paused or deleted since the environment
     # was pickled, so the next initialize() checks it again.
     self._is_initialized = False
@@ -232,11 +282,110 @@ class AgentEngineEnvironment(BaseEnvironment):
 
   @override
   async def close(self) -> None:
+    self._cancel_scheduled_pause()
     async with self._lifecycle_lock:
       if not self._is_initialized or self._sandbox_name is None:
         return
       await self._manager.pause_sandbox(self._sandbox_name)
       self._is_initialized = False
+      self._cancel_scheduled_pause()
+
+  async def pause(self) -> bool:
+    """Pauses the sandbox and keeps the environment initialized.
+
+    Unlike ``close()``, the environment stays usable: the next command resumes
+    the sandbox and runs. Operations already running, such as a command or a
+    file read or write of several commands, are allowed to finish first, and
+    operations started while the pause is under way wait for it, then resume
+    the sandbox. Any pending idle pause is cancelled.
+
+    Returns:
+      Whether the sandbox was paused by this call. A sandbox that is already
+      paused or pausing is left as is.
+
+    Raises:
+      RuntimeError: If the environment is not initialized.
+    """
+    if not self._is_initialized or self._sandbox_name is None:
+      raise RuntimeError("Sandbox is not started. Call initialize() first.")
+    self._cancel_scheduled_pause()
+    self._pending_pauses += 1
+    self._commands_allowed.clear()
+    try:
+      async with self._pause_lock:
+        await self._commands_idle.wait()
+        async with self._lifecycle_lock:
+          sandbox_name = self._sandbox_name
+          if not self._is_initialized or sandbox_name is None:
+            raise RuntimeError(
+                "Sandbox is not started. Call initialize() first."
+            )
+          return await self._manager.pause_sandbox(sandbox_name)
+    finally:
+      self._pending_pauses -= 1
+      if self._pending_pauses == 0:
+        self._commands_allowed.set()
+
+  def _schedule_pause(self, idle_seconds: float) -> None:
+    """Schedules a background pause after ``idle_seconds`` without commands."""
+    self._cancel_scheduled_pause()
+    self._last_used = time.monotonic()
+    self._scheduled_pause = asyncio.create_task(
+        self._pause_when_unused(idle_seconds)
+    )
+
+  async def _pause_when_unused(self, idle_seconds: float) -> None:
+    current_task = asyncio.current_task()
+    try:
+      while True:
+        while True:
+          if self._active_commands:
+            await self._commands_idle.wait()
+            continue
+          remaining = self._last_used + idle_seconds - time.monotonic()
+          if remaining <= 0:
+            break
+          await asyncio.sleep(remaining)
+        self._pending_pauses += 1
+        self._commands_allowed.clear()
+        paused = False
+        try:
+          async with self._pause_lock:
+            await self._commands_idle.wait()
+            if (
+                self._active_commands
+                or self._last_used + idle_seconds - time.monotonic() > 0
+            ):
+              continue
+            async with self._lifecycle_lock:
+              sandbox_name = self._sandbox_name
+              if not self._is_initialized or sandbox_name is None:
+                return
+              # From here on the pause runs to completion; commands sent
+              # meanwhile wait for it and resume the sandbox.
+              if self._scheduled_pause is current_task:
+                self._scheduled_pause = None
+              try:
+                await self._manager.pause_sandbox(sandbox_name)
+              except Exception:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "Scheduled pause of the sandbox failed", exc_info=True
+                )
+              paused = True
+        finally:
+          self._pending_pauses -= 1
+          if self._pending_pauses == 0:
+            self._commands_allowed.set()
+        if paused:
+          return
+    finally:
+      if self._scheduled_pause is current_task:
+        self._scheduled_pause = None
+
+  def _cancel_scheduled_pause(self) -> None:
+    if self._scheduled_pause is not None:
+      self._scheduled_pause.cancel()
+      self._scheduled_pause = None
 
   @override
   async def execute(
@@ -245,6 +394,12 @@ class AgentEngineEnvironment(BaseEnvironment):
       *,
       timeout: float | None = None,
       ctx: Context | None = None,
+  ) -> ExecutionResult:
+    async with self._in_use():
+      return await self._execute(command, timeout=timeout)
+
+  async def _execute(
+      self, command: str, *, timeout: float | None
   ) -> ExecutionResult:
     timeout_seconds = math.ceil(timeout) if timeout is not None else None
     if timeout_seconds is not None and timeout_seconds > _MAX_TIMEOUT_SECONDS:
@@ -256,7 +411,7 @@ class AgentEngineEnvironment(BaseEnvironment):
       )
       timeout_seconds = _MAX_TIMEOUT_SECONDS
     try:
-      result = await self._execute_bash(command, timeout=timeout_seconds)
+      result = await self._send_command(command, timeout=timeout_seconds)
     except APIError as e:
       if _is_timeout(e):
         return ExecutionResult(exit_code=-1, timed_out=True)
@@ -274,11 +429,15 @@ class AgentEngineEnvironment(BaseEnvironment):
       *,
       ctx: Context | None = None,
   ) -> bytes:
+    async with self._in_use():
+      return await self._read_file(path)
+
+  async def _read_file(self, path: str | os.PathLike[str]) -> bytes:
     resolved = self._resolve_path(path)
     quoted = shlex.quote(resolved)
     # pipefail keeps a base64 failure, such as reading a directory, from being
     # masked by tr's exit code.
-    result = await self._execute_bash(
+    result = await self._send_command(
         "set -o pipefail;"
         f" [ -e {quoted} ] || exit {_FILE_NOT_FOUND_EXIT_CODE};"
         f" size=$(stat -L -c %s -- {quoted}) || exit 1;"
@@ -301,7 +460,7 @@ class AgentEngineEnvironment(BaseEnvironment):
     quoted = shlex.quote(path)
     slices = []
     for index in range(math.ceil(size / _READ_CHUNK_BYTES)):
-      result = await self._execute_bash(
+      result = await self._send_command(
           f"set -o pipefail; dd if={quoted} bs={_READ_CHUNK_BYTES}"
           f" skip={index} count=1 iflag=fullblock status=none | base64 |"
           " tr -d '\\n'"
@@ -323,6 +482,12 @@ class AgentEngineEnvironment(BaseEnvironment):
       content: str | bytes,
       *,
       ctx: Context | None = None,
+  ) -> None:
+    async with self._in_use():
+      await self._write_file(path, content)
+
+  async def _write_file(
+      self, path: str | os.PathLike[str], content: str | bytes
   ) -> None:
     if isinstance(content, str):
       content = content.encode("utf-8")
@@ -371,7 +536,7 @@ class AgentEngineEnvironment(BaseEnvironment):
       )
     except Exception:
       try:
-        await self._execute_bash(f"rm -f -- {temp} {decoded}")
+        await self._send_command(f"rm -f -- {temp} {decoded}")
       except Exception:  # pylint: disable=broad-exception-caught
         logger.warning(
             "Failed to remove temporary files %s*", temp_path, exc_info=True
@@ -380,14 +545,44 @@ class AgentEngineEnvironment(BaseEnvironment):
 
   async def _run_write_command(self, command: str, path: PurePosixPath) -> None:
     """Runs one command of a file write, raising OSError if it fails."""
-    result = await self._execute_bash(command)
+    result = await self._send_command(command)
     if result.get("returncode") != 0:
       raise OSError(f"Failed to write {path}: {result.get('stderr', '')}")
 
-  async def _execute_bash(
+  @contextlib.asynccontextmanager
+  async def _in_use(self) -> AsyncIterator[None]:
+    """Marks the sandbox in use for one operation.
+
+    An operation, such as a command or a file read or write of several
+    commands, cancels a scheduled pause, waits for a pause under way, and
+    keeps a new pause from starting until it finishes. When
+    ``idle_pause_seconds`` is set, completing the last active operation
+    schedules a background pause.
+    """
+    self._cancel_scheduled_pause()
+    while not self._commands_allowed.is_set():
+      await self._commands_allowed.wait()
+    self._active_commands += 1
+    self._commands_idle.clear()
+    try:
+      yield
+    finally:
+      self._active_commands -= 1
+      self._last_used = time.monotonic()
+      if not self._active_commands:
+        self._commands_idle.set()
+        if (
+            self._idle_pause_seconds is not None
+            and self._pending_pauses == 0
+            and self._is_initialized
+            and self._sandbox_name is not None
+        ):
+          self._schedule_pause(self._idle_pause_seconds)
+
+  async def _send_command(
       self, command: str, *, timeout: int | None = None
   ) -> dict[str, Any]:
-    """Runs a command in the sandbox, resuming the sandbox if it is paused."""
+    """Sends a command until it reaches the running sandbox."""
     sandbox_name = self._sandbox_name
     if not self._is_initialized or sandbox_name is None:
       raise RuntimeError("Sandbox is not started. Call initialize() first.")

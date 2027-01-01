@@ -23,6 +23,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.langgraph_agent import _get_thread_id
 from google.adk.agents.langgraph_agent import LangGraphAgent
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
 from google.adk.plugins.plugin_manager import PluginManager
 from google.genai import types
 from langchain_core.messages import AIMessage
@@ -259,6 +260,79 @@ async def test_langgraph_agent_runs_real_compiled_state_graph():
   assert len(observed_messages) == 1
   assert isinstance(observed_messages[0], SystemMessage)
   assert observed_messages[0].content == "test system prompt"
+
+
+@pytest.mark.asyncio
+async def test_langgraph_agent_skips_rewound_events():
+  """Events undone by a session rewind are not sent to the graph."""
+  observed_messages = []
+
+  def respond(state: MessagesState) -> dict[str, list[AIMessage]]:
+    observed_messages.extend(state["messages"])
+    return {"messages": [AIMessage(content="real graph response")]}
+
+  graph_builder = StateGraph(MessagesState)
+  graph_builder.add_node("respond", respond)
+  graph_builder.set_entry_point("respond")
+  graph_builder.set_finish_point("respond")
+  graph = graph_builder.compile()
+
+  def content(role: str, text: str) -> types.Content:
+    return types.Content(role=role, parts=[types.Part.from_text(text=text)])
+
+  parent_context = _make_parent_context("test_app", "test_user", "session-id")
+  parent_context.session.events = [
+      Event(
+          invocation_id="inv-1",
+          author="user",
+          content=content("user", "first"),
+      ),
+      Event(
+          invocation_id="inv-1",
+          author="weather_agent",
+          content=content("model", "first reply"),
+      ),
+      Event(
+          invocation_id="inv-2",
+          author="user",
+          content=content("user", "discarded"),
+      ),
+      Event(
+          invocation_id="inv-2",
+          author="weather_agent",
+          content=content("model", "discarded reply"),
+      ),
+      Event(
+          invocation_id="rewind-1",
+          author="user",
+          actions=EventActions(rewind_before_invocation_id="inv-2"),
+      ),
+      Event(
+          invocation_id="inv-3",
+          author="user",
+          content=content("user", "third"),
+      ),
+  ]
+  agent = LangGraphAgent(
+      name="weather_agent",
+      instruction="test system prompt",
+      graph=graph,
+  )
+
+  _ = [event async for event in agent.run_async(parent_context)]
+
+  assert [type(message).__name__ for message in observed_messages] == [
+      "SystemMessage",
+      "HumanMessage",
+      "AIMessage",
+      "HumanMessage",
+  ]
+  assert [message.content for message in observed_messages] == [
+      "test system prompt",
+      "first",
+      "first reply",
+      "third",
+  ]
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,7 @@ installed a2a-sdk version.
 from __future__ import annotations
 
 import base64
+from collections.abc import Mapping
 from collections.abc import Sequence
 import copy
 import dataclasses
@@ -1340,3 +1341,63 @@ def part_kind_label(part: Any) -> str:
   1.x:   ``Part`` is a flat proto message, so report its concrete class name.
   """
   return type(part).__name__ if IS_A2A_V1 else "FilePart"
+
+
+def make_invalid_params_error(message: str) -> Exception:
+  """Builds an A2A InvalidParamsError exception for the active SDK major."""
+  if IS_A2A_V1:
+    from a2a.utils.errors import InvalidParamsError  # type: ignore[attr-defined]
+
+    return cast(Exception, InvalidParamsError(message=message))
+  from a2a.types import InvalidParamsError  # type: ignore[attr-defined]
+  from a2a.utils.errors import ServerError  # type: ignore[attr-defined]
+
+  return cast(Exception, ServerError(error=InvalidParamsError(message=message)))
+
+
+def extract_extension_header_values(
+    headers: object, header_name: str
+) -> list[str]:
+  """Extracts non-empty string values for header_name from a header mapping."""
+  if not isinstance(headers, Mapping):
+    return []
+  get_list = getattr(headers, "get_list", None)
+  if callable(get_list):
+    return [v for v in get_list(header_name) if isinstance(v, str) and v]
+  target_lower = header_name.lower()
+  return [
+      value
+      for key, value in headers.items()
+      if isinstance(key, str)
+      and key.lower() == target_lower
+      and isinstance(value, str)
+      and value
+  ]
+
+
+def _split_extension_uris(values: Sequence[str]) -> list[str]:
+  """Splits comma-separated header values into unique URIs, in order."""
+  stripped = (uri.strip() for value in values for uri in value.split(","))
+  return list(dict.fromkeys(uri for uri in stripped if uri))
+
+
+def merge_extension_headers(
+    headers: Mapping[str, str] | None,
+    extra_uris: Sequence[str],
+    *,
+    header_name: str,
+    prepend_uris: Sequence[str] = (),
+) -> dict[str, str]:
+  """Returns a copy of headers with extension URIs merged under header_name."""
+  merged_headers = dict(headers or {})
+  target_lower = header_name.lower()
+  existing_values: list[str] = []
+  for key in list(merged_headers):
+    if key.lower() == target_lower:
+      raw_value = merged_headers.pop(key)
+      if raw_value:
+        existing_values.append(raw_value)
+  uris = _split_extension_uris((*prepend_uris, *existing_values, *extra_uris))
+  if uris:
+    merged_headers[header_name] = ",".join(uris)
+  return merged_headers

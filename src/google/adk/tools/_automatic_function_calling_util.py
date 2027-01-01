@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import collections.abc
+import functools
 import inspect
 import logging
 from types import FunctionType
@@ -28,7 +29,6 @@ from typing import get_origin
 from google.genai import types
 import pydantic
 from pydantic import BaseModel
-from pydantic import create_model
 from pydantic_core import PydanticUndefined
 
 from . import _function_parameter_parse_util
@@ -36,10 +36,13 @@ from . import _function_tool_declarations
 from ..features import FeatureName
 from ..features import is_feature_enabled
 from ..utils._callable_utils import get_callable_doc
+from ..utils._callable_utils import get_callable_globals
+from ..utils._callable_utils import has_explicit_signature
 from ..utils._callable_utils import is_routine
 from ..utils._callable_utils import unwrap_callable
+from ..utils._callable_utils import unwrap_signature_chain
 from ..utils.variant_utils import GoogleLLMVariant
-from ._gemini_schema_util import _sanitize_schema_formats_for_gemini
+from ._gemini_schema_util import sanitize_schema_formats_for_gemini
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -218,9 +221,30 @@ def _get_return_type(func: Callable[..., Any]) -> types.Type:
   )
 
 
+def _placeholder_func() -> None:
+  pass
+
+
+def _get_legacy_target_globals(target: object) -> dict[str, Any]:
+  """Returns module globals for resolving hints on a non-FunctionType target."""
+  if isinstance(target, type) and not has_explicit_signature(target):
+    meta_call = inspect.getattr_static(type(target), '__call__', None)
+    if type(meta_call) is FunctionType:
+      return get_callable_globals(meta_call)
+    for base in target.__mro__:
+      for dunder in ('__new__', '__init__'):
+        method = base.__dict__.get(dunder)
+        if isinstance(method, staticmethod):
+          method = method.__func__
+        if type(method) is FunctionType:
+          return get_callable_globals(method)
+  return get_callable_globals(target)
+
+
 def _get_legacy_callable_doc(func: Callable[..., Any]) -> str | None:
   """Preserves raw __doc__ for routines, falling back to get_callable_doc."""
-  if is_routine(func):
+  # Python 3.14 reports a partial as a routine; its __doc__ is the class doc.
+  if is_routine(func) and not isinstance(func, functools.partial):
     return func.__doc__
   return get_callable_doc(func) or None
 
@@ -256,16 +280,6 @@ def build_function_declaration(
   if not should_update_signature:
     return from_function_with_options(func, variant)
 
-  if isinstance(func, type):
-    fields: dict[str, Any] = {
-        name: (param.annotation, param.default)
-        for name, param in signature.parameters.items()
-        if name not in ignore_params
-    }
-    return from_function_with_options(
-        create_model(func.__name__, **fields), variant
-    )
-
   new_params = [
       param
       for name, param in signature.parameters.items()
@@ -273,27 +287,34 @@ def build_function_declaration(
   ]
   new_sig = signature.replace(parameters=new_params)
   callable_func = func
-  original = cast(
-      FunctionType, unwrap_callable(callable_func, follow_wrapped=True)
-  )
-  new_func = FunctionType(
-      original.__code__,
-      original.__globals__,
-      _function_tool_declarations.get_callable_name(callable_func),
-      original.__defaults__,
-      original.__closure__,
-  )
+  original, _ = unwrap_signature_chain(callable_func)
+  func_name = _function_tool_declarations.get_callable_name(callable_func)
+  if type(original) is FunctionType:
+    new_func = FunctionType(
+        original.__code__,
+        original.__globals__,
+        func_name,
+        original.__defaults__,
+        original.__closure__,
+    )
+  else:
+    new_func = FunctionType(
+        _placeholder_func.__code__,
+        _get_legacy_target_globals(original),
+        func_name,
+    )
   setattr(new_func, '__signature__', new_sig)
   new_func.__doc__ = _get_legacy_callable_doc(callable_func)
-  # Drop the ignored params' annotations too: get_type_hints resolves every
-  # annotation, so an ignored param (e.g. `tool_context`) typed with a
-  # TYPE_CHECKING-only import would otherwise raise NameError although it
-  # never reaches the schema.
-  new_func.__annotations__ = {
-      name: annotation
-      for name, annotation in original.__annotations__.items()
-      if name not in ignore_params
+  # Build annotations from new_sig so explicit __signature__ overrides are not
+  # shadowed by __annotations__ and excluded params are omitted.
+  annotations: dict[str, Any] = {
+      param.name: param.annotation
+      for param in new_params
+      if param.annotation is not inspect.Parameter.empty
   }
+  if new_sig.return_annotation is not inspect.Signature.empty:
+    annotations['return'] = new_sig.return_annotation
+  new_func.__annotations__ = annotations
   return from_function_with_options(new_func, variant)
 
 
@@ -417,7 +438,7 @@ def from_function_with_options(
 
           sanitized_schema = json_schema_dict
           if variant == GoogleLLMVariant.GEMINI_API:
-            sanitized_schema = _sanitize_schema_formats_for_gemini(
+            sanitized_schema = sanitize_schema_formats_for_gemini(
                 json_schema_dict
             )
           parameters_json_schema[name] = types.Schema.model_validate(
@@ -425,7 +446,9 @@ def from_function_with_options(
           )
           if param.default is not inspect.Parameter.empty:
             if param.default is not None:
-              parameters_json_schema[name].default = param.default
+              parameters_json_schema[name].default = (
+                  _function_parameter_parse_util._json_schema_default(param)
+              )
             else:
               parameters_json_schema[name].nullable = True
         except Exception as e:
@@ -437,26 +460,31 @@ def from_function_with_options(
       name=func_name,
       description=_get_legacy_callable_doc(func),
   )
+  # Read from the signature, not the Schema: `nullable` means "may be null",
+  # not "may be omitted", so `x: str | None` with no default is required.
+  required_fields = [
+      name
+      for name, param in inspect.signature(func).parameters.items()
+      if param.default is inspect.Parameter.empty
+      and param.kind
+      in (
+          inspect.Parameter.POSITIONAL_OR_KEYWORD,
+          inspect.Parameter.KEYWORD_ONLY,
+          inspect.Parameter.POSITIONAL_ONLY,
+      )
+  ]
   if parameters_properties:
     declaration.parameters = types.Schema(
         type='OBJECT',
         properties=parameters_properties,
     )
-    declaration.parameters.required = (
-        _function_parameter_parse_util._get_required_fields(
-            declaration.parameters
-        )
-    )
+    declaration.parameters.required = required_fields
   elif parameters_json_schema:
     declaration.parameters = types.Schema(
         type='OBJECT',
         properties=parameters_json_schema,
     )
-    declaration.parameters.required = (
-        _function_parameter_parse_util._get_required_fields(
-            declaration.parameters
-        )
-    )
+    declaration.parameters.required = required_fields
 
   if variant == GoogleLLMVariant.GEMINI_API:
     return declaration

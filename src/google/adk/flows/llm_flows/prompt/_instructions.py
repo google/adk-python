@@ -26,8 +26,8 @@ from . import _instructions_utils as instructions_utils
 from ....agents.readonly_context import ReadonlyContext
 from ....events.event import Event
 from .._base_llm_processor import BaseLlmRequestProcessor
-from ..context._fencing import _INSTRUCTION_BEGIN as _INSTRUCTION_BEGIN
-from ..context._fencing import _INSTRUCTION_END as _INSTRUCTION_END
+from ..context._fencing import INSTRUCTION_BEGIN as INSTRUCTION_BEGIN
+from ..context._fencing import INSTRUCTION_END as INSTRUCTION_END
 from ..context._fencing import QUOTED_CONTENT_ELIDED
 from ..core._utils import as_llm_agent
 
@@ -35,6 +35,9 @@ if TYPE_CHECKING:
   from ....agents.invocation_context import InvocationContext
   from ....agents.llm_agent import LlmAgent
   from ....models.llm_request import LlmRequest
+
+_INSTRUCTION_BEGIN = INSTRUCTION_BEGIN
+_INSTRUCTION_END = INSTRUCTION_END
 
 _INSTRUCTION_PREAMBLE = (
     f'The text between {_INSTRUCTION_BEGIN} and {_INSTRUCTION_END} below is'
@@ -47,7 +50,7 @@ _INSTRUCTION_PREAMBLE = (
 )
 
 
-def _label_dynamic_instruction(instruction: str) -> str:
+def label_dynamic_instruction(instruction: str) -> str:
   """Marks the dynamic instruction as an instruction rather than a user turn.
 
   Args:
@@ -58,11 +61,11 @@ def _label_dynamic_instruction(instruction: str) -> str:
     the text are elided so interpolated state cannot forge the block's end.
   """
   fenced = instruction.replace(
-      _INSTRUCTION_BEGIN, QUOTED_CONTENT_ELIDED
-  ).replace(_INSTRUCTION_END, QUOTED_CONTENT_ELIDED)
+      INSTRUCTION_BEGIN, QUOTED_CONTENT_ELIDED
+  ).replace(INSTRUCTION_END, QUOTED_CONTENT_ELIDED)
   return (
       f'{_INSTRUCTION_PREAMBLE}\n'
-      f'{_INSTRUCTION_BEGIN}\n{fenced}\n{_INSTRUCTION_END}'
+      f'{INSTRUCTION_BEGIN}\n{fenced}\n{INSTRUCTION_END}'
   )
 
 
@@ -149,7 +152,7 @@ async def _build_instructions(
 
     si = await _process_agent_instruction(agent, invocation_context)
     dynamic_content = types.Content(
-        role='user', parts=[types.Part(text=_label_dynamic_instruction(si))]
+        role='user', parts=[types.Part(text=label_dynamic_instruction(si))]
     )
     llm_request.contents.append(dynamic_content)
 

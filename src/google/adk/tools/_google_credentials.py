@@ -30,7 +30,7 @@ from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import model_validator
 
-from ..auth._kms_encryptor import _check_kms_encrypted_fields
+from ..auth._kms_encryptor import check_kms_encrypted_fields
 from ..auth._kms_encryptor import KmsEncryptedCredentials
 from ..auth.auth_credential import AuthCredential
 from ..auth.auth_credential import AuthCredentialTypes
@@ -229,7 +229,7 @@ class GoogleCredentialsManager:
               kms_key_name=kms_key,
           )
         else:
-          _check_kms_encrypted_fields(creds_data)
+          check_kms_encrypted_fields(creds_data)
           creds = (
               google.oauth2.credentials.Credentials.from_authorized_user_info(
                   creds_data, self.credentials_config.scopes
@@ -340,7 +340,7 @@ class GoogleCredentialsManager:
     )
 
     # Check if OAuth response is available
-    auth_response = tool_context.get_auth_response(
+    auth_response = await tool_context._get_auth_response_async(
         AuthConfig(auth_scheme=auth_scheme, raw_auth_credential=auth_credential)
     )
 

@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 from typing import Any
+from typing import cast
 from typing import TYPE_CHECKING
 
 from typing_extensions import override
@@ -80,7 +82,9 @@ class EnvironmentToolset(BaseToolset):
     self._max_output_chars = max_output_chars
 
   def __getstate__(self) -> dict[str, Any]:
-    state = dict(super().__getstate__())
+    # object.__getstate__() returns the instance __dict__; keep super() so a
+    # future BaseToolset.__getstate__ still runs.
+    state = dict(cast(Mapping[str, Any], super().__getstate__()))
     # Cached prefixed tools wrap local functions, which cannot be pickled.
     state['_cached_prefixed_tools'] = None
     state['_cached_invocation_id'] = None
