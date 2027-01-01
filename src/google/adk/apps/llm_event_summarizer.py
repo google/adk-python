@@ -49,8 +49,27 @@ def _has_summary_text(content: Content) -> bool:
 
 # Characters that can be part of one value, such as an ID, number, date, URL
 # or file path. Used to avoid cutting a value in half.
-_VALUE_CHAR = re.compile(r'[\w./:-]')
-_TRAILING_VALUE = re.compile(r'[\w./:-]+\Z')
+_VALUE_CHAR = re.compile(r'[\w./:\\-]')
+
+
+def _is_escaped_break(text: str, i: int) -> bool:
+  """Whether text[i] starts a str()-escaped newline, tab or CR (\\n, \\t, \\r).
+
+  An even run of backslashes before the letter is a literal backslash, as in
+  a Windows path (C:\\\\new), so it is not a break.
+  """
+  if text[i] != '\\' or text[i + 1 : i + 2] not in ('n', 't', 'r'):
+    return False
+  start = i
+  while start > 0 and text[start - 1] == '\\':
+    start -= 1
+  return (i - start) % 2 == 0
+
+
+def _is_value_char(text: str, i: int) -> bool:
+  if _is_escaped_break(text, i) or (i > 0 and _is_escaped_break(text, i - 1)):
+    return False
+  return bool(_VALUE_CHAR.match(text[i]))
 
 
 class LlmEventSummarizer(BaseEventsSummarizer):
@@ -157,12 +176,20 @@ class LlmEventSummarizer(BaseEventsSummarizer):
     cut = limit
     # If the limit falls inside a value (an ID, number, date, URL or path),
     # end before that value, so it is dropped whole instead of arriving cut
-    # short, where it would look complete. This also covers compact JSON with
-    # no spaces. A run longer than half the limit is cut at the limit as before.
-    if _VALUE_CHAR.match(text[limit]):
-      run = _TRAILING_VALUE.search(text, 0, limit)
-      if run and run.start() >= limit // 2:
-        cut = run.start()
+    # short, where it would look complete. Spaces, punctuation and str()-escaped
+    # newlines, tabs and CRs end a value, so this also covers compact JSON and
+    # one value per line. A run longer than half the limit is cut at the limit.
+    if _is_value_char(text, limit):
+      start = limit
+      while start > limit // 2 and _is_value_char(text, start - 1):
+        start -= 1
+      if start > limit // 2:
+        cut = start
+    # Never end between a backslash and its escape letter, or on a break.
+    if _is_escaped_break(text, cut - 1):
+      cut -= 1
+    elif _is_escaped_break(text, cut - 2):
+      cut -= 2
     return f'{text[:cut]}... [truncated {len(text) - cut} chars]'
 
   async def maybe_summarize_events(

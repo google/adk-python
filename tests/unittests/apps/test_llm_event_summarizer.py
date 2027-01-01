@@ -501,6 +501,27 @@ class TestLlmEventSummarizer(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(truncated.startswith(text[: limit - 4] + '... [truncated'))
     self.assertIn(f'[truncated {len(text) - (limit - 4)} chars]', truncated)
 
+  def test_truncate_does_not_split_a_value_listed_one_per_line(self):
+    limit = self.compactor._MAX_TOOL_CONTENT_CHARS
+    ids = [f'B0TEST{i:04d}' for i in range(300)]
+    # str() writes the newlines as the two characters backslash and n.
+    text = str({'result': 'p' * 5 + '\n'.join(ids)})
+    assert text[limit - 1].isalnum() and text[limit].isalnum()
+
+    head = self.compactor._truncate(text).split('... [truncated', 1)[0]
+
+    self.assertRegex(head, r'B0TEST\d{4}\Z')
+
+  def test_truncate_keeps_a_windows_path_whole(self):
+    limit = self.compactor._MAX_TOOL_CONTENT_CHARS
+    path = 'C:\\data\\B0TEST0001.json'
+    text = str({'result': 'x' * (limit - 30) + ' ' + path + ' more'})
+    assert text.index('C:') < limit < text.index('.json')
+
+    truncated = self.compactor._truncate(text)
+
+    self.assertNotIn('C:', truncated)
+
   def test_format_events_for_prompt_truncates_large_tool_response(self):
     limit = self.compactor._MAX_TOOL_CONTENT_CHARS
     large_value = 'x' * (limit + 500)
