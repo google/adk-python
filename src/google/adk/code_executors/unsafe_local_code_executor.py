@@ -20,6 +20,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 from typing import Any
 from typing import TYPE_CHECKING
 
@@ -37,6 +38,16 @@ logger = logging.getLogger('google_adk.' + __name__)
 # How long to wait for a timed-out execution to exit after SIGTERM before
 # escalating to SIGKILL, so that the timeout itself cannot block forever.
 _TERMINATE_GRACE_SECONDS = 5
+# Poll interval while waiting on child execution so an abort signal terminates
+# the child process group promptly without waiting for timeout_seconds.
+_ABORT_POLL_INTERVAL_SECONDS = 0.05
+
+
+def _is_aborted(invocation_context: InvocationContext) -> bool:
+  value = getattr(invocation_context, 'is_aborted', False)
+  if callable(value):
+    value = value()
+  return value is True
 
 # Runs one program in the child interpreter.
 #
@@ -155,6 +166,14 @@ class UnsafeLocalCodeExecutor(BaseCodeExecutor):
   ) -> CodeExecutionResult:
     logger.debug('Executing code:\n```\n%s\n```', code_execution_input.code)
 
+    if _is_aborted(invocation_context):
+      return CodeExecutionResult(
+          stdout='',
+          stderr='Code execution was aborted.',
+          output_files=[],
+          exit_code=None,
+      )
+
     env = dict(os.environ)
     # A plain child interpreter starts with its own import path, so pass the
     # agent's along: code importing a module from the application resolved
@@ -179,15 +198,42 @@ class UnsafeLocalCodeExecutor(BaseCodeExecutor):
     )
 
     timed_out = False
-    try:
-      output, error = process.communicate(
-          input=code_execution_input.code, timeout=self.timeout_seconds
-      )
-    except subprocess.TimeoutExpired:
-      output, error = _kill_execution(process)
-      timed_out = True
+    aborted = False
+    deadline = (
+        time.monotonic() + self.timeout_seconds
+        if self.timeout_seconds is not None
+        else None
+    )
+    pending_input: str | None = code_execution_input.code
+    while True:
+      if _is_aborted(invocation_context):
+        output, error = _kill_execution(process)
+        aborted = True
+        break
 
-    if timed_out:
+      remaining = deadline - time.monotonic() if deadline is not None else None
+      if remaining is not None and remaining <= 0:
+        output, error = _kill_execution(process)
+        timed_out = True
+        break
+
+      wait_for = (
+          _ABORT_POLL_INTERVAL_SECONDS
+          if remaining is None
+          else min(_ABORT_POLL_INTERVAL_SECONDS, remaining)
+      )
+      try:
+        output, error = process.communicate(
+            input=pending_input, timeout=wait_for
+        )
+        break
+      except subprocess.TimeoutExpired:
+        pending_input = None
+
+    if aborted:
+      note = 'Code execution was aborted.'
+      error = f'{error}\n{note}' if error else note
+    elif timed_out:
       # Appended rather than assigned: whatever the code wrote before it was
       # killed is still the useful diagnostic, but on its own it would hide
       # the fact that the run was cut short.

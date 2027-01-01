@@ -517,3 +517,40 @@ class TestUnsafeLocalCodeExecutor:
           os.kill(spawned_pid, signal.SIGKILL)
         except OSError:
           pass
+
+  def test_execute_code_already_aborted_skips_execution(
+      self, mock_invocation_context: InvocationContext
+  ):
+    """An already-aborted invocation returns immediately without running."""
+    mock_invocation_context.abort()
+    executor = UnsafeLocalCodeExecutor(timeout_seconds=30)
+
+    result = _execute_within(
+        executor, mock_invocation_context, "print('should not run')", seconds=5
+    )
+
+    assert result.stdout == ""
+    assert "Code execution was aborted." in result.stderr
+
+  def test_execute_code_abort_kills_running_process_promptly(
+      self, mock_invocation_context: InvocationContext
+  ):
+    """Aborting mid-execution terminates the child before timeout_seconds."""
+    import threading
+
+    timer = threading.Timer(0.15, mock_invocation_context.abort)
+    timer.start()
+    executor = UnsafeLocalCodeExecutor(timeout_seconds=30)
+
+    try:
+      result = _execute_within(
+          executor,
+          mock_invocation_context,
+          "import time\ntime.sleep(30)",
+          seconds=5,
+      )
+    finally:
+      timer.cancel()
+
+    assert "Code execution was aborted." in result.stderr
+    assert "timed out" not in result.stderr
