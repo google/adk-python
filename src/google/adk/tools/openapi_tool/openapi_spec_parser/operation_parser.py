@@ -212,6 +212,7 @@ class OperationParser:
                 param_location='body',
                 param_schema=schema,
                 description=description,
+                required=bool(request_body.required),
             )
         )
       else:
@@ -231,6 +232,7 @@ class OperationParser:
                 param_location='body',
                 param_schema=schema,
                 description=description,
+                required=bool(request_body.required),
             )
         )
       break  # Process first mime type only
