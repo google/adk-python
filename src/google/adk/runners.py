@@ -893,9 +893,11 @@ class Runner:
       )
       task.cancel()
       cancelled_by_cleanup = True
-    try:
-      await task
-    except asyncio.CancelledError:
+    # Wait without awaiting the task's own outcome: awaiting it directly raises
+    # the caller's CancelledError when the caller is cancelled, which is
+    # indistinguishable from cancellation of the root task.
+    await asyncio.wait([task])
+    if task.cancelled():
       if cancelled_by_cleanup:
         logger.info('Root node %s was cancelled.', node_name)
       else:
@@ -904,9 +906,9 @@ class Runner:
             'Root node %s was cancelled by an external cancellation.',
             node_name,
         )
-    except Exception:
-      logger.error('Root node %s failed.', node_name, exc_info=True)
-      raise
+    elif (exception := task.exception()) is not None:
+      logger.error('Root node %s failed.', node_name, exc_info=exception)
+      raise exception
 
   async def _synthesize_abort_events_if_needed(
       self,
