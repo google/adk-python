@@ -423,6 +423,30 @@ def test_rouge_evaluator_multiple_invocations(
   assert evaluation_result.overall_eval_status == expected_status
 
 
+def test_rouge_evaluator_average_at_threshold_passes():
+  # Each turn scores exactly 0.7 against a 0.7 threshold. Averaging by
+  # summing the floats first gives 0.6999999999999998 and fails the case
+  # even though every turn passed.
+  rouge_evaluator = _create_test_rouge_evaluator(threshold=0.7)
+  actual_invocations = []
+  expected_invocations = []
+  for _ in range(3):
+    actual_invocation, expected_invocation = _create_test_invocations(
+        "a b c d e f g 1 2 3", "a b c d e f g x y z"
+    )
+    actual_invocations.append(actual_invocation)
+    expected_invocations.append(expected_invocation)
+
+  evaluation_result = rouge_evaluator.evaluate_invocations(
+      actual_invocations, expected_invocations
+  )
+  assert [
+      result.score for result in evaluation_result.per_invocation_results
+  ] == [0.7, 0.7, 0.7]
+  assert evaluation_result.overall_score == 0.7
+  assert evaluation_result.overall_eval_status == EvalStatus.PASSED
+
+
 @pytest.mark.parametrize(
     "actual_count, expected_count",
     [

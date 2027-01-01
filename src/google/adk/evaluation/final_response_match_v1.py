@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import statistics
 from typing import Any
 import unicodedata
 
@@ -56,8 +57,6 @@ class RougeEvaluator(Evaluator):
 
     threshold = self._threshold
 
-    total_score = 0.0
-    num_invocations = 0
     per_invocation_results = []
     for actual, expected in zip(
         actual_invocations, expected_invocations, strict=True
@@ -76,11 +75,14 @@ class RougeEvaluator(Evaluator):
               eval_status=_get_eval_status(score, threshold),
           )
       )
-      total_score += score
-      num_invocations += 1
-
     if per_invocation_results:
-      overall_score = total_score / num_invocations
+      # statistics.mean averages exactly, so three turns scoring 0.7 give
+      # an overall score of 0.7. Summing the floats first gives
+      # 0.6999999999999998, which fails a 0.7 threshold even though every
+      # turn passed it.
+      overall_score = statistics.mean(
+          result.score for result in per_invocation_results
+      )
       return EvaluationResult(
           overall_score=overall_score,
           overall_eval_status=_get_eval_status(overall_score, threshold),
