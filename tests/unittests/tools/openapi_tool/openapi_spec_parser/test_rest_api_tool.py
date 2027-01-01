@@ -6013,6 +6013,140 @@ async def test_call_parameterized_multipart_uses_generated_boundary() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "title_schema",
+    [
+        OpenAPISchema(type="string"),
+        OpenAPISchema(type=["string", "null"]),
+        OpenAPISchema(
+            anyOf=[OpenAPISchema(type="string"), OpenAPISchema(type="null")]
+        ),
+        OpenAPISchema(
+            oneOf=[OpenAPISchema(type="string"), OpenAPISchema(type="null")]
+        ),
+        OpenAPISchema(allOf=[OpenAPISchema(type="string")]),
+        OpenAPISchema(type="array", items=OpenAPISchema(type="string")),
+    ],
+    ids=[
+        "string",
+        "nullable_type_list",
+        "nullable_any_of",
+        "nullable_one_of",
+        "all_of",
+        "array_of_text",
+    ],
+)
+async def test_call_sends_multipart_text_as_form_field(
+    title_schema: OpenAPISchema,
+) -> None:
+  """A text property next to a file is sent without a filename."""
+  _, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=OpenAPISchema(
+          type="object",
+          properties={
+              "title": title_schema,
+              "file": OpenAPISchema(type="string", format="binary"),
+          },
+      ),
+      args={"title": "Q3 report", "file": "hello"},
+  )
+
+  (request,) = captured_requests
+  assert (
+      b'Content-Disposition: form-data; name="title"\r\n\r\nQ3 report\r\n'
+      in request.content
+  )
+  assert b'name="file"; filename="upload"' in request.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "file_schema",
+    [
+        OpenAPISchema(type="string", format="binary"),
+        OpenAPISchema(type="string", format="byte"),
+        OpenAPISchema(type="string", format="base64"),
+        OpenAPISchema(type="string", contentEncoding="base64"),
+        OpenAPISchema(type="string", contentMediaType="image/png"),
+        OpenAPISchema(
+            anyOf=[
+                OpenAPISchema(type="string", format="binary"),
+                OpenAPISchema(type="null"),
+            ]
+        ),
+        OpenAPISchema(
+            type="string",
+            oneOf=[OpenAPISchema(format="binary"), OpenAPISchema(format="uri")],
+        ),
+        OpenAPISchema(
+            type="array", items=OpenAPISchema(type="string", format="binary")
+        ),
+        OpenAPISchema(
+            anyOf=[
+                OpenAPISchema(
+                    type="array",
+                    items=OpenAPISchema(type="string", format="binary"),
+                ),
+                OpenAPISchema(type="null"),
+            ]
+        ),
+        OpenAPISchema(),
+    ],
+    ids=[
+        "binary",
+        "byte",
+        "base64",
+        "content_encoding",
+        "content_media_type",
+        "nullable_any_of",
+        "typed_one_of",
+        "array_of_files",
+        "nullable_array_of_files",
+        "untyped",
+    ],
+)
+async def test_call_sends_multipart_file_content_as_file(
+    file_schema: OpenAPISchema,
+) -> None:
+  """Text given for a property that can hold a file is still a file part."""
+  _, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=OpenAPISchema(type="object", properties={"file": file_schema}),
+      args={"file": "hello"},
+  )
+
+  (request,) = captured_requests
+  assert (
+      b'name="file"; filename="upload"\r\n'
+      b"Content-Type: application/octet-stream\r\n\r\nhello\r\n"
+      in request.content
+  )
+
+
+@pytest.mark.asyncio
+async def test_call_sends_file_of_composed_multipart_body_as_file() -> None:
+  """A file is still a file part when the body schema only nests its property."""
+  _, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=OpenAPISchema(
+          allOf=[
+              OpenAPISchema(
+                  type="object",
+                  properties={
+                      "file": OpenAPISchema(type="string", format="binary")
+                  },
+              )
+          ]
+      ),
+      args={"body": {"file": "hello"}},
+  )
+
+  (request,) = captured_requests
+  assert b'name="file"; filename="upload"' in request.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "mime_type, body, expected_charset",
     [
         ("text/plain; charset=us-ascii", "über", "us-ascii"),
