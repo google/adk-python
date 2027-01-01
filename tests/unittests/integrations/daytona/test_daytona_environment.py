@@ -208,6 +208,7 @@ async def test_execute_rejects_negative_timeout(daytona_patch, sandbox):
   with pytest.raises(ValueError, match="non-negative"):
     await env.execute("true", timeout=-1)
 
+  sandbox.refresh_activity.assert_not_awaited()
   sandbox.process.exec.assert_not_awaited()
 
 
