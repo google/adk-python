@@ -1981,6 +1981,30 @@ def test_cli_eval_rejects_num_runs_less_than_one(tmp_path: Path) -> None:
   assert "Invalid value for '--num_runs'" in result.output
 
 
+def test_cli_eval_rejects_missing_config_file(tmp_path: Path) -> None:
+  agent_dir = tmp_path / "agent_config_file_validation"
+  agent_dir.mkdir()
+  (agent_dir / "__init__.py").touch()
+  eval_file = tmp_path / "dummy.evalset.json"
+  eval_file.touch()
+  missing_config = tmp_path / "missing_config.json"
+
+  runner = CliRunner()
+  result = runner.invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_dir),
+          str(eval_file),
+          "--config_file_path",
+          str(missing_config),
+      ],
+  )
+
+  assert result.exit_code != 0
+  assert "Invalid value for '--config_file_path'" in result.output
+
+
 # cli web & api_server (uvicorn patched)
 @pytest.fixture()
 def _patch_uvicorn(monkeypatch: pytest.MonkeyPatch) -> _Recorder:

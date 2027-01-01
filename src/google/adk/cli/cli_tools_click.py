@@ -1369,7 +1369,13 @@ def _resolve_eval_config_file_path(
     ),
 )
 @click.argument("eval_set_file_path_or_id", nargs=-1)
-@click.option("--config_file_path", help="Optional. The path to config file.")
+@click.option(
+    "--config_file_path",
+    type=click.Path(
+        exists=True, dir_okay=False, file_okay=True, resolve_path=True
+    ),
+    help="Optional. The path to config file.",
+)
 @click.option(
     "--num_runs",
     type=click.IntRange(min=1),
