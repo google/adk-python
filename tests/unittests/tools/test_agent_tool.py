@@ -1750,12 +1750,34 @@ def _a2a_data_part(data: str, thought: bool | None = None) -> types.Part:
         # Bookkeeping of an ADK Go peer, and a file that only looks tagged.
         ('{}', ''),
         ('{"thoughtSignature": "c2ln"}', ''),
+        ('{"thought": true, "partMetadata": {"k": "v"}}', ''),
+        ('{"toolCall": {"id": "1"}}', ''),
+        ('{"toolResponse": {"id": "1"}}', ''),
+        ('{"thought": true, "toolCall": {"id": "1"}}', ''),
         ('not json', ''),
     ],
 )
 async def test_run_async_returns_a2a_data_without_text(data, expected):
   """A remote agent's JSON is the result, unless there is no answer in it."""
   assert await _run_agent_tool_with_parts([_a2a_data_part(data)]) == expected
+
+
+@mark.asyncio
+@mark.parametrize(
+    'data',
+    [
+        '{"thought": true, "answer": 1}',
+        '{"thought": false}',
+        '{"thought": 1}',
+        '{"thoughtSignature": null}',
+        '{"partMetadata": []}',
+        '{"toolCall": "555-0100"}',
+        '{"toolResponse": true}',
+    ],
+)
+async def test_run_async_returns_a2a_data_with_names_of_part_fields(data):
+  """An answer can use the names of a part's fields for its own values."""
+  assert await _run_agent_tool_with_parts([_a2a_data_part(data)]) == data
 
 
 @mark.asyncio

@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2027 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -42,6 +42,21 @@ def _is_whole_data_part_stored() -> bool:
   return not _compat.IS_A2A_V1
 
 
+def _is_internal_field(name: str, value: Any) -> bool:
+  """Whether a field of a data part is one that carries no answer in a `Part`.
+
+  A value that a part cannot have there belongs to the answer of an agent that
+  uses the same name.
+  """
+  if name == 'thought':
+    return value is True
+  if name == 'thoughtSignature':
+    return isinstance(value, str)
+  return name in ('partMetadata', 'toolCall', 'toolResponse') and isinstance(
+      value, dict
+  )
+
+
 def get_a2a_data(part: types.Part) -> Any:
   """Returns the value of an A2A data part, or None if `part` has no such value.
 
@@ -68,5 +83,9 @@ def get_a2a_data(part: types.Part) -> Any:
       and isinstance(value.get('data'), dict)
   ):
     value = value['data']
-  # ADK Go sends a lone thought signature as data, and `{}` to clear a draft.
-  return None if value.keys() <= {'thoughtSignature'} else value
+  # ADK Go sends a part that it has no other form for as data, such as a thought
+  # without text or a tool that the model ran on its own side, and `{}` to clear
+  # a streamed draft.
+  if all(_is_internal_field(name, field) for name, field in value.items()):
+    return None
+  return value
