@@ -22,6 +22,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -593,6 +594,76 @@ def test_cli_run_service_uris(
   assert coro_locals.get("artifact_service_uri") == expected_artifact_uri
   assert coro_locals.get("memory_service_uri") == expected_memory_uri
   assert coro_locals["agent_folder_name"] == "agent"
+
+
+@pytest.mark.parametrize("mode", ["once", "replay", "replay_prompt"])
+def test_cli_run_jsonl_stdout_is_event_stream(tmp_path: Path, mode: str):
+  """One-shot and replay stdout contain only JSON events."""
+  agent_dir = tmp_path / "greeter"
+  agent_dir.mkdir()
+  (agent_dir / "__init__.py").write_text("from . import agent\n")
+  (agent_dir / "agent.py").write_text(
+      """from google.adk.agents import BaseAgent
+from google.adk.events import Event
+from google.genai import types
+
+class Greeter(BaseAgent):
+  async def _run_async_impl(self, ctx):
+    text = ctx.user_content.parts[0].text
+    yield Event(author=self.name, invocation_id=ctx.invocation_id,
+                content=types.Content(role='model', parts=[types.Part(text=f'答: {text} 👋')]))
+
+root_agent = Greeter(name='greeter')
+""",
+      encoding="utf-8",
+  )
+  replay_file = tmp_path / "replay.json"
+  replay_file.write_text(json.dumps({"queries": ["一", "二"], "state": {}}))
+  command = [
+      sys.executable,
+      "-m",
+      "google.adk.cli",
+      "run",
+      "--in_memory",
+      "--jsonl",
+  ]
+  if mode != "once":
+    command += [
+        "--replay",
+        str(replay_file),
+        "--save_session",
+        "--reload_agents",
+    ]
+    if mode == "replay":
+      command += ["--session_id", "saved"]
+    command += [str(agent_dir)]
+  else:
+    command += [str(agent_dir), "你好"]
+
+  result = subprocess.run(
+      command,
+      input="saved\n",
+      capture_output=True,
+      text=True,
+      encoding="utf-8",
+      check=True,
+  )
+
+  events = [
+      json.loads(line) for line in result.stdout.splitlines() if line.strip()
+  ]
+  assert events
+  assert len({event["session_id"] for event in events}) == 1
+  assert [event["content"]["parts"][0]["text"] for event in events] == (
+      ["答: 一 👋", "答: 二 👋"] if mode != "once" else ["答: 你好 👋"]
+  )
+  assert "Log setup complete:" in result.stderr
+  assert "To access latest log:" in result.stderr
+  if mode != "once":
+    assert "Auto-reload enabled" in result.stderr
+    assert "Session saved to" in result.stderr
+  if mode == "replay_prompt":
+    assert "Session ID to save:" in result.stderr
 
 
 def test_cli_run_basic_with_query(

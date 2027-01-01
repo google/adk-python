@@ -1142,7 +1142,7 @@ def cli_run(
     adk run path/to/my_agent
     adk run path/to/my_agent "hello"
   """
-  logs.log_to_tmp_folder(level=getattr(logging, log_level.upper()))
+  logs.log_to_tmp_folder(level=getattr(logging, log_level.upper()), err=jsonl)
 
   agent_parent_folder = os.path.dirname(agent)
   agent_folder_name = os.path.basename(agent)
