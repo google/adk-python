@@ -49,6 +49,7 @@ from google.adk.evaluation.metric_evaluator_registry import DEFAULT_METRIC_EVALU
 from google.adk.evaluation.simulation.user_simulator_provider import UserSimulatorProvider
 from google.adk.evaluation.trajectory_evaluator import TrajectoryEvaluator
 from google.adk.events.event import Event
+from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.workflow import Workflow
 from google.genai import types as genai_types
 import pandas as pd
@@ -2376,6 +2377,64 @@ async def test_agent_evaluator_sse_forwarding_and_live_rejection(mocker):
         mocker, live_model_config=LiveModelConfig(), enable_sse_streaming=True
     )
   service.perform_inference.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_run_eval_set_returns_failing_results_without_raising():
+  """A score below the threshold is returned to the caller, not asserted on."""
+  eval_set = EvalSet(
+      eval_set_id="test_eval_set",
+      eval_cases=[
+          EvalCase(
+              eval_id="case1",
+              conversation=[
+                  Invocation(
+                      user_content=_content("hi"),
+                      final_response=_content("something else"),
+                  )
+              ],
+          )
+      ],
+  )
+
+  results = await AgentEvaluator.run_eval_set(
+      agent_module=_UserMessageCountingAgent(name="counter"),
+      eval_set=eval_set,
+      eval_config=EvalConfig(criteria={"response_match_score": 1.0}),
+      num_runs=2,
+  )
+
+  assert list(results) == ["case1"]
+  assert [result.final_eval_status for result in results["case1"]] == [
+      EvalStatus.FAILED,
+      EvalStatus.FAILED,
+  ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["run_eval_set", "evaluate_eval_set"])
+async def test_session_service_passed_in_reaches_local_eval_service(
+    mocker, method_name
+):
+  """Both public methods use the caller's session service."""
+  session_service = InMemorySessionService()
+  mock_local_eval_service_cls = mocker.patch(
+      "google.adk.evaluation.local_eval_service.LocalEvalService"
+  )
+  instance = mock_local_eval_service_cls.return_value
+  instance.perform_inference = _empty_async_gen
+  instance.evaluate = _empty_async_gen
+
+  await getattr(AgentEvaluator, method_name)(
+      agent_module=BaseAgent(name="root_agent"),
+      eval_set=_make_eval_set(),
+      eval_config=EvalConfig(),
+      num_runs=1,
+      session_service=session_service,
+  )
+
+  service_kwargs = mock_local_eval_service_cls.call_args.kwargs
+  assert service_kwargs["session_service"] is session_service
 
 
 if __name__ == "__main__":
