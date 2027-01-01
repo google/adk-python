@@ -77,7 +77,9 @@ from google.api_core.exceptions import GoogleAPICallError
 from google.api_core.exceptions import InvalidArgument
 from google.genai import types
 from opentelemetry import baggage
+from opentelemetry import metrics
 from opentelemetry import trace
+from opentelemetry.metrics._internal import _ProxyMeterProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import BaseModel
@@ -92,6 +94,14 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
 logger = logging.getLogger("google_adk." + __name__)
+
+
+class _CustomMeterProvider(metrics.MeterProvider):
+
+  def get_meter(self, name, version=None, schema_url=None, attributes=None):
+    del attributes
+    return metrics.NoOpMeter(name, version, schema_url)
+
 
 # An app told it binds 127.0.0.1 rejects requests addressed to any other host,
 # so its client cannot use TestClient's default "http://testserver".
@@ -6433,6 +6443,56 @@ def test_setup_gcp_telemetry_requests_cloud_platform_scope(monkeypatch):
   _setup_gcp_telemetry(OTelHooks())
 
   auth_default.assert_called_once_with(scopes=[_CLOUD_PLATFORM_SCOPE])
+
+
+@pytest.mark.parametrize(
+    "meter_provider, should_enable_cloud_metrics",
+    [
+        (_CustomMeterProvider(), False),
+        (metrics.NoOpMeterProvider(), False),
+        (_ProxyMeterProvider(), True),
+    ],
+    ids=["custom", "noop", "proxy"],
+)
+def test_setup_gcp_telemetry_only_enables_metrics_for_proxy_provider(
+    meter_provider,
+    should_enable_cloud_metrics: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Cloud metric readers are only requested for the OTel proxy provider."""
+  from google.adk.cli.api_server import _setup_gcp_telemetry
+  from google.adk.telemetry.setup import OTelHooks
+
+  monkeypatch.setattr(metrics, "get_meter_provider", lambda: meter_provider)
+  monkeypatch.setattr(
+      "google.auth.default", lambda **kwargs: ("creds", "project-id")
+  )
+  monkeypatch.setattr(
+      "google.adk.telemetry.google_cloud.get_gcp_resource",
+      lambda project_id: MagicMock(),
+  )
+  cloud_metric_flags = []
+
+  def get_gcp_exporters(**kwargs):
+    cloud_metric_flags.append(kwargs["enable_cloud_metrics"])
+    return OTelHooks()
+
+  monkeypatch.setattr(
+      "google.adk.telemetry.google_cloud.get_gcp_exporters",
+      get_gcp_exporters,
+  )
+  monkeypatch.setattr(
+      "google.adk.cli.api_server.maybe_set_otel_providers",
+      lambda **kwargs: None,
+  )
+  monkeypatch.setattr(
+      "google.adk.cli.api_server._setup_instrumentation_lib_if_installed",
+      lambda: None,
+  )
+
+  _setup_gcp_telemetry(OTelHooks())
+
+  assert cloud_metric_flags == [should_enable_cloud_metrics]
 
 
 def test_setup_gcp_telemetry_exports_each_span_once_for_owned_provider(

@@ -61,9 +61,9 @@ from opentelemetry import _logs
 from opentelemetry import metrics
 from opentelemetry import trace
 from opentelemetry._logs._internal import ProxyLoggerProvider
+from opentelemetry.metrics._internal import _ProxyMeterProvider
 from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
 import opentelemetry.sdk.environment_variables as otel_env
-from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.trace import export as export_lib
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace import TracerProvider
@@ -1121,8 +1121,8 @@ def _setup_gcp_telemetry(internal_processors: OTelHooks) -> None:
               enable_cloud_tracing=isinstance(
                   trace.get_tracer_provider(), trace.ProxyTracerProvider
               ),
-              enable_cloud_metrics=not isinstance(
-                  metrics.get_meter_provider(), MeterProvider
+              enable_cloud_metrics=isinstance(
+                  metrics.get_meter_provider(), _ProxyMeterProvider
               ),
               enable_cloud_logging=isinstance(
                   _logs.get_logger_provider(), ProxyLoggerProvider

@@ -23,6 +23,7 @@ from opentelemetry import _logs
 from opentelemetry import metrics
 from opentelemetry import trace
 from opentelemetry._logs._internal import ProxyLoggerProvider
+from opentelemetry.metrics._internal import _ProxyMeterProvider
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs import LogRecordProcessor
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
@@ -89,8 +90,8 @@ def maybe_set_otel_providers(
       enable_traces=isinstance(
           trace.get_tracer_provider(), trace.ProxyTracerProvider
       ),
-      enable_metrics=not isinstance(
-          metrics.get_meter_provider(), MeterProvider
+      enable_metrics=isinstance(
+          metrics.get_meter_provider(), _ProxyMeterProvider
       ),
       enable_logs=isinstance(_logs.get_logger_provider(), ProxyLoggerProvider),
   )
