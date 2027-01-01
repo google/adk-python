@@ -139,10 +139,14 @@ class InMemoryArtifactService(BaseArtifactService, BaseModel):
       artifact_version.custom_metadata = copy.deepcopy(custom_metadata)
 
     if artifact.inline_data is not None:
+      if artifact.inline_data.data is None:
+        raise InputValidationError("Artifact inline_data must contain data.")
       artifact_version.mime_type = artifact.inline_data.mime_type
     elif artifact.text is not None:
       artifact_version.mime_type = "text/plain"
     elif (file_data := artifact.file_data) is not None:
+      if not file_data.file_uri:
+        raise InputValidationError("Artifact file_data must have a file_uri.")
       if artifact_util.is_artifact_ref(artifact):
         parsed_uri = artifact_util.parse_artifact_uri(
             cast(str, file_data.file_uri)
