@@ -113,6 +113,60 @@ def _to_param_string(value: object) -> str:
   return str(value)
 
 
+def _may_be_file(schema: object) -> bool:
+  """Returns whether a multipart property can hold a file, not only text.
+
+  Nested schemas are checked before the type, because an array of files names
+  its file format only in `items`. A schema without a type counts as a file,
+  because OpenAPI 3.1 describes raw binary content that way.
+  """
+  if not isinstance(schema, Schema):
+    return True
+  if (
+      schema.format in ("binary", "byte", "base64")
+      or schema.contentEncoding
+      or schema.contentMediaType
+  ):
+    return True
+  nested = [
+      *(schema.anyOf or []),
+      *(schema.oneOf or []),
+      *(schema.allOf or []),
+  ]
+  if schema.items is not None:
+    nested.append(schema.items)
+  if nested:
+    return any(_may_be_file(item) for item in nested)
+  return not schema.type
+
+
+def _to_multipart_fields(body: object, schema: Schema) -> object:
+  """Marks the text values of a multipart body as form fields for httpx.
+
+  httpx sends a bare string in `files` as a file named "upload". A tuple whose
+  filename is None is sent as a form field. Every other value is returned as it
+  is.
+
+  Args:
+    body: The request body built from the tool call arguments.
+    schema: The schema of the request body.
+
+  Returns:
+    The value to pass to httpx as `files`.
+  """
+  if not isinstance(body, dict):
+    return body
+  properties = schema.properties or {}
+  return {
+      name: (
+          (None, value)
+          if isinstance(value, str) and not _may_be_file(properties.get(name))
+          else value
+      )
+      for name, value in body.items()
+  }
+
+
 HttpxClientFactory = Callable[[], httpx.AsyncClient]
 """Type alias for a zero-argument factory returning an ``httpx.AsyncClient``.
 
@@ -623,7 +677,7 @@ class RestApiTool(BaseTool):
         elif base_mime_type == "application/x-www-form-urlencoded":
           body_kwargs["data"] = body_data
         elif base_mime_type == "multipart/form-data":
-          body_kwargs["files"] = body_data
+          body_kwargs["files"] = _to_multipart_fields(body_data, schema)
         elif base_mime_type in ("application/octet-stream", "text/plain"):
           if isinstance(body_data, str):
             content_type = email.message.Message()
