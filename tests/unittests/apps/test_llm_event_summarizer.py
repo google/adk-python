@@ -475,6 +475,53 @@ class TestLlmEventSummarizer(unittest.IsolatedAsyncioTestCase):
         formatted_history, 'user: Read my mail\nmodel: Here is your mail.'
     )
 
+  def test_truncate_does_not_split_a_value_on_the_boundary(self):
+    limit = self.compactor._MAX_TOOL_CONTENT_CHARS
+    # The cut at `limit` would land inside the ID B0TEST0018.
+    text = 'x' * (limit - 4) + ' B0TEST0018 more'
+
+    truncated = self.compactor._truncate(text)
+
+    self.assertNotIn('B0TE', truncated)
+    self.assertTrue(truncated.startswith('x' * (limit - 4) + ' ... [truncated'))
+    self.assertIn(f'[truncated {len(text) - (limit - 3)} chars]', truncated)
+
+  def test_truncate_does_not_split_a_value_in_compact_json(self):
+    limit = self.compactor._MAX_TOOL_CONTENT_CHARS
+    # Compact JSON has no spaces; the cut at `limit` would land inside the ID.
+    head = '{"items":['
+    while len(head) < limit - 40:
+      head += '{"id":"A1"},'
+    filler = 'z' * (limit - 4 - len(head) - len('"f":"","id":"'))
+    text = head + '"f":"' + filler + '","id":"B0TEST0018"}]}'
+
+    truncated = self.compactor._truncate(text)
+
+    self.assertNotIn('B0TE', truncated)
+    self.assertTrue(truncated.startswith(text[: limit - 4] + '... [truncated'))
+    self.assertIn(f'[truncated {len(text) - (limit - 4)} chars]', truncated)
+
+  def test_truncate_does_not_split_a_value_listed_one_per_line(self):
+    limit = self.compactor._MAX_TOOL_CONTENT_CHARS
+    ids = [f'B0TEST{i:04d}' for i in range(300)]
+    # str() writes the newlines as the two characters backslash and n.
+    text = str({'result': 'p' * 5 + '\n'.join(ids)})
+    assert text[limit - 1].isalnum() and text[limit].isalnum()
+
+    head = self.compactor._truncate(text).split('... [truncated', 1)[0]
+
+    self.assertRegex(head, r'B0TEST\d{4}\Z')
+
+  def test_truncate_keeps_a_windows_path_whole(self):
+    limit = self.compactor._MAX_TOOL_CONTENT_CHARS
+    path = 'C:\\data\\B0TEST0001.json'
+    text = str({'result': 'x' * (limit - 30) + ' ' + path + ' more'})
+    assert text.index('C:') < limit < text.index('.json')
+
+    truncated = self.compactor._truncate(text)
+
+    self.assertNotIn('C:', truncated)
+
   def test_format_events_for_prompt_truncates_large_tool_response(self):
     limit = self.compactor._MAX_TOOL_CONTENT_CHARS
     large_value = 'x' * (limit + 500)
