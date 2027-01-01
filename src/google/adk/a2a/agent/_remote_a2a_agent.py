@@ -22,6 +22,7 @@ import http.cookiejar
 import ipaddress
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any
 from typing import AsyncGenerator
@@ -120,6 +121,7 @@ __all__ = [
 # Constants
 A2A_METADATA_PREFIX = "a2a:"
 DEFAULT_TIMEOUT = 600.0
+_CANCEL_TASK_TIMEOUT = 5.0
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _MTLS_GOOGLEAPIS_SUFFIX = ".mtls.googleapis.com"
@@ -766,6 +768,124 @@ def _build_auth_interceptors(
       CardRequestInterceptor(before_request=_before_card_request),
       RequestInterceptor(before_request=_before_request),
   )
+
+
+def _copy_call_context(context: Any) -> Any:
+  if context is None:
+    return None
+  copied = copy.copy(context)
+  if isinstance(getattr(copied, "service_parameters", None), Mapping):
+    copied.service_parameters = dict(copied.service_parameters)
+  if isinstance(getattr(copied, "state", None), Mapping):
+    state = dict(copied.state)
+    if isinstance(state.get("http_kwargs"), Mapping):
+      kw = dict(state["http_kwargs"])
+      if isinstance(kw.get("headers"), Mapping):
+        kw["headers"] = dict(kw["headers"])
+      state["http_kwargs"] = kw
+    copied.state = state
+  return copied
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+  if not task.cancelled():
+    task.exception()
+
+
+def _abort_event_candidates(ctx: Any, st: Any) -> tuple[Any, ...]:
+  st_sig = getattr(st, "signal", None)
+  if isinstance(st_sig, asyncio.Event):
+    return (st_sig, getattr(st, "timeout_signal", None))
+  return (
+      getattr(ctx, "_abort_signal", None),
+      st_sig,
+      getattr(st, "timeout_signal", None),
+  )
+
+
+def _is_context_aborted(ctx: Any) -> bool:
+  st = getattr(ctx, "_abort_state", None)
+  if (
+      getattr(st, "aborted", None) is True
+      or getattr(ctx, "is_aborted", None) is True
+  ):
+    return True
+  return any(
+      isinstance(ev, asyncio.Event) and ev.is_set()
+      for ev in _abort_event_candidates(ctx, st)
+  )
+
+
+def _same_loop_abort_events(
+    ctx: Any, loop: asyncio.AbstractEventLoop
+) -> list[asyncio.Event]:
+  st = getattr(ctx, "_abort_state", None)
+  bound = getattr(st, "loop", None)
+  if isinstance(bound, asyncio.AbstractEventLoop) and bound is not loop:
+    return []
+  events: list[asyncio.Event] = []
+  for ev in _abort_event_candidates(ctx, st):
+    if not isinstance(ev, asyncio.Event) or any(ev is x for x in events):
+      continue
+    ev_loop = getattr(ev, "_loop", None)
+    if isinstance(ev_loop, asyncio.AbstractEventLoop) and ev_loop is not loop:
+      continue
+    events.append(ev)
+  return events
+
+
+class _ClientTaskCancelTracker:
+  """Lexical-local wire-level tracker for one A2A send_message stream."""
+
+  def __init__(self, initial_task_id: Any = None) -> None:
+    self.task_id: str | None = (
+        initial_task_id
+        if isinstance(initial_task_id, str) and initial_task_id
+        else None
+    )
+    self.latest_state: Any = None
+    self.armed = False
+    self.completed_normally = False
+    self.aborted_cooperatively = False
+
+  def observe_raw(self, raw_item: Any) -> None:
+    try:
+      kind, payload = _compat.stream_item_kind(raw_item)
+    except (AttributeError, TypeError, ValueError):
+      return
+    tid = getattr(payload, "id" if kind == "task" else "task_id", None)
+    if not tid and isinstance(raw_item, tuple) and raw_item:
+      tid = getattr(raw_item[0], "id", None)
+    if isinstance(tid, str) and tid:
+      self.task_id = tid
+    status = None
+    if kind in ("task", "status_update"):
+      if hasattr(payload, "DESCRIPTOR") and callable(
+          getattr(payload, "HasField", None)
+      ):
+        status = payload.status if payload.HasField("status") else None
+      else:
+        status = getattr(payload, "status", None)
+    elif (
+        kind == "artifact_update"
+        and self.latest_state is None
+        and isinstance(raw_item, tuple)
+        and raw_item
+    ):
+      status = getattr(raw_item[0], "status", None)
+    state = getattr(status, "state", None) if status is not None else None
+    if state is not None:
+      self.latest_state = state
+
+  def should_cancel(self, ctx: Any, *, explicit_abort: bool) -> bool:
+    if not self.armed or not self.task_id or self.completed_normally:
+      return False
+    st = self.latest_state
+    if st is None or st in _UNFINISHED_TASK_STATES:
+      return True
+    if st in (_compat.TS_INPUT_REQUIRED, _compat.TS_AUTH_REQUIRED):
+      return explicit_abort or _is_context_aborted(ctx)
+    return False
 
 
 class _Clients:
@@ -2193,6 +2313,141 @@ class RemoteA2aAgent(BaseAgent):
           error_message=f"Failed to process A2A response: {e}",
       )
 
+  async def _cancel_remote_task(
+      self,
+      a2a_client: A2AClient,
+      task_id: str,
+      metadata: dict[str, Any] | None,
+      call_context: Any,
+  ) -> None:
+    t = self._timeout
+    budget = _CANCEL_TASK_TIMEOUT
+    if isinstance(t, (int, float)) and not isinstance(t, bool):
+      if math.isfinite(t) and t > 0:
+        budget = min(float(t), _CANCEL_TASK_TIMEOUT)
+
+    async def _run_cancel() -> None:
+      try:
+        async with asyncio.timeout(budget):
+          await _compat.cancel_task(
+              a2a_client,
+              task_id=task_id,
+              request_metadata=metadata,
+              context=call_context,
+          )
+      except Exception as exc:  # pylint: disable=broad-except
+        detail: Any = (
+            f"timed out after {budget:.1f}s"
+            if isinstance(exc, TimeoutError)
+            else exc
+        )
+        logger.warning(
+            "Failed to cancel remote A2A task %s for %s: %s",
+            task_id,
+            self.name,
+            detail,
+        )
+
+    rpc_task = asyncio.create_task(_run_cancel())
+    rpc_task.add_done_callback(_consume_task_exception)
+    await asyncio.shield(rpc_task)
+
+  async def _stream_a2a_responses(
+      self,
+      a2a_client: A2AClient,
+      a2a_request: A2AMessage,
+      parameters: ParametersConfig,
+      ctx: InvocationContext,
+      tracker: _ClientTaskCancelTracker,
+  ) -> AsyncGenerator[Any, None]:
+    if _is_context_aborted(ctx):
+      tracker.aborted_cooperatively = True
+      return
+    cancel_ctx = _copy_call_context(parameters.client_call_context)
+    cancel_meta = (
+        dict(parameters.request_metadata)
+        if parameters.request_metadata
+        else None
+    )
+    abort_events = _same_loop_abort_events(ctx, asyncio.get_running_loop())
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+    pull_next = asyncio.Event()
+
+    async def _drive() -> None:
+      try:
+        tracker.armed = True
+        async with Aclosing(
+            _compat.send_message(
+                a2a_client,
+                request=a2a_request,
+                request_metadata=parameters.request_metadata,
+                context=parameters.client_call_context,
+            )
+        ) as agen:
+          async for raw_item in agen:
+            tracker.observe_raw(raw_item)
+            pull_next.clear()
+            queue.put_nowait(("item", raw_item))
+            await pull_next.wait()
+        queue.put_nowait(("eof", None))
+      except Exception as exc:  # pylint: disable=broad-except
+        queue.put_nowait(("error", exc))
+
+    drive_task = asyncio.create_task(_drive())
+    drive_task.add_done_callback(_consume_task_exception)
+    unwound = False
+    try:
+      while True:
+        if not abort_events:
+          kind, payload = await queue.get()
+        else:
+          get_t = asyncio.create_task(queue.get())
+          waiters = [asyncio.create_task(ev.wait()) for ev in abort_events]
+          try:
+            done, _ = await asyncio.wait(
+                {get_t, *waiters}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if _is_context_aborted(ctx) or any(w in done for w in waiters):
+              tracker.aborted_cooperatively = True
+              break
+            kind, payload = get_t.result()
+          finally:
+            for task in (get_t, *waiters):
+              if not task.done():
+                task.cancel()
+            await asyncio.gather(get_t, *waiters, return_exceptions=True)
+        if _is_context_aborted(ctx):
+          tracker.aborted_cooperatively = True
+          break
+        if kind == "eof":
+          tracker.completed_normally = True
+          break
+        if kind == "error":
+          raise payload
+        yield payload
+        if _is_context_aborted(ctx):
+          tracker.aborted_cooperatively = True
+          break
+        pull_next.set()
+    except (asyncio.CancelledError, GeneratorExit):
+      unwound = True
+      raise
+    finally:
+      try:
+        if not drive_task.done():
+          drive_task.cancel()
+        await asyncio.gather(drive_task, return_exceptions=True)
+      finally:
+        explicit = tracker.aborted_cooperatively or _is_context_aborted(ctx)
+        should_attempt = unwound or tracker.aborted_cooperatively
+        if should_attempt and tracker.should_cancel(
+            ctx, explicit_abort=explicit
+        ):
+          assert tracker.task_id is not None
+          await self._cancel_remote_task(
+              a2a_client, tracker.task_id, cancel_meta, cancel_ctx
+          )
+
   async def _run_async_impl(
       self, ctx: InvocationContext
   ) -> AsyncGenerator[Event, None]:
@@ -2302,14 +2557,14 @@ class RemoteA2aAgent(BaseAgent):
         # A single stateful normalizer per stream so incremental
         # status/artifact updates are aggregated into a running task (matching the
         # 0.3.x client behavior).
+        cancel_tracker = _ClientTaskCancelTracker(
+            getattr(a2a_request, "task_id", None)
+        )
         normalize_stream_item = _compat.make_stream_normalizer()
         last_task = None
         async with Aclosing(
-            _compat.send_message(
-                a2a_client,
-                request=a2a_request,
-                request_metadata=parameters.request_metadata,
-                context=parameters.client_call_context,
+            self._stream_a2a_responses(
+                a2a_client, a2a_request, parameters, ctx, cancel_tracker
             )
         ) as agen:
           async for raw_a2a_response in agen:
@@ -2398,6 +2653,7 @@ class RemoteA2aAgent(BaseAgent):
                   )
               # Yield the semantic output event so the parent runner can capture
               # the final task output and record the tool response in history.
+              cancel_tracker.completed_normally = True
               yield event
               # Mark the agent as finished so parent coordinator regains control.
               # Returning early terminates the stream reader, ignoring any legacy
@@ -2437,6 +2693,9 @@ class RemoteA2aAgent(BaseAgent):
                 yield failure_event
                 should_release_task_control = True
                 return
+
+        if cancel_tracker.aborted_cooperatively:
+          return
 
         if (
             last_task

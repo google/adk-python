@@ -30,6 +30,7 @@ import dataclasses
 from datetime import datetime
 from datetime import timezone
 import importlib
+import inspect
 import json
 import logging
 from typing import Any
@@ -866,6 +867,34 @@ async def send_message(
     ) as agen:
       async for item in agen:
         yield item
+
+
+async def cancel_task(
+    client: Any,
+    *,
+    task_id: str,
+    request_metadata: dict[str, Any] | None = None,
+    context: Any = None,
+) -> Task | None:
+  """Version-agnostic cancel_task invocation across a2a-sdk 0.3.x and 1.x."""
+  cancel_fn = getattr(client, "cancel_task", None)
+  if not callable(cancel_fn):
+    return None
+  if IS_A2A_V1:
+    from a2a.types import CancelTaskRequest
+
+    request: Any = CancelTaskRequest(id=task_id)
+  else:
+    from a2a.types import TaskIdParams  # type: ignore[attr-defined]
+
+    request = _as_factory(TaskIdParams)(id=task_id)
+  if request_metadata:
+    set_struct_metadata(request, request_metadata)
+  result = cancel_fn(request, context=context)
+  if not inspect.isawaitable(result):
+    return None
+  canceled = await result
+  return cast(Task, canceled) if canceled is not None else None
 
 
 # -----------------------------------------------------------------------------

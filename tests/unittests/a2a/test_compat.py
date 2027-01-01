@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import base64
 import json
+from unittest.mock import MagicMock
 
 from a2a.client.client import ClientConfig
 from a2a.client.client_factory import ClientFactory
@@ -36,6 +37,7 @@ from a2a.types import AgentProvider
 from a2a.types import AgentSkill
 from a2a.types import Artifact
 from a2a.types import TaskArtifactUpdateEvent
+import a2a.types as a2a_types
 from google.adk.a2a import _compat
 from google.protobuf import descriptor_pb2
 from google.protobuf import proto_builder
@@ -499,6 +501,108 @@ async def test_send_message_without_metadata_skips_the_kwarg(request_metadata):
   ]
 
   assert items == [(message, context)]
+
+
+# -----------------------------------------------------------------------------
+# cancel_task
+# -----------------------------------------------------------------------------
+class _FakeCancelTaskRequest:
+  """Duck-typed stand-in for 1.x ``CancelTaskRequest`` proto."""
+
+  def __init__(self, *, id: str):
+    self.id = id
+    self.metadata = Struct()
+
+
+class _FakeTaskIdParams:
+  """Duck-typed stand-in for 0.3.x ``TaskIdParams`` model."""
+
+  def __init__(self, *, id: str, metadata=None):
+    self.id = id
+    self.metadata = metadata
+
+
+class _RecordingCancelClient:
+
+  def __init__(self, response=None):
+    self.calls = []
+    self._response = response
+
+  async def cancel_task(self, request, *, context=None):
+    self.calls.append((request, context))
+    return self._response
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_v1_builds_cancel_request_with_struct_metadata(
+    monkeypatch,
+):
+  expected = _task()
+  if not _compat.IS_A2A_V1:
+    monkeypatch.setattr(
+        a2a_types, 'CancelTaskRequest', _FakeCancelTaskRequest, raising=False
+    )
+  monkeypatch.setattr(_compat, 'IS_A2A_V1', True)
+  monkeypatch.setattr(_compat, 'Struct', Struct, raising=False)
+  client = _RecordingCancelClient(response=expected)
+  ctx = object()
+
+  result = await _compat.cancel_task(
+      client,
+      task_id='task-v1',
+      request_metadata={'trace': 'abc'},
+      context=ctx,
+  )
+
+  assert result is expected
+  assert len(client.calls) == 1
+  req, seen_ctx = client.calls[0]
+  assert req.id == 'task-v1'
+  assert seen_ctx is ctx
+  assert dict(req.metadata) == {'trace': 'abc'}
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_v03_builds_task_id_params_with_dict_metadata(
+    monkeypatch,
+):
+  expected = _task()
+  if _compat.IS_A2A_V1:
+    monkeypatch.setattr(
+        a2a_types, 'TaskIdParams', _FakeTaskIdParams, raising=False
+    )
+  monkeypatch.setattr(_compat, 'IS_A2A_V1', False)
+  client = _RecordingCancelClient(response=expected)
+  ctx = object()
+
+  result = await _compat.cancel_task(
+      client,
+      task_id='task-v03',
+      request_metadata={'tenant': 't1'},
+      context=ctx,
+  )
+
+  assert result is expected
+  assert len(client.calls) == 1
+  params, seen_ctx = client.calls[0]
+  assert params.id == 'task-v03'
+  assert seen_ctx is ctx
+  assert params.metadata == {'tenant': 't1'}
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_minimal_and_sync_magicmock_clients_are_noops():
+  assert await _compat.cancel_task(object(), task_id='task-1') is None
+  sync_mock = MagicMock()
+  assert await _compat.cancel_task(sync_mock, task_id='task-1') is None
+  sync_mock.cancel_task.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cancel_task_async_none_response_returns_none():
+  client = _RecordingCancelClient(response=None)
+  assert await _compat.cancel_task(client, task_id='task-none') is None
+  assert len(client.calls) == 1
 
 
 # -----------------------------------------------------------------------------
