@@ -682,6 +682,32 @@ async def test_load_artifacts_maps_docx_run_elements(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('run_element', 'expected_text'),
+    [
+        ('<w:tab/>', 'A\n\t\nB'),
+        ('<w:br/>', 'A\n\n\nB'),
+        ('<w:noBreakHyphen/>', 'A\n-\nB'),
+        ('<w:br w:type="page"/>', 'A\nB'),
+    ],
+    ids=['tab', 'line-break', 'non-breaking-hyphen', 'page-break'],
+)
+async def test_load_artifacts_maps_docx_run_only_paragraphs(
+    run_element: str, expected_text: str
+) -> None:
+  """A run that produces text is kept even without a text element."""
+  text = await _load_docx_document_xml(
+      '<w:document'
+      ' xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+      '<w:body><w:p><w:r><w:t>A</w:t></w:r></w:p>'
+      f'<w:p><w:r>{run_element}</w:r></w:p>'
+      '<w:p><w:r><w:t>B</w:t></w:r></w:p></w:body></w:document>'
+  )
+
+  assert text == expected_text
+
+
+@pytest.mark.asyncio
 async def test_load_artifacts_skips_breaks_in_docx_tracked_deletions():
   """Tabs and breaks in deleted or moved runs are skipped, like their text."""
   # The self-closing <w:del/> marks a deleted paragraph mark and must not be

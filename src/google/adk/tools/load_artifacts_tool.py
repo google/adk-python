@@ -233,7 +233,7 @@ def _try_extract_docx_text(data: bytes) -> str | None:
             ):
               continue
             pieces.append(run_elements[name])
-        if has_text:
+        if has_text or pieces:
           paragraphs.append(
               _XML_REFERENCE_PATTERN.sub(_decode_xml_reference, ''.join(pieces))
           )
