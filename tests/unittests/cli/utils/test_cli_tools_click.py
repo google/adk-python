@@ -62,6 +62,51 @@ class DummyAgent(BaseAgent):
 root_agent = DummyAgent(name="dummy_agent")
 
 
+@pytest.mark.unmute_click
+def test_run_replay_timeout_cancels_turn_and_stops_next_query(tmp_path):
+  """A slow replay turn exits with an error before the next query runs."""
+  agent_dir = tmp_path / "offline_agent"
+  agent_dir.mkdir()
+  (agent_dir / "__init__.py").write_text("""
+import asyncio
+from google.adk.agents import BaseAgent
+from google.adk.events import Event
+from google.genai import types
+
+class OfflineAgent(BaseAgent):
+  async def _run_async_impl(self, ctx):
+    print('START ' + ctx.user_content.parts[0].text, flush=True)
+    try:
+      await asyncio.sleep(2)
+    finally:
+      print('CANCELLED', flush=True)
+    yield Event(author=self.name, content=types.Content(parts=[types.Part(text='done')]))
+
+root_agent = OfflineAgent(name='offline')
+""")
+  replay = tmp_path / "replay.json"
+  replay.write_text(json.dumps({"state": {}, "queries": ["slow", "next"]}))
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "run",
+          str(agent_dir),
+          "--in_memory",
+          "--replay",
+          str(replay),
+          "--timeout",
+          "1s",
+      ],
+  )
+
+  assert result.exit_code == 1
+  assert "Error: Command timed out after 1s" in result.output
+  assert "START slow" in result.output
+  assert "CANCELLED" in result.output
+  assert "START next" not in result.output
+
+
 @pytest.fixture
 def mock_load_eval_set_from_file():
   with mock.patch(
