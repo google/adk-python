@@ -413,3 +413,38 @@ async def test_callback_escalation_stops_loop(
   ]
   expected = [('worker', True, False), ('worker', False, True)]
   assert shapes == (expected[::-1] if phase == 'before' else expected)
+
+
+@pytest.mark.asyncio
+async def test_run_async_stops_when_sub_agent_sets_end_invocation(request):
+  """Stops remaining sub-agents and iterations when a sub-agent sets end_invocation."""
+
+  class _StopAgent(BaseAgent):
+
+    @override
+    async def _run_async_impl(
+        self, ctx: InvocationContext
+    ) -> AsyncGenerator[Event, None]:
+      ctx.end_invocation = True
+      yield Event(
+          invocation_id=ctx.invocation_id,
+          author=self.name,
+          content=types.Content(parts=[types.Part(text='stopped')]),
+      )
+
+  sub_agent_1 = _StopAgent(name='sub_agent_1')
+  sub_agent_2 = _TestingAgent(name='sub_agent_2')
+  loop_agent = LoopAgent(
+      name='loop_agent',
+      sub_agents=[sub_agent_1, sub_agent_2],
+      max_iterations=3,
+  )
+  parent_ctx = await _create_parent_invocation_context(
+      request.function.__name__, loop_agent
+  )
+
+  events = [e async for e in loop_agent.run_async(parent_ctx)]
+
+  assert len(events) == 1
+  assert events[0].author == 'sub_agent_1'
+  assert parent_ctx.end_invocation is True

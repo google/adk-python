@@ -104,7 +104,7 @@ class LoopAgent(BaseAgent):
     pause_invocation = False
     while (
         self.max_iterations is None or times_looped < self.max_iterations
-    ) and not (should_exit or pause_invocation):
+    ) and not (should_exit or pause_invocation or ctx.end_invocation):
       for i in range(start_index, len(self.sub_agents)):
         sub_agent = self.sub_agents[i]
 
@@ -128,10 +128,10 @@ class LoopAgent(BaseAgent):
             if ctx.should_pause_invocation(event):
               pause_invocation = True
 
-        if should_exit or pause_invocation:
+        if should_exit or pause_invocation or ctx.end_invocation:
           break  # break inner for loop
 
-      if not pause_invocation:
+      if not pause_invocation and not ctx.end_invocation:
         # Restart from the beginning of the loop.
         start_index = 0
         times_looped += 1

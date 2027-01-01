@@ -468,6 +468,9 @@ class BaseAgent(BaseNode, abc.ABC):
       except Exception as e:
         await self._handle_agent_error_callback(ctx, e)
         raise
+      finally:
+        if ctx.end_invocation:
+          parent_context.end_invocation = True
 
     # The scope is entered out here rather than inside `_run`, so that its
     # span is not opened and closed by whoever happens to drive the generator,
