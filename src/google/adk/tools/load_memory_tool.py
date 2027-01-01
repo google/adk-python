@@ -44,10 +44,26 @@ async def load_memory(
     query: The query to load the memory for.
 
   Returns:
-    A list of memory results.
+    A list of memory results containing only visible text parts.
   """
   search_memory_response = await tool_context.search_memory(query)
-  return LoadMemoryResponse(memories=search_memory_response.memories)
+  memories = []
+  for memory in search_memory_response.memories:
+    parts = [
+        types.Part(text=part.text)
+        for part in memory.content.parts or []
+        if part.text and not part.thought
+    ]
+    if not parts:
+      continue
+    memories.append(
+        memory.model_copy(
+            update={
+                'content': types.Content(role=memory.content.role, parts=parts)
+            }
+        )
+    )
+  return LoadMemoryResponse(memories=memories)
 
 
 class LoadMemoryTool(FunctionTool):

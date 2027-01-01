@@ -23,7 +23,10 @@ from google.adk.events.event import Event
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.memory import SqliteMemoryService
+from google.adk.memory.base_memory_service import SearchMemoryResponse
+from google.adk.memory.memory_entry import MemoryEntry
 from google.adk.models.llm_request import LlmRequest
+from google.adk.tools.load_memory_tool import load_memory
 from google.adk.tools.load_memory_tool import load_memory_tool
 from google.adk.tools.preload_memory_tool import PreloadMemoryTool
 from google.adk.tools.tool_context import ToolContext
@@ -101,6 +104,74 @@ async def test_runner_loads_only_visible_sqlite_memory(
   finally:
     await memory_service.close()
     await runner.runner.close()
+
+
+@pytest.mark.asyncio
+async def test_load_memory_returns_only_visible_text_parts():
+  """Images and thought parts are omitted while memory metadata is kept."""
+  mixed = MemoryEntry(
+      id='mixed',
+      author='user',
+      timestamp='2026-07-13T12:00:00Z',
+      custom_metadata={'source': 'chat'},
+      content=types.Content(
+          role='user',
+          parts=[
+              types.Part(text='Visible memory.'),
+              types.Part(text='Hidden reasoning.', thought=True),
+              types.Part(
+                  inline_data=types.Blob(
+                      data=b'image-bytes', mime_type='image/png'
+                  )
+              ),
+              types.Part(text='Second visible part.'),
+          ],
+      ),
+  )
+  image_only = MemoryEntry(
+      id='image-only',
+      content=types.UserContent(
+          types.Part(
+              inline_data=types.Blob(
+                  data=b'more-image-bytes', mime_type='image/png'
+              )
+          )
+      ),
+  )
+  thought_only = MemoryEntry(
+      id='thought-only',
+      content=types.ModelContent(
+          types.Part(text='Thought only.', thought=True)
+      ),
+  )
+  original = mixed.model_dump()
+  tool_context = mock.Mock(spec=ToolContext)
+  tool_context.search_memory = AsyncMock(
+      return_value=SearchMemoryResponse(
+          memories=[mixed, image_only, thought_only]
+      )
+  )
+
+  response = await load_memory('invoice', tool_context)
+
+  assert len(response.memories) == 1
+  result = response.memories[0]
+  assert result.id == 'mixed'
+  assert result.author == 'user'
+  assert result.timestamp == '2026-07-13T12:00:00Z'
+  assert result.custom_metadata == {'source': 'chat'}
+  assert result.content == types.Content(
+      role='user',
+      parts=[
+          types.Part(text='Visible memory.'),
+          types.Part(text='Second visible part.'),
+      ],
+  )
+  assert mixed.model_dump() == original
+  serialized = response.model_dump_json(exclude_none=True)
+  assert 'inline_data' not in serialized
+  assert 'Hidden reasoning.' not in serialized
+  assert 'Thought only.' not in serialized
 
 
 def test_get_declaration_with_json_schema_feature_disabled():
