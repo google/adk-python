@@ -1640,6 +1640,12 @@ def _extract_cache_creation_tokens(usage: Any) -> int | None:
         value = usage_dict.get(key)
         if isinstance(value, int):
           return value
+    details = usage_dict.get("prompt_tokens_details")
+    if isinstance(details, dict):
+      for key in ("cache_write_tokens", "cache_creation_tokens"):
+        value = details.get(key)
+        if isinstance(value, int):
+          return value
   except (TypeError, AttributeError) as e:
     logger.debug("Error extracting cache creation tokens: %s", e)
 

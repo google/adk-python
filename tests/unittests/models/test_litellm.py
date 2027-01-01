@@ -2838,6 +2838,25 @@ async def test_generate_content_async_with_usage_metadata(
   mock_acompletion.assert_called_once()
 
 
+@pytest.mark.parametrize("key", ["cache_write_tokens", "cache_creation_tokens"])
+def test_model_response_preserves_nested_cache_writes(key):
+  response = ModelResponse(
+      choices=[Choices(message={"role": "assistant", "content": "ok"})],
+      usage={
+          "prompt_tokens": 100,
+          "completion_tokens": 20,
+          "total_tokens": 120,
+          "prompt_tokens_details": {"cached_tokens": 60, key: 30},
+      },
+  )
+
+  result = _model_response_to_generate_content_response(response)
+
+  assert result.cache_creation_token_count == 30
+  assert result.usage_metadata.cached_content_token_count == 60
+  assert result.usage_metadata.total_token_count == 120
+
+
 @pytest.mark.asyncio
 async def test_generate_content_async_with_bedrock_cache_tokens(
     lite_llm_instance, mock_acompletion
