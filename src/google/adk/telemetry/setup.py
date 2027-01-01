@@ -22,6 +22,8 @@ import os
 from opentelemetry import _logs
 from opentelemetry import metrics
 from opentelemetry import trace
+from opentelemetry._logs._internal import ProxyLoggerProvider
+from opentelemetry.metrics._internal import _ProxyMeterProvider
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs import LogRecordProcessor
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
@@ -81,8 +83,18 @@ def maybe_set_otel_providers(
   hooks_to_setup = list(otel_hooks_to_setup or ())
   otel_resource = otel_resource or _get_otel_resource()
 
-  # Add generic OTel exporters based on OTel env variables.
-  hooks_to_setup.append(_get_otel_exporters())
+  # Add generic OTel exporters based on OTel env variables. Exporters are only
+  # constructed for provider types that are still using the OTel proxy; an
+  # application-owned provider keeps ownership of its exporters.
+  exporter_hooks = _get_otel_exporters(
+      enable_traces=isinstance(
+          trace.get_tracer_provider(), trace.ProxyTracerProvider
+      ),
+      enable_metrics=isinstance(
+          metrics.get_meter_provider(), _ProxyMeterProvider
+      ),
+      enable_logs=isinstance(_logs.get_logger_provider(), ProxyLoggerProvider),
+  )
 
   span_processors: list[SpanProcessor] = []
   metric_readers: list[MetricReader] = []
@@ -91,10 +103,11 @@ def maybe_set_otel_providers(
     span_processors.extend(otel_hooks.span_processors)
     metric_readers.extend(otel_hooks.metric_readers)
     log_record_processors.extend(otel_hooks.log_record_processors)
+  span_processors.extend(exporter_hooks.span_processors)
+  metric_readers.extend(exporter_hooks.metric_readers)
+  log_record_processors.extend(exporter_hooks.log_record_processors)
 
   # Try to set up OTel tracing.
-  # If the TracerProvider was already set outside of ADK, this would be a no-op
-  # and results in a warning. In such case we rely on user setup.
   if span_processors:
     new_tracer_provider = TracerProvider(resource=otel_resource)
     for span_processor in span_processors:
@@ -102,8 +115,6 @@ def maybe_set_otel_providers(
     trace.set_tracer_provider(new_tracer_provider)
 
   # Try to set up OTel metrics.
-  # If the MeterProvider was already set outside of ADK, this would be a no-op
-  # and results in a warning. In such case we rely on user setup.
   if metric_readers:
     metrics.set_meter_provider(
         MeterProvider(
@@ -115,8 +126,6 @@ def maybe_set_otel_providers(
     )
 
   # Try to set up OTel logging.
-  # If the LoggerProvider was already set outside of ADK, this would be a no-op
-  # and results in a warning. In such case we rely on user setup.
   if log_record_processors:
     new_logger_provider = LoggerProvider(resource=otel_resource)
     for log_record_processor in log_record_processors:
@@ -130,24 +139,32 @@ def _get_otel_resource() -> Resource:
   return OTELResourceDetector().detect()
 
 
-def _get_otel_exporters() -> OTelHooks:
+def _get_otel_exporters(
+    *,
+    enable_traces: bool = True,
+    enable_metrics: bool = True,
+    enable_logs: bool = True,
+) -> OTelHooks:
   span_processors = []
-  if os.getenv(otel_env.OTEL_EXPORTER_OTLP_ENDPOINT) or os.getenv(
-      otel_env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+  if enable_traces and (
+      os.getenv(otel_env.OTEL_EXPORTER_OTLP_ENDPOINT)
+      or os.getenv(otel_env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT)
   ):
     if (span_exporter := _get_otel_span_exporter()) is not None:
       span_processors.append(span_exporter)
 
   metric_readers = []
-  if os.getenv(otel_env.OTEL_EXPORTER_OTLP_ENDPOINT) or os.getenv(
-      otel_env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+  if enable_metrics and (
+      os.getenv(otel_env.OTEL_EXPORTER_OTLP_ENDPOINT)
+      or os.getenv(otel_env.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT)
   ):
     if (metric_reader := _get_otel_metrics_exporter()) is not None:
       metric_readers.append(metric_reader)
 
   log_record_processors = []
-  if os.getenv(otel_env.OTEL_EXPORTER_OTLP_ENDPOINT) or os.getenv(
-      otel_env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT
+  if enable_logs and (
+      os.getenv(otel_env.OTEL_EXPORTER_OTLP_ENDPOINT)
+      or os.getenv(otel_env.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)
   ):
     if (log_record_processor := _get_otel_logs_exporter()) is not None:
       log_record_processors.append(log_record_processor)

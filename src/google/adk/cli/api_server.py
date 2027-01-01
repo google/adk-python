@@ -57,7 +57,11 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.websockets import WebSocket
 from fastapi.websockets import WebSocketDisconnect
 from google.genai import types
+from opentelemetry import _logs
+from opentelemetry import metrics
 from opentelemetry import trace
+from opentelemetry._logs._internal import ProxyLoggerProvider
+from opentelemetry.metrics._internal import _ProxyMeterProvider
 from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
 import opentelemetry.sdk.environment_variables as otel_env
 from opentelemetry.sdk.trace import export as export_lib
@@ -1027,7 +1031,9 @@ def _setup_telemetry(
     otel_to_cloud: bool = False,
     internal_processors: OTelHooks | None = None,
 ) -> None:
-  internal_processors = internal_processors or OTelHooks()
+  internal_processors = _attach_internal_processors_to_existing_providers(
+      internal_processors or OTelHooks()
+  )
   # TODO - remove the else branch here once maybe_set_otel_providers is no
   # longer experimental.
   if otel_to_cloud:
@@ -1052,6 +1058,37 @@ def _setup_telemetry(
             log_record_processors=internal_processors.log_record_processors
         )
     ])
+
+
+def _attach_internal_processors_to_existing_providers(
+    internal_processors: OTelHooks,
+) -> OTelHooks:
+  """Adds Web UI processors to existing providers and returns unhandled ones."""
+  span_processors = internal_processors.span_processors
+  tracer_provider = trace.get_tracer_provider()
+  if not isinstance(tracer_provider, trace.ProxyTracerProvider):
+    add_span_processor = getattr(tracer_provider, "add_span_processor", None)
+    if callable(add_span_processor):
+      for processor in span_processors:
+        add_span_processor(processor)
+    span_processors = []
+
+  log_record_processors = internal_processors.log_record_processors
+  logger_provider = _logs.get_logger_provider()
+  if not isinstance(logger_provider, ProxyLoggerProvider):
+    add_log_record_processor = getattr(
+        logger_provider, "add_log_record_processor", None
+    )
+    if callable(add_log_record_processor):
+      for processor in log_record_processors:
+        add_log_record_processor(processor)
+    log_record_processors = []
+
+  return OTelHooks(
+      span_processors=span_processors,
+      metric_readers=internal_processors.metric_readers,
+      log_record_processors=log_record_processors,
+  )
 
 
 def _otel_env_vars_enabled() -> bool:
@@ -1081,9 +1118,15 @@ def _setup_gcp_telemetry(internal_processors: OTelHooks) -> None:
           get_gcp_exporters(
               # TODO - use trace_to_cloud here as well once otel_to_cloud is no
               # longer experimental.
-              enable_cloud_tracing=True,
-              enable_cloud_metrics=True,
-              enable_cloud_logging=True,
+              enable_cloud_tracing=isinstance(
+                  trace.get_tracer_provider(), trace.ProxyTracerProvider
+              ),
+              enable_cloud_metrics=isinstance(
+                  metrics.get_meter_provider(), _ProxyMeterProvider
+              ),
+              enable_cloud_logging=isinstance(
+                  _logs.get_logger_provider(), ProxyLoggerProvider
+              ),
               google_auth=(credentials, project_id),
           ),
       ],

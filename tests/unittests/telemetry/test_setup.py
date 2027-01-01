@@ -19,7 +19,19 @@ from google.adk.telemetry.setup import _get_otel_logs_exporter
 from google.adk.telemetry.setup import _get_otel_metrics_exporter
 from google.adk.telemetry.setup import _get_otel_span_exporter
 from google.adk.telemetry.setup import maybe_set_otel_providers
+from google.adk.telemetry.setup import OTelHooks
+from opentelemetry import _logs
+from opentelemetry import metrics
+from opentelemetry.metrics._internal import _ProxyMeterProvider
+from opentelemetry.sdk._logs import LoggerProvider
 import pytest
+
+
+class _CustomMeterProvider(metrics.MeterProvider):
+
+  def get_meter(self, name, version=None, schema_url=None, attributes=None):
+    del attributes
+    return metrics.NoOpMeter(name, version, schema_url)
 
 
 @pytest.fixture
@@ -120,6 +132,81 @@ def test_maybe_set_otel_providers(
   assert trace_provider_mock.call_count == (1 if should_setup_trace else 0)
   assert meter_provider_mock.call_count == (1 if should_setup_metrics else 0)
   assert logs_provider_mock.call_count == (1 if should_setup_logs else 0)
+
+
+def test_maybe_set_otel_providers_does_not_create_unused_otlp_processors(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_os_environ,  # pylint: disable=unused-argument,redefined-outer-name
+):
+  """Application-owned providers do not create discarded OTLP processors."""
+  monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "some-endpoint")
+  tracer_provider = mock.MagicMock()
+  logger_provider = mock.MagicMock(spec=LoggerProvider)
+  monkeypatch.setattr(
+      "opentelemetry.trace.get_tracer_provider", lambda: tracer_provider
+  )
+  monkeypatch.setattr(
+      "opentelemetry._logs.get_logger_provider", lambda: logger_provider
+  )
+  get_span_exporter = mock.MagicMock()
+  get_logs_exporter = mock.MagicMock()
+  monkeypatch.setattr(
+      "google.adk.telemetry.setup._get_otel_span_exporter",
+      get_span_exporter,
+  )
+  monkeypatch.setattr(
+      "google.adk.telemetry.setup._get_otel_logs_exporter",
+      get_logs_exporter,
+  )
+  monkeypatch.setattr(
+      "google.adk.telemetry.setup._get_otel_metrics_exporter",
+      lambda: None,
+  )
+
+  maybe_set_otel_providers([OTelHooks()])
+
+  get_span_exporter.assert_not_called()
+  get_logs_exporter.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "meter_provider, should_create_exporter",
+    [
+        (_CustomMeterProvider(), False),
+        (metrics.NoOpMeterProvider(), False),
+        (_ProxyMeterProvider(), True),
+    ],
+    ids=["custom", "noop", "proxy"],
+)
+def test_maybe_set_otel_providers_only_creates_metrics_exporter_for_proxy(
+    meter_provider,
+    should_create_exporter: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_os_environ,  # pylint: disable=unused-argument,redefined-outer-name
+):
+  """OTLP metric readers are only constructed while OTel owns the proxy."""
+  from opentelemetry import metrics
+  from opentelemetry import trace
+
+  monkeypatch.setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "some-endpoint")
+  monkeypatch.setattr(metrics, "get_meter_provider", lambda: meter_provider)
+  monkeypatch.setattr(trace, "get_tracer_provider", trace.NoOpTracerProvider)
+  monkeypatch.setattr(
+      "opentelemetry._logs.get_logger_provider", _logs.NoOpLoggerProvider
+  )
+  metric_reader = mock.MagicMock()
+  get_metrics_exporter = mock.MagicMock(return_value=metric_reader)
+  monkeypatch.setattr(
+      "google.adk.telemetry.setup._get_otel_metrics_exporter",
+      get_metrics_exporter,
+  )
+  set_meter_provider = mock.MagicMock()
+  monkeypatch.setattr(metrics, "set_meter_provider", set_meter_provider)
+
+  maybe_set_otel_providers()
+
+  assert get_metrics_exporter.call_count == int(should_create_exporter)
+  assert set_meter_provider.call_count == int(should_create_exporter)
 
 
 @pytest.mark.parametrize(
