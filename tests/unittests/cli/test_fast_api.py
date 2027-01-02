@@ -48,6 +48,7 @@ from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.cli.utils.agent_loader import AgentLoader
 from google.adk.cli.utils.base_agent_loader import _AgentLoadError
 from google.adk.errors import InvocationNotFoundError
+from google.adk.errors import SessionPersistenceError
 from google.adk.errors import StaleSessionError
 from google.adk.errors.input_validation_error import InputValidationError
 from google.adk.errors.not_found_error import NotFoundError
@@ -2657,6 +2658,74 @@ def test_rewind_session_stale_session_returns_409(
 
   assert response.status_code == 409
   assert "modified in storage" in response.json()["detail"]
+
+
+def _run_payload(info):
+  return {
+      "app_name": info["app_name"],
+      "user_id": info["user_id"],
+      "session_id": info["session_id"],
+      "new_message": {"role": "user", "parts": [{"text": "Hello agent"}]},
+      "streaming": False,
+  }
+
+
+def test_agent_run_stale_session_returns_409(
+    test_app, create_test_session, monkeypatch
+):
+  """A stale session conflict on /run returns 409 like rewind does."""
+  info = create_test_session
+
+  async def run_async_raise(self, **kwargs):
+    del self, kwargs
+    raise StaleSessionError("The session has been modified in storage")
+    yield  # make it an async generator  # pylint: disable=unreachable
+
+  monkeypatch.setattr(Runner, "run_async", run_async_raise)
+
+  response = test_app.post("/run", json=_run_payload(info))
+
+  assert response.status_code == 409
+  assert "modified in storage" in response.json()["detail"]
+
+
+def test_agent_run_stale_buffered_persistence_returns_409(
+    test_app, create_test_session, monkeypatch
+):
+  """A buffered write failure caused by a stale session maps to 409."""
+  info = create_test_session
+
+  async def run_async_raise(self, **kwargs):
+    del self, kwargs
+    try:
+      raise StaleSessionError("The session has been modified in storage")
+    except StaleSessionError as cause:
+      raise SessionPersistenceError("Buffered session writes failed") from cause
+    yield  # make it an async generator  # pylint: disable=unreachable
+
+  monkeypatch.setattr(Runner, "run_async", run_async_raise)
+
+  response = test_app.post("/run", json=_run_payload(info))
+
+  assert response.status_code == 409
+  assert "Buffered session writes failed" in response.json()["detail"]
+
+
+def test_agent_run_other_persistence_error_propagates(
+    test_app, create_test_session, monkeypatch
+):
+  """A persistence failure not caused by a stale session is not masked."""
+  info = create_test_session
+
+  async def run_async_raise(self, **kwargs):
+    del self, kwargs
+    raise SessionPersistenceError("session store unavailable")
+    yield  # make it an async generator  # pylint: disable=unreachable
+
+  monkeypatch.setattr(Runner, "run_async", run_async_raise)
+
+  with pytest.raises(SessionPersistenceError, match="store unavailable"):
+    test_app.post("/run", json=_run_payload(info))
 
 
 def test_rewind_session_unexpected_value_error_propagates(

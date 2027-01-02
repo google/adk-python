@@ -57,7 +57,9 @@ that check your append would have silently overwritten the other writer's
 history.
 
 **Catch it.** This is the one exception on the page with a real recovery: re-read
-the session with `get_session` and replay your append against the fresh copy.
+the session with `get_session` and replay your append against the fresh copy. The
+API server maps a stale session during `/run` or session rewind to HTTP 409, so
+HTTP clients can re-read the session before retrying instead of receiving a 500.
 
 It defines no constructor of its own and inherits `ValueError`'s. A message you
 pass will show up in `str()`, but there is no `.message` attribute to read it
