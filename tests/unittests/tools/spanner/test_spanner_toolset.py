@@ -15,12 +15,16 @@
 from __future__ import annotations
 
 import inspect
+from unittest import mock
 
 from google.adk.tools.google_tool import GoogleTool
+from google.adk.tools.spanner import client
 from google.adk.tools.spanner import SpannerCredentialsConfig
 from google.adk.tools.spanner import SpannerToolset
+from google.adk.tools.spanner import utils
 from google.adk.tools.spanner.settings import SpannerToolSettings
 from google.adk.tools.spanner.settings import SpannerVectorStoreSettings
+from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
 import pytest
 
 
@@ -235,3 +239,147 @@ async def test_spanner_toolset_with_vector_store_search():
   ])
   actual_tool_names = set([tool.name for tool in tools])
   assert actual_tool_names == expected_tool_names
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "tool_args"),
+    [
+        pytest.param(
+            "list_table_names",
+            {
+                "project_id": "test-project",
+                "instance_id": "test-instance",
+                "database_id": "test-database",
+            },
+            id="list_table_names",
+        ),
+        pytest.param(
+            "get_table_schema",
+            {
+                "project_id": "test-project",
+                "instance_id": "test-instance",
+                "database_id": "test-database",
+                "table_name": "test_table",
+            },
+            id="get_table_schema",
+        ),
+        pytest.param(
+            "list_table_indexes",
+            {
+                "project_id": "test-project",
+                "instance_id": "test-instance",
+                "database_id": "test-database",
+                "table_id": "test_table",
+            },
+            id="list_table_indexes",
+        ),
+        pytest.param(
+            "list_table_index_columns",
+            {
+                "project_id": "test-project",
+                "instance_id": "test-instance",
+                "database_id": "test-database",
+                "table_id": "test_table",
+            },
+            id="list_table_index_columns",
+        ),
+        pytest.param(
+            "list_named_schemas",
+            {
+                "project_id": "test-project",
+                "instance_id": "test-instance",
+                "database_id": "test-database",
+            },
+            id="list_named_schemas",
+        ),
+        pytest.param(
+            "execute_sql",
+            {
+                "project_id": "test-project",
+                "instance_id": "test-instance",
+                "database_id": "test-database",
+                "query": "SELECT 1",
+            },
+            id="execute_sql",
+        ),
+        pytest.param(
+            "similarity_search",
+            {
+                "project_id": "test-project",
+                "instance_id": "test-instance",
+                "database_id": "test-database",
+                "table_name": "test_table",
+                "query": "test query",
+                "embedding_column_to_search": "embedding",
+                "columns": ["content"],
+                "embedding_options": {
+                    "vertex_ai_embedding_model_name": "text-embedding-005"
+                },
+            },
+            id="similarity_search",
+        ),
+        pytest.param(
+            "vector_store_similarity_search",
+            {
+                "query": "test query",
+            },
+            id="vector_store_similarity_search",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+@mock.patch.object(utils, "embed_contents_async", autospec=True)
+@mock.patch.object(client, "get_spanner_client")
+async def test_spanner_toolset_injects_database_role(
+    mock_get_spanner_client,
+    mock_embed_contents_async,
+    tool_name,
+    tool_args,
+):
+  """SpannerToolset injects database_role from settings into every tool and hides settings from declarations."""
+  mock_spanner_client = mock.MagicMock()
+  mock_instance = mock.MagicMock()
+  mock_database = mock.MagicMock()
+  mock_snapshot = mock.MagicMock()
+  mock_snapshot.execute_sql.return_value = iter([])
+  mock_database.list_tables.return_value = []
+  mock_database.snapshot.return_value.__enter__.return_value = mock_snapshot
+  mock_database.database_dialect = DatabaseDialect.GOOGLE_STANDARD_SQL
+  mock_instance.database.return_value = mock_database
+  mock_spanner_client.instance.return_value = mock_instance
+  mock_get_spanner_client.return_value = mock_spanner_client
+  mock_embed_contents_async.return_value = [[0.1, 0.2, 0.3]]
+
+  spanner_tool_settings = SpannerToolSettings(
+      database_role="test-role",
+      vector_store_settings=SpannerVectorStoreSettings(
+          project_id="test-project",
+          instance_id="test-instance",
+          database_id="test-database",
+          table_name="test_table",
+          content_column="content",
+          embedding_column="embedding",
+          vector_length=3,
+          vertex_ai_embedding_model_name="text-embedding-005",
+      ),
+  )
+  toolset = SpannerToolset(
+      tool_filter=[tool_name],
+      spanner_tool_settings=spanner_tool_settings,
+  )
+  tools = await toolset.get_tools()
+  assert len(tools) == 1
+  tool = tools[0]
+
+  declaration = tool._get_declaration()
+  assert declaration is not None
+  if declaration.parameters and declaration.parameters.properties:
+    assert "settings" not in declaration.parameters.properties
+    assert "credentials" not in declaration.parameters.properties
+
+  result = await tool.run_async(args=tool_args, tool_context=mock.MagicMock())
+
+  assert result["status"] == "SUCCESS", result
+  mock_instance.database.assert_called_once_with(
+      "test-database", database_role="test-role"
+  )

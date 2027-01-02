@@ -402,6 +402,7 @@ async def similarity_search(
     credentials: Credentials,
     additional_filter: str | None = None,
     search_options: dict[str, Any] | None = None,
+    settings: SpannerToolSettings | None = None,
 ) -> dict[str, Any]:
   # fmt: off
   """Similarity search in Spanner using a text query.
@@ -480,6 +481,7 @@ async def similarity_search(
         - num_leaves_to_search: An integer. (Only applies when the
           nearest_neighbors_algorithm is APPROXIMATE_NEAREST_NEIGHBORS.)
           The number of leaves to search in the vector index.
+      settings (SpannerToolSettings | None): Optional settings for the tool.
 
   Returns:
       Dict[str, Any]: A dictionary representing the result of the search.
@@ -576,6 +578,7 @@ async def similarity_search(
         credentials=credentials,
         additional_filter=additional_filter,
         search_options=search_options,
+        database_role=settings.database_role if settings else None,
     )
   except Exception as ex:
     return {
@@ -596,6 +599,7 @@ async def _similarity_search_internal(
     credentials: Credentials,
     additional_filter: str | None = None,
     search_options: dict[str, Any] | None = None,
+    database_role: str | None = None,
 ) -> dict[str, Any]:
   spanner_client: client._SpannerClient | None = None
   database: client._SpannerDatabase | None = None
@@ -606,7 +610,7 @@ async def _similarity_search_internal(
         project=project_id, credentials=credentials
     )
     instance = spanner_client.instance(instance_id)
-    database = instance.database(database_id)
+    database = instance.database(database_id, database_role=database_role)
 
     assert database.database_dialect in [
         DatabaseDialect.GOOGLE_STANDARD_SQL,
@@ -870,6 +874,7 @@ async def vector_store_similarity_search(
         credentials=credentials,
         additional_filter=settings.vector_store_settings.additional_filter,
         search_options=search_options,
+        database_role=settings.database_role,
     )
   except Exception as ex:
     return {

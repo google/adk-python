@@ -19,6 +19,8 @@ from unittest.mock import MagicMock
 from google.adk.tools.spanner import client
 from google.adk.tools.spanner import search_tool
 from google.adk.tools.spanner import utils
+from google.adk.tools.spanner.settings import SpannerToolSettings
+from google.adk.tools.spanner.settings import SpannerVectorStoreSettings
 from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
 import pytest
 
@@ -860,3 +862,115 @@ async def test_similarity_search_rejects_unsafe_embedding_option(
   assert expected_error in result["error_details"]
   mock_get_spanner_client.assert_not_called()
   mock_embed_contents_async.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected_role"),
+    [
+        pytest.param(
+            SpannerToolSettings(database_role="test-role"),
+            "test-role",
+            id="with_database_role",
+        ),
+        pytest.param(
+            None,
+            None,
+            id="without_settings",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+@mock.patch.object(utils, "embed_contents_async", autospec=True)
+@mock.patch.object(client, "get_spanner_client")
+async def test_similarity_search_database_role(
+    mock_get_spanner_client,
+    mock_embed_contents_async,
+    mock_spanner_ids,
+    mock_credentials,
+    settings,
+    expected_role,
+):
+  """Test similarity_search forwards database_role from settings to instance.database."""
+  mock_spanner_client = MagicMock()
+  mock_instance = MagicMock()
+  mock_database = MagicMock()
+  mock_snapshot = MagicMock()
+  mock_embed_contents_async.return_value = [[0.1, 0.2, 0.3]]
+  mock_snapshot.execute_sql.return_value = iter([("result1",)])
+  mock_database.snapshot.return_value.__enter__.return_value = mock_snapshot
+  mock_database.database_dialect = DatabaseDialect.GOOGLE_STANDARD_SQL
+  mock_instance.database.return_value = mock_database
+  mock_spanner_client.instance.return_value = mock_instance
+  mock_get_spanner_client.return_value = mock_spanner_client
+
+  kwargs = {
+      "project_id": mock_spanner_ids["project_id"],
+      "instance_id": mock_spanner_ids["instance_id"],
+      "database_id": mock_spanner_ids["database_id"],
+      "table_name": mock_spanner_ids["table_name"],
+      "query": "test query",
+      "embedding_column_to_search": "embedding_col",
+      "columns": ["col1"],
+      "embedding_options": {
+          "vertex_ai_embedding_model_name": "text-embedding-005"
+      },
+      "credentials": mock_credentials,
+  }
+  if settings is not None:
+    kwargs["settings"] = settings
+
+  result = await search_tool.similarity_search(**kwargs)
+
+  assert result["status"] == "SUCCESS", result
+  mock_instance.database.assert_called_once_with(
+      mock_spanner_ids["database_id"], database_role=expected_role
+  )
+
+
+@pytest.mark.asyncio
+@mock.patch.object(utils, "embed_contents_async", autospec=True)
+@mock.patch.object(client, "get_spanner_client")
+async def test_vector_store_similarity_search_with_database_role(
+    mock_get_spanner_client,
+    mock_embed_contents_async,
+    mock_credentials,
+):
+  """Test vector_store_similarity_search forwards database_role to instance.database."""
+  mock_spanner_client = MagicMock()
+  mock_instance = MagicMock()
+  mock_database = MagicMock()
+  mock_snapshot = MagicMock()
+  mock_embed_contents_async.return_value = [[0.1, 0.2, 0.3]]
+  mock_snapshot.execute_sql.return_value = iter([("result1",)])
+  mock_database.snapshot.return_value.__enter__.return_value = mock_snapshot
+  mock_database.database_dialect = DatabaseDialect.GOOGLE_STANDARD_SQL
+  mock_instance.database.return_value = mock_database
+  mock_spanner_client.instance.return_value = mock_instance
+  mock_get_spanner_client.return_value = mock_spanner_client
+
+  vector_store_settings = SpannerVectorStoreSettings(
+      project_id="test-project",
+      instance_id="test-instance",
+      database_id="test-database",
+      table_name="test_table",
+      content_column="content",
+      embedding_column="embedding",
+      vector_length=3,
+      vertex_ai_embedding_model_name="text-embedding-005",
+      selected_columns=["col1"],
+  )
+  tool_settings = SpannerToolSettings(
+      database_role="test-role",
+      vector_store_settings=vector_store_settings,
+  )
+
+  result = await search_tool.vector_store_similarity_search(
+      query="test query",
+      credentials=mock_credentials,
+      settings=tool_settings,
+  )
+
+  assert result["status"] == "SUCCESS", result
+  mock_instance.database.assert_called_once_with(
+      "test-database", database_role="test-role"
+  )

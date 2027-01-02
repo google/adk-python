@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 from google.adk.tools.spanner import metadata_tool
+from google.adk.tools.spanner.settings import SpannerToolSettings
 from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
 import pytest
 
@@ -319,3 +320,89 @@ def test_list_table_names_closes_client_after_sdk_error(
       "error_details": "request failed",
   }
   mock_spanner_client.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("tool_func", "extra_args"),
+    [
+        pytest.param(
+            metadata_tool.list_table_names,
+            (),
+            id="list_table_names",
+        ),
+        pytest.param(
+            metadata_tool.get_table_schema,
+            ("test-table",),
+            id="get_table_schema",
+        ),
+        pytest.param(
+            metadata_tool.list_table_indexes,
+            ("test-table",),
+            id="list_table_indexes",
+        ),
+        pytest.param(
+            metadata_tool.list_table_index_columns,
+            ("test-table",),
+            id="list_table_index_columns",
+        ),
+        pytest.param(
+            metadata_tool.list_named_schemas,
+            (),
+            id="list_named_schemas",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("settings", "expected_role"),
+    [
+        pytest.param(
+            SpannerToolSettings(database_role="test-role"),
+            "test-role",
+            id="with_database_role",
+        ),
+        pytest.param(
+            None,
+            None,
+            id="without_settings",
+        ),
+    ],
+)
+@patch("google.adk.tools.spanner.client.get_spanner_client")
+def test_metadata_tools_database_role(
+    mock_get_spanner_client,
+    mock_spanner_ids,
+    mock_credentials,
+    tool_func,
+    extra_args,
+    settings,
+    expected_role,
+):
+  """Test metadata tools forward database_role from settings to instance.database."""
+  mock_spanner_client = MagicMock()
+  mock_instance = MagicMock()
+  mock_database = MagicMock()
+  mock_snapshot = MagicMock()
+  mock_snapshot.execute_sql.return_value = iter([])
+  mock_database.list_tables.return_value = []
+  mock_database.snapshot.return_value.__enter__.return_value = mock_snapshot
+  mock_database.database_dialect = DatabaseDialect.GOOGLE_STANDARD_SQL
+  mock_instance.database.return_value = mock_database
+  mock_spanner_client.instance.return_value = mock_instance
+  mock_get_spanner_client.return_value = mock_spanner_client
+
+  args = (
+      mock_spanner_ids["project_id"],
+      mock_spanner_ids["instance_id"],
+      mock_spanner_ids["database_id"],
+      *extra_args,
+      mock_credentials,
+  )
+  if settings is not None:
+    result = tool_func(*args, settings=settings)
+  else:
+    result = tool_func(*args)
+
+  assert result["status"] == "SUCCESS"
+  mock_instance.database.assert_called_once_with(
+      mock_spanner_ids["database_id"], database_role=expected_role
+  )
