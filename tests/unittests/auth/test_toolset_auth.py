@@ -874,13 +874,17 @@ class TestCallbackContextGetAuthResponse:
     # AuthHandler is imported inside the method, so we patch the module
     with patch("google.adk.auth.auth_handler.AuthHandler") as MockAuthHandler:
       mock_handler = Mock()
-      mock_handler.get_auth_response = Mock(return_value=None)
+      mock_handler._get_auth_response_sync = Mock(return_value=None)
       MockAuthHandler.return_value = mock_handler
 
       callback_context.get_auth_response(auth_config)
 
       MockAuthHandler.assert_called_once_with(auth_config)
-      mock_handler.get_auth_response.assert_called_once()
+      session = mock_invocation_context.session
+      mock_handler._get_auth_response_sync.assert_called_once_with(
+          callback_context.state,
+          lock_scope=(session.app_name, session.user_id, session.id),
+      )
 
 
 class TestBuildAuthRequestEvent:
