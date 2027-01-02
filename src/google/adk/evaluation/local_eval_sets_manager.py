@@ -53,17 +53,17 @@ def _validate_evals_subdir(evals_subdir: str) -> str:
     return ""
   if "\x00" in evals_subdir:
     raise ValueError(f"{_EVALS_SUBDIR_ENV_VAR} must not contain null bytes.")
-  if _WINDOWS_DRIVE_RE.match(evals_subdir):
-    raise ValueError(
-        f"{_EVALS_SUBDIR_ENV_VAR} must not be drive-qualified, got:"
-        f" {evals_subdir!r}"
-    )
   if os.path.isabs(evals_subdir) or evals_subdir.startswith(("/", "\\")):
     raise ValueError(
         f"{_EVALS_SUBDIR_ENV_VAR} must be a relative path, got:"
         f" {evals_subdir!r}"
     )
   segments = [seg for seg in re.split(r"[/\\]", evals_subdir) if seg]
+  if any(_WINDOWS_DRIVE_RE.match(seg) for seg in segments):
+    raise ValueError(
+        f"{_EVALS_SUBDIR_ENV_VAR} must not be drive-qualified, got:"
+        f" {evals_subdir!r}"
+    )
   if not segments or any(seg in (".", "..") for seg in segments):
     raise ValueError(
         f"{_EVALS_SUBDIR_ENV_VAR} must not contain '.' or '..' segments, got:"

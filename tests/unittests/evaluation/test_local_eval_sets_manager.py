@@ -862,7 +862,15 @@ class TestLocalEvalSetsManager:
 
   @pytest.mark.parametrize(
       "bad_subdir",
-      ["/tmp/evals", "../outside", "eval/../outside", ".", "C:evals", "a\x00b"],
+      [
+          "/tmp/evals",
+          "../outside",
+          "eval/../outside",
+          ".",
+          "C:evals",
+          "nested/C:outside",
+          "a\x00b",
+      ],
   )
   def test_local_eval_sets_manager_rejects_invalid_evals_subdir(
       self, tmp_path, bad_subdir
