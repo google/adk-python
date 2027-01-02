@@ -43,6 +43,33 @@ from .eval_sets_manager import EvalSetsManager
 logger = logging.getLogger("google_adk." + __name__)
 
 _EVAL_SET_FILE_EXTENSION = ".evalset.json"
+_EVALS_SUBDIR_ENV_VAR = "ADK_EVALS_DIR"
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _validate_evals_subdir(evals_subdir: str) -> str:
+  """Validates a relative subdirectory name for storing eval sets."""
+  if not evals_subdir:
+    return ""
+  if "\x00" in evals_subdir:
+    raise ValueError(f"{_EVALS_SUBDIR_ENV_VAR} must not contain null bytes.")
+  if _WINDOWS_DRIVE_RE.match(evals_subdir):
+    raise ValueError(
+        f"{_EVALS_SUBDIR_ENV_VAR} must not be drive-qualified, got:"
+        f" {evals_subdir!r}"
+    )
+  if os.path.isabs(evals_subdir) or evals_subdir.startswith(("/", "\\")):
+    raise ValueError(
+        f"{_EVALS_SUBDIR_ENV_VAR} must be a relative path, got:"
+        f" {evals_subdir!r}"
+    )
+  segments = [seg for seg in re.split(r"[/\\]", evals_subdir) if seg]
+  if not segments or any(seg in (".", "..") for seg in segments):
+    raise ValueError(
+        f"{_EVALS_SUBDIR_ENV_VAR} must not contain '.' or '..' segments, got:"
+        f" {evals_subdir!r}"
+    )
+  return os.path.join(*segments)
 
 
 def _convert_invocation_to_pydantic_schema(
@@ -193,8 +220,14 @@ def load_eval_set_from_file(
 class LocalEvalSetsManager(EvalSetsManager):
   """An EvalSets manager that stores eval sets locally on disk."""
 
-  def __init__(self, agents_dir: str):
+  def __init__(self, agents_dir: str, evals_subdir: str | None = None):
     self._agents_dir = agents_dir
+    raw_subdir = (
+        os.environ.get(_EVALS_SUBDIR_ENV_VAR, "")
+        if evals_subdir is None
+        else evals_subdir
+    )
+    self._evals_subdir = _validate_evals_subdir(raw_subdir)
 
   @override
   def get_eval_set(self, app_name: str, eval_set_id: str) -> EvalSet | None:
@@ -249,8 +282,7 @@ class LocalEvalSetsManager(EvalSetsManager):
     Raises:
       NotFoundError: If the eval directory for the app is not found.
     """
-    validate_path_segment(app_name, "app_name")
-    eval_set_file_path = os.path.join(self._agents_dir, app_name)
+    eval_set_file_path = self._get_eval_base_dir(app_name)
     eval_sets = []
     try:
       for file in os.listdir(eval_set_file_path):
@@ -314,12 +346,29 @@ class LocalEvalSetsManager(EvalSetsManager):
     updated_eval_set = delete_eval_case_from_eval_set(eval_set, eval_case_id)
     self._save_eval_set(app_name, eval_set_id, updated_eval_set)
 
-  def _get_eval_set_file_path(self, app_name: str, eval_set_id: str) -> str:
+  def _get_eval_base_dir(self, app_name: str) -> str:
     validate_path_segment(app_name, "app_name")
+    app_dir = os.path.join(self._agents_dir, app_name)
+    if not self._evals_subdir:
+      return app_dir
+    resolved_app_dir = os.path.realpath(app_dir)
+    resolved_eval_dir = os.path.realpath(
+        os.path.join(resolved_app_dir, self._evals_subdir)
+    )
+    if (
+        os.path.commonpath([resolved_app_dir, resolved_eval_dir])
+        != resolved_app_dir
+    ):
+      raise ValueError(
+          f"{_EVALS_SUBDIR_ENV_VAR} {self._evals_subdir!r} escapes app"
+          f" directory for {app_name!r}."
+      )
+    return resolved_eval_dir
+
+  def _get_eval_set_file_path(self, app_name: str, eval_set_id: str) -> str:
     validate_path_segment(eval_set_id, "eval_set_id")
     return os.path.join(
-        self._agents_dir,
-        app_name,
+        self._get_eval_base_dir(app_name),
         eval_set_id + _EVAL_SET_FILE_EXTENSION,
     )
 
