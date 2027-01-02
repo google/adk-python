@@ -22,6 +22,7 @@ from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
 from google.cloud.spanner_v1 import param_types as spanner_param_types
 
 from . import client
+from .settings import SpannerToolSettings
 
 
 def list_table_names(
@@ -30,6 +31,7 @@ def list_table_names(
     database_id: str,
     credentials: Credentials,
     named_schema: str = "",
+    settings: SpannerToolSettings | None = None,
 ) -> dict[str, Any]:
   """List tables within the database.
 
@@ -40,6 +42,7 @@ def list_table_names(
       credentials (Credentials): The credentials to use for the request.
       named_schema (str): The named schema to list tables in. Default is empty
         string "" to search for tables in the default schema of the database.
+      settings (SpannerToolSettings | None): Optional settings for the tool.
 
   Returns:
       dict: Dictionary with a list of the Spanner table names.
@@ -61,7 +64,10 @@ def list_table_names(
         project=project_id, credentials=credentials
     )
     instance = spanner_client.instance(instance_id)
-    database = instance.database(database_id)
+    database = instance.database(
+        database_id,
+        database_role=settings.database_role if settings else None,
+    )
 
     tables = []
     named_schema = named_schema if named_schema else "_default"
@@ -86,6 +92,7 @@ def get_table_schema(
     table_name: str,
     credentials: Credentials,
     named_schema: str = "",
+    settings: SpannerToolSettings | None = None,
 ) -> dict[str, Any]:
   """Get schema and metadata information about a Spanner table.
 
@@ -97,6 +104,7 @@ def get_table_schema(
       credentials (Credentials): The credentials to use for the request.
       named_schema (str): The named schema to list tables in. Default is empty
         string "" to search for tables in the default schema of the database.
+      settings (SpannerToolSettings | None): Optional settings for the tool.
 
   Returns:
       dict: Dictionary with the Spanner table schema information.
@@ -209,7 +217,10 @@ def get_table_schema(
         project=project_id, credentials=credentials
     )
     instance = spanner_client.instance(instance_id)
-    database = instance.database(database_id)
+    database = instance.database(
+        database_id,
+        database_role=settings.database_role if settings else None,
+    )
 
     if database.database_dialect == DatabaseDialect.POSTGRESQL:
       return {
@@ -305,6 +316,7 @@ def list_table_indexes(
     database_id: str,
     table_id: str,
     credentials: Credentials,
+    settings: SpannerToolSettings | None = None,
 ) -> dict[str, Any]:
   """Get index information about a Spanner table.
 
@@ -314,6 +326,7 @@ def list_table_indexes(
       database_id (str): The Spanner database id.
       table_id (str): The Spanner table id.
       credentials (Credentials): The credentials to use for the request.
+      settings (SpannerToolSettings | None): Optional settings for the tool.
 
   Returns:
       dict: Dictionary with a list of the Spanner table index information.
@@ -352,7 +365,10 @@ def list_table_indexes(
         project=project_id, credentials=credentials
     )
     instance = spanner_client.instance(instance_id)
-    database = instance.database(database_id)
+    database = instance.database(
+        database_id,
+        database_role=settings.database_role if settings else None,
+    )
 
     if database.database_dialect == DatabaseDialect.POSTGRESQL:
       return {
@@ -409,6 +425,7 @@ def list_table_index_columns(
     database_id: str,
     table_id: str,
     credentials: Credentials,
+    settings: SpannerToolSettings | None = None,
 ) -> dict[str, Any]:
   """Get the columns in each index of a Spanner table.
 
@@ -418,6 +435,7 @@ def list_table_index_columns(
       database_id (str): The Spanner database id.
       table_id (str): The Spanner table id.
       credentials (Credentials): The credentials to use for the request.
+      settings (SpannerToolSettings | None): Optional settings for the tool.
 
   Returns:
       dict: Dictionary with a list of Spanner table index column
@@ -463,7 +481,10 @@ def list_table_index_columns(
         project=project_id, credentials=credentials
     )
     instance = spanner_client.instance(instance_id)
-    database = instance.database(database_id)
+    database = instance.database(
+        database_id,
+        database_role=settings.database_role if settings else None,
+    )
 
     if database.database_dialect == DatabaseDialect.POSTGRESQL:
       return {
@@ -516,6 +537,7 @@ def list_named_schemas(
     instance_id: str,
     database_id: str,
     credentials: Credentials,
+    settings: SpannerToolSettings | None = None,
 ) -> dict[str, Any]:
   """Get the named schemas in the Spanner database.
 
@@ -524,6 +546,7 @@ def list_named_schemas(
       instance_id (str): The Spanner instance id.
       database_id (str): The Spanner database id.
       credentials (Credentials): The credentials to use for the request.
+      settings (SpannerToolSettings | None): Optional settings for the tool.
 
   Returns:
       dict: Dictionary with a list of named schemas information in the Spanner
@@ -546,7 +569,10 @@ def list_named_schemas(
         project=project_id, credentials=credentials
     )
     instance = spanner_client.instance(instance_id)
-    database = instance.database(database_id)
+    database = instance.database(
+        database_id,
+        database_role=settings.database_role if settings else None,
+    )
 
     if database.database_dialect == DatabaseDialect.POSTGRESQL:
       return {
