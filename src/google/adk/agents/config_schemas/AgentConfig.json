@@ -6001,7 +6001,8 @@
         "MINIMAL",
         "LOW",
         "MEDIUM",
-        "HIGH"
+        "HIGH",
+        "XHIGH"
       ],
       "title": "ThinkingLevel",
       "type": "string"

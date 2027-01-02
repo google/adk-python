@@ -25,23 +25,20 @@ from urllib.parse import ParseResult
 import requests
 from requests.adapters import HTTPAdapter
 
-from ._url_validator import _format_host
-from ._url_validator import _get_proxy_url
-from ._url_validator import _is_blocked_address
-from ._url_validator import _is_blocked_hostname
-from ._url_validator import _parse_ip_literal
-from ._url_validator import _parse_request_target
-from ._url_validator import _reject_blocked_proxied_hostname
-from ._url_validator import _RequestTarget
-from ._url_validator import _resolve_direct_addresses
-from ._url_validator import _ResolvedAddress
+from . import _url_validator
+
+# Temporary backward-compatibility aliases; remove once callers migrate.
+_is_blocked_address = _url_validator.is_blocked_address
+_is_blocked_hostname = _url_validator.is_blocked_hostname
+_parse_ip_literal = _url_validator.parse_ip_literal
+_parse_request_target = _url_validator.parse_request_target
 
 # Default timeout in seconds for HTTP requests. This bounds the connect phase
 # and the gap between two received chunks, but not the total transfer time.
 _DEFAULT_TIMEOUT_SECONDS = 30
-# Total wall-clock budget in seconds for reading a response body. This bounds
-# drip-feed responses that keep resetting the per-chunk read timeout.
-_MAX_BODY_READ_SECONDS = 60
+# Shared fetch budget in seconds, checked before each address attempt, before
+# reading the body, and after each streamed chunk (not a hard wall-clock cap).
+_MAX_FETCH_SECONDS = 90
 # Maximum number of response body bytes buffered in memory.
 _MAX_RESPONSE_BYTES = 10 * 1024 * 1024
 # Chunk size used while streaming a response body.
@@ -124,12 +121,13 @@ def _declared_content_length(response: requests.Response) -> int:
     return 0
 
 
-def _read_capped_content(response: requests.Response) -> bytes:
+def _read_capped_content(response: requests.Response, deadline: float) -> bytes:
   """Buffers a streamed response body under a size and a time limit."""
   if _declared_content_length(response) > _MAX_RESPONSE_BYTES:
     raise ValueError(f'Response body is too large: {response.url}')
+  if time.monotonic() > deadline:
+    raise ValueError(f'Timed out reading response body: {response.url}')
 
-  deadline = time.monotonic() + _MAX_BODY_READ_SECONDS
   chunks: list[bytes] = []
   buffered_bytes = 0
   for chunk in response.iter_content(chunk_size=_RESPONSE_CHUNK_BYTES):
@@ -142,15 +140,17 @@ def _read_capped_content(response: requests.Response) -> bytes:
   return b''.join(chunks)
 
 
-def _read_successful_response(response: requests.Response) -> bytes:
+def _read_successful_response(
+    response: requests.Response, deadline: float
+) -> bytes:
   if response.status_code != 200:
     raise ValueError(f'Unexpected response status: {response.status_code}')
-  return _read_capped_content(response)
+  return _read_capped_content(response, deadline)
 
 
 def _rewrite_url_host(parsed_url: ParseResult, hostname: str) -> str:
   explicit_port = parsed_url.port
-  formatted_hostname = _format_host(hostname)
+  formatted_hostname = _url_validator.format_host(hostname)
   if explicit_port is None:
     rewritten_netloc = formatted_hostname
   else:
@@ -161,12 +161,16 @@ def _rewrite_url_host(parsed_url: ParseResult, hostname: str) -> str:
 def _fetch_direct_content(
     *,
     url: str,
-    target: _RequestTarget,
-    resolved_addresses: tuple[_ResolvedAddress, ...],
+    target: _url_validator.RequestTarget,
+    resolved_addresses: tuple[_url_validator.ResolvedAddress, ...],
 ) -> bytes:
   """Fetches a url over a connection pinned to an already vetted address."""
+  deadline = time.monotonic() + _MAX_FETCH_SECONDS
   last_error: requests.RequestException | None = None
   for address in resolved_addresses:
+    remaining_seconds = deadline - time.monotonic()
+    if remaining_seconds <= 0:
+      break
     session = requests.Session()
     adapter = _PinnedAddressAdapter(
         rewritten_url=_rewrite_url_host(target.parsed_url, str(address)),
@@ -182,10 +186,10 @@ def _fetch_direct_content(
           allow_redirects=False,
           # requests types reject None, which requests documents as no proxy.
           proxies={'http': None, 'https': None},  # type: ignore[dict-item]
-          timeout=_DEFAULT_TIMEOUT_SECONDS,
+          timeout=min(_DEFAULT_TIMEOUT_SECONDS, remaining_seconds),
           stream=True,
       ) as response:
-        return _read_successful_response(response)
+        return _read_successful_response(response, deadline)
     except requests.RequestException as exc:
       last_error = exc
     finally:
@@ -197,33 +201,36 @@ def _fetch_direct_content(
 
 
 def _fetch_proxied_content(url: str) -> bytes:
+  deadline = time.monotonic() + _MAX_FETCH_SECONDS
   with requests.get(
       url,
       allow_redirects=False,
       timeout=_DEFAULT_TIMEOUT_SECONDS,
       stream=True,
   ) as response:
-    return _read_successful_response(response)
+    return _read_successful_response(response, deadline)
 
 
 def _fetch_content(url: str) -> bytes:
   """Fetches a vetted url and returns its capped response body."""
-  target = _parse_request_target(url)
+  target = _url_validator.parse_request_target(url)
 
-  if _is_blocked_hostname(target.hostname):
+  if _url_validator.is_blocked_hostname(target.hostname):
     raise ValueError(f'Blocked host: {target.hostname}')
 
-  parsed_ip_literal = _parse_ip_literal(target.hostname)
-  if parsed_ip_literal is not None and _is_blocked_address(parsed_ip_literal):
+  parsed_ip_literal = _url_validator.parse_ip_literal(target.hostname)
+  if parsed_ip_literal is not None and _url_validator.is_blocked_address(
+      parsed_ip_literal
+  ):
     raise ValueError(f'Blocked host: {target.hostname}')
 
-  if _get_proxy_url(url):
+  if _url_validator.get_proxy_url(url):
     # A proxy resolves the hostname remotely, so the connection cannot be
     # pinned to a vetted address. Screen the name against the local resolver
-    # anyway; see `_reject_blocked_proxied_hostname` for why an unresolvable
-    # name is still forwarded.
+    # anyway; see `_url_validator.reject_blocked_proxied_hostname` for why an
+    # unresolvable name is still forwarded.
     if parsed_ip_literal is None:
-      _reject_blocked_proxied_hostname(target.hostname)
+      _url_validator.reject_blocked_proxied_hostname(target.hostname)
     return _fetch_proxied_content(url)
 
   if parsed_ip_literal is not None:
@@ -233,7 +240,7 @@ def _fetch_content(url: str) -> bytes:
         resolved_addresses=(parsed_ip_literal,),
     )
 
-  resolved_addresses = _resolve_direct_addresses(target.hostname)
+  resolved_addresses = _url_validator.resolve_direct_addresses(target.hostname)
   return _fetch_direct_content(
       url=url,
       target=target,

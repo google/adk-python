@@ -83,6 +83,17 @@ def _get_file_uri(
   )
 
 
+def _is_valid_version(version: str) -> bool:
+  """Returns whether `version` is a version suffix _get_blob_name writes."""
+  # int() also accepts surrounding whitespace, underscores, non-ASCII digits
+  # and leading zeros, none of which _get_blob_name can produce.
+  return (
+      version.isascii()
+      and version.isdigit()
+      and (len(version) == 1 or not version.startswith("0"))
+  )
+
+
 def _parse_version(blob_name: str, prefix: str) -> int | None:
   """Extracts the version of an artifact from one of its blob names.
 
@@ -108,15 +119,25 @@ def _parse_version(blob_name: str, prefix: str) -> int | None:
   if "/" in suffix:
     # Belongs to a distinct artifact nested under this one.
     return None
-  # int() also accepts surrounding whitespace, underscores and non-ASCII
-  # digits, none of which _get_blob_name can produce.
-  if not (suffix.isascii() and suffix.isdigit()):
+  if not _is_valid_version(suffix):
     logger.warning(
         "Skipping blob %s because it does not end with a version number.",
         blob_name,
     )
     return None
   return int(suffix)
+
+
+def _versioned_filename(fn_and_version: str) -> str | None:
+  """Returns the filename of a `{filename}/{version}` path, else None.
+
+  Unlike _parse_version this does not warn, since listing keys visits every
+  object under a prefix, including ordinary blobs and folder markers.
+  """
+  filename, _, version = fn_and_version.rpartition("/")
+  if not (filename and _is_valid_version(version)):
+    return None
+  return filename
 
 
 class GcsArtifactService(BaseArtifactService):
@@ -244,11 +265,11 @@ class GcsArtifactService(BaseArtifactService):
     artifact_util.validate_path_segment(user_id, "user_id")
     if self._file_has_user_namespace(filename):
       return f"{app_name}/{user_id}/user/{filename}"
-
     if session_id is None:
-      raise InputValidationError(
-          "Session ID must be provided for session-scoped artifacts."
-      )
+      # No session means the user-scoped namespace, the one the "user:"
+      # prefix selects.
+      return f"{app_name}/{user_id}/user/user:{filename}"
+
     artifact_util.validate_path_segment(session_id, "session_id")
     return f"{app_name}/{user_id}/{session_id}/{filename}"
 
@@ -287,11 +308,11 @@ class GcsArtifactService(BaseArtifactService):
   ) -> int:
     from google.cloud import exceptions  # pylint: disable=g-import-not-at-top
 
-    if not self._file_has_user_namespace(filename):
-      if session_id is None:
-        raise InputValidationError(
-            "Session ID must be provided for session-scoped artifacts."
-        )
+    if session_id is None:
+      # No session means the user-scoped namespace.
+      if not self._file_has_user_namespace(filename):
+        filename = f"user:{filename}"
+    elif not self._file_has_user_namespace(filename):
       artifact_util._validate_session_id_for_flat_storage(session_id)
 
     artifact = ensure_part(artifact)
@@ -484,20 +505,23 @@ class GcsArtifactService(BaseArtifactService):
         # blob.name is like session_prefix/filename/version
         # or session_prefix/path/to/filename/version
         # we need to extract filename including slashes, but remove prefix
-        # and /version
-        fn_and_version = blob.name[len(session_prefix) :]
-        filename = "/".join(fn_and_version.split("/")[:-1])
-        filenames.add(filename)
+        # and /version. Objects without a version suffix, such as ordinary
+        # blobs or folder markers, are not artifact versions, and "user:"
+        # filenames are never stored under the session prefix.
+        filename = _versioned_filename(blob.name[len(session_prefix) :])
+        if filename and not self._file_has_user_namespace(filename):
+          filenames.add(filename)
 
     user_namespace_prefix = f"{app_name}/{user_id}/user/"
     user_namespace_blobs = self.storage_client.list_blobs(
         self.bucket, prefix=user_namespace_prefix
     )
     for blob in user_namespace_blobs:
-      # blob.name is like user_namespace_prefix/filename/version
-      fn_and_version = blob.name[len(user_namespace_prefix) :]
-      filename = "/".join(fn_and_version.split("/")[:-1])
-      filenames.add(filename)
+      # blob.name is like user_namespace_prefix/filename/version. Saves
+      # always store user-scoped filenames with the "user:" prefix.
+      filename = _versioned_filename(blob.name[len(user_namespace_prefix) :])
+      if filename and self._file_has_user_namespace(filename):
+        filenames.add(filename)
 
     return sorted(list(filenames))
 

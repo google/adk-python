@@ -332,6 +332,10 @@ def test_litellm_resolves_output_schema_and_tools_with_custom_llm_provider():
         ('openai/claude-replacement', True),
         ('litellm_proxy/my-deployment', False),
         ('litellm_proxy/azure/my-deployment', True),
+        ('vertex_ai/gemini-4-custom', True),
+        ('litellm_proxy/vertex_ai/gemini-4-custom', True),
+        ('gemini/gemini-4-custom', False),
+        ('vertex_ai/gemini-3-live-mapped-false', False),
         ('openai/gpt-3.5-turbo', False),
     ],
 )
@@ -339,7 +343,8 @@ def test_litellm_resolves_output_schema_and_tools_with_provider_fallback(
     monkeypatch: pytest.MonkeyPatch, model: str, expected: bool
 ):
   """LiteLLM falls back to provider support when exact model id is unmapped."""
-  if 'gpt-3.5-turbo' in model:
+  monkeypatch.setenv('ADK_SUPPRESS_GEMINI_LITELLM_WARNINGS', 'true')
+  if 'gpt-3.5-turbo' in model or 'mapped-false' in model:
     import litellm
 
     monkeypatch.setattr(

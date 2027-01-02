@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import collections
+import copy
 from unittest import mock
 
 from google.adk.artifacts.base_artifact_service import BaseArtifactService
@@ -129,6 +131,122 @@ async def test_compute_state_delta_for_rewind_ignores_temp_keys():
   assert "temp:scratch" not in delta
 
 
+@pytest.mark.parametrize(
+    "value_at_rewind, current_value",
+    [
+        pytest.param(True, 1, id="bool_to_int"),
+        pytest.param(False, 0, id="false_to_zero"),
+        pytest.param(1, 1.0, id="int_to_float"),
+        pytest.param(
+            {"active": False, "retries": 2},
+            {"active": 0, "retries": 2.0},
+            id="nested_dict",
+        ),
+        pytest.param([True, 1], [1, 1.0], id="nested_list"),
+        pytest.param(
+            {"items": [{"enabled": True}, 1]},
+            {"items": [{"enabled": 1}, 1.0]},
+            id="dict_in_list",
+        ),
+        pytest.param(
+            collections.OrderedDict([("a", 1), ("b", 2)]),
+            collections.OrderedDict([("b", 2), ("a", 1)]),
+            id="ordered_dict_reordered",
+        ),
+        pytest.param(
+            collections.OrderedDict([("a", True)]),
+            collections.OrderedDict([("a", 1)]),
+            id="ordered_dict_value_type",
+        ),
+        pytest.param({True: "v"}, {1: "v"}, id="dict_key_type"),
+        pytest.param({True}, {1}, id="set_element_type"),
+        pytest.param(frozenset({1}), frozenset({1.0}), id="frozenset_type"),
+        pytest.param({"a": 1, "b": 2}, {"a": 1}, id="dict_key_removed"),
+        pytest.param({1, 2}, {1}, id="set_element_removed"),
+        pytest.param([1, 2], [1], id="list_shortened"),
+    ],
+)
+async def test_compute_state_delta_restores_value_that_differs(
+    value_at_rewind, current_value
+):
+  """A changed value is restored, including one that differs only by type."""
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      state={"setting": current_value},
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(state_delta={"setting": value_at_rewind}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(state_delta={"setting": current_value}),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_state_delta_for_rewind(session, 1)
+
+  assert list(delta) == ["setting"]
+  # repr differs between True, 1 and 1.0 at any nesting level.
+  assert repr(delta["setting"]) == repr(value_at_rewind)
+
+
+@pytest.mark.parametrize(
+    "value_at_rewind, current_value",
+    [
+        pytest.param(True, True, id="bool"),
+        pytest.param(1, 1, id="int"),
+        pytest.param(1.0, 1.0, id="float"),
+        pytest.param(
+            {"active": False, "retries": 2},
+            {"active": False, "retries": 2},
+            id="dict",
+        ),
+        pytest.param({"a": 1, "b": 2}, {"b": 2, "a": 1}, id="dict_reordered"),
+        pytest.param([True, 1, "x"], [True, 1, "x"], id="list"),
+        pytest.param(("a", 2), ("a", 2), id="tuple"),
+        pytest.param(
+            {True: "v", 2.0: "w"}, {True: "v", 2.0: "w"}, id="dict_key"
+        ),
+        pytest.param({"x", 2, (True, 1.0)}, {"x", 2, (True, 1.0)}, id="set"),
+        pytest.param(
+            collections.OrderedDict([("a", True)]),
+            collections.OrderedDict([("a", True)]),
+            id="ordered_dict",
+        ),
+    ],
+)
+async def test_compute_state_delta_leaves_same_typed_equal_value_untouched(
+    value_at_rewind, current_value
+):
+  """A value equal at the rewind point with the same type is not re-sent."""
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      state={"setting": current_value},
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(state_delta={"setting": value_at_rewind}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(
+                  state_delta={"setting": copy.deepcopy(current_value)}
+              ),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_state_delta_for_rewind(session, 1)
+
+  assert delta == {}
+
+
 async def test_compute_artifact_delta_returns_empty_when_no_artifact_service():
   """Without an artifact service, artifact delta computation returns empty dict."""
   session = Session(id="s1", app_name="app", user_id="u1", events=[])
@@ -157,6 +275,7 @@ async def test_compute_artifact_delta_records_version_returned_by_service():
   artifact_service.load_artifact.return_value = types.Part.from_text(
       text="first"
   )
+  artifact_service.get_artifact_version.return_value = None
   artifact_service.save_artifact.return_value = 7
 
   delta = await _rewind_utils.compute_artifact_delta_for_rewind(
@@ -267,6 +386,43 @@ async def test_rewind_session_appends_rewind_event_with_deltas():
   last_event = rewound_session.events[-1]
   assert last_event.actions.rewind_before_invocation_id == "inv2"
   assert last_event.actions.state_delta == {"k": "v1"}
+
+
+async def test_rewind_session_restores_type_of_state_value():
+  """Rewinding restores a state value that compares equal with a new type."""
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(
+      app_name="app", user_id="u1", session_id="s1"
+  )
+  await session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv1",
+          author="user",
+          actions=EventActions(state_delta={"enabled": True, "limit": 1}),
+      ),
+  )
+  await session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv2",
+          author="user",
+          actions=EventActions(state_delta={"enabled": 1, "limit": 1.0}),
+      ),
+  )
+
+  await _rewind_utils.rewind_session(
+      session_service=session_service,
+      session=session,
+      rewind_before_invocation_id="inv2",
+  )
+
+  rewound_session = await session_service.get_session(
+      app_name="app", user_id="u1", session_id="s1"
+  )
+  assert rewound_session.state["enabled"] is True
+  assert type(rewound_session.state["limit"]) is int
+  assert rewound_session.state["limit"] == 1
 
 
 async def test_rewind_session_uses_custom_delta_callbacks():
@@ -456,3 +612,146 @@ async def test_compute_artifact_delta_rewinds_only_changed_session_artifacts():
   assert delta == {"doc.txt": 2, "later.txt": 1, "missing_in_store.txt": 0}
   assert await _load(artifact_service, "missing_in_store.txt") is None
   assert await _load(artifact_service, "unchanged.txt") == _UNCHANGED
+
+
+@pytest.mark.parametrize(
+    "metadata_at_rewind_point, expected_restored_metadata",
+    [
+        pytest.param({"unit": "km"}, {"unit": "km"}, id="metadata_restored"),
+        pytest.param(None, {}, id="no_metadata_stays_empty"),
+    ],
+)
+async def test_compute_artifact_delta_restores_custom_metadata(
+    metadata_at_rewind_point, expected_restored_metadata
+):
+  """The restored version keeps the rewind-point version's custom metadata."""
+  artifact_service = InMemoryArtifactService()
+  for text, custom_metadata in [
+      ("Riverside,5", metadata_at_rewind_point),
+      ("Lakeside,8", {"unit": "mi"}),
+  ]:
+    await artifact_service.save_artifact(
+        app_name="app",
+        user_id="u1",
+        session_id="s1",
+        filename="route.csv",
+        artifact=types.Part.from_text(text=text),
+        custom_metadata=custom_metadata,
+    )
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(artifact_delta={"route.csv": 0}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(artifact_delta={"route.csv": 1}),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_artifact_delta_for_rewind(
+      session, 1, artifact_service=artifact_service, app_name="app"
+  )
+
+  assert delta == {"route.csv": 2}
+  restored = await artifact_service.get_artifact_version(
+      app_name="app", user_id="u1", session_id="s1", filename="route.csv"
+  )
+  assert restored is not None
+  assert restored.version == 2
+  assert restored.custom_metadata == expected_restored_metadata
+  assert await _load(artifact_service, "route.csv") == types.Part.from_text(
+      text="Riverside,5"
+  )
+
+
+async def test_compute_artifact_delta_tombstone_has_no_custom_metadata():
+  """An artifact added after the rewind point is tombstoned without metadata."""
+  artifact_service = InMemoryArtifactService()
+  await artifact_service.save_artifact(
+      app_name="app",
+      user_id="u1",
+      session_id="s1",
+      filename="later.csv",
+      artifact=types.Part.from_text(text="created in inv2"),
+      custom_metadata={"unit": "mi"},
+  )
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      events=[
+          Event(invocation_id="inv1"),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(artifact_delta={"later.csv": 0}),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_artifact_delta_for_rewind(
+      session, 1, artifact_service=artifact_service, app_name="app"
+  )
+
+  assert delta == {"later.csv": 1}
+  tombstone = await artifact_service.get_artifact_version(
+      app_name="app", user_id="u1", session_id="s1", filename="later.csv"
+  )
+  assert tombstone is not None
+  assert tombstone.custom_metadata == {}
+
+
+@pytest.mark.parametrize(
+    "version_lookup",
+    [
+        pytest.param({"return_value": None}, id="version_not_found"),
+        pytest.param(
+            {"side_effect": NotImplementedError}, id="version_not_supported"
+        ),
+    ],
+)
+async def test_compute_artifact_delta_restores_data_without_version_metadata(
+    version_lookup,
+):
+  """If the version metadata is unavailable, the data is still restored."""
+  restored_part = types.Part.from_text(text="first")
+  artifact_service = mock.create_autospec(BaseArtifactService, instance=True)
+  artifact_service.load_artifact.return_value = restored_part
+  artifact_service.get_artifact_version.configure_mock(**version_lookup)
+  artifact_service.save_artifact.return_value = 2
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(artifact_delta={"route.csv": 0}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(artifact_delta={"route.csv": 1}),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_artifact_delta_for_rewind(
+      session, 1, artifact_service=artifact_service, app_name="app"
+  )
+
+  assert delta == {"route.csv": 2}
+  artifact_service.get_artifact_version.assert_awaited_once_with(
+      app_name="app",
+      user_id="u1",
+      session_id="s1",
+      filename="route.csv",
+      version=0,
+  )
+  save_kwargs = artifact_service.save_artifact.await_args.kwargs
+  assert save_kwargs["artifact"] == restored_part
+  assert save_kwargs["custom_metadata"] is None

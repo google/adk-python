@@ -36,8 +36,12 @@ if not TYPE_CHECKING and importlib.util.find_spec("oci") is None:
       "\nOr: pip install oci"
   )
 
+from google.adk.features import FeatureName
+from google.adk.features import is_feature_enabled
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
+from google.adk.utils._schema_utils import append_response_schema_to_description
+from google.adk.utils._schema_utils import fenced_tool_names
 
 if TYPE_CHECKING:
   from google.adk.models.llm_request import LlmRequest
@@ -45,6 +49,25 @@ if TYPE_CHECKING:
 __all__ = ["OCIGenAILlm"]
 
 logger = logging.getLogger("google_adk." + __name__)
+
+# Stopping to call tools is a normal stop.
+_FINISH_REASON_MAPPING: dict[str, types.FinishReason] = {
+    "stop": types.FinishReason.STOP,
+    "length": types.FinishReason.MAX_TOKENS,
+    "tool_calls": types.FinishReason.STOP,
+    "content_filter": types.FinishReason.SAFETY,
+}
+
+
+def _map_finish_reason(
+    finish_reason: str | None,
+) -> types.FinishReason | None:
+  """Map an OCI finish reason string to a google.genai FinishReason."""
+  if not finish_reason:
+    return None
+  return _FINISH_REASON_MAPPING.get(
+      finish_reason, types.FinishReason.FINISH_REASON_UNSPECIFIED
+  )
 
 
 def _to_oci_role(role: str | None) -> str:
@@ -272,6 +295,7 @@ def _oci_response_to_llm_response(response: Any) -> LlmResponse:
   input_tokens = 0
   output_tokens = 0
   reasoning_tokens = 0
+  finish_reason = None
 
   if hasattr(chat_response, "usage"):
     usage = chat_response.usage
@@ -283,6 +307,7 @@ def _oci_response_to_llm_response(response: Any) -> LlmResponse:
 
   if hasattr(chat_response, "choices") and chat_response.choices:
     choice = chat_response.choices[0]
+    finish_reason = getattr(choice, "finish_reason", None)
     message = getattr(choice, "message", None)
     if message:
       # Text content
@@ -305,19 +330,55 @@ def _oci_response_to_llm_response(response: Any) -> LlmResponse:
           part.function_call.id = getattr(fc, "id", "") or ""
         parts.append(part)
 
+  return _final_llm_response(
+      parts=parts,
+      finish_reason=finish_reason,
+      input_tokens=input_tokens,
+      output_tokens=output_tokens,
+      reasoning_tokens=reasoning_tokens,
+  )
+
+
+def _final_llm_response(
+    *,
+    parts: list[types.Part],
+    finish_reason: str | None,
+    input_tokens: int,
+    output_tokens: int,
+    reasoning_tokens: int,
+) -> LlmResponse:
+  """Build the final LlmResponse of a streaming or non-streaming call."""
+  usage_metadata = types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=input_tokens,
+      candidates_token_count=output_tokens,
+      total_token_count=input_tokens + output_tokens,
+      thoughts_token_count=reasoning_tokens or None,
+  )
+  mapped_finish_reason = _map_finish_reason(finish_reason)
+  if not parts and mapped_finish_reason not in (None, types.FinishReason.STOP):
+    # No content and an abnormal stop (e.g. content filter or token limit) is
+    # an error, as in LlmResponse.create.
+    return LlmResponse(
+        error_code=mapped_finish_reason,
+        error_message=(
+            f"OCI response finished with reason {finish_reason!r} and no"
+            " content."
+        ),
+        finish_reason=mapped_finish_reason,
+        usage_metadata=usage_metadata,
+    )
+
   return LlmResponse(
       content=types.Content(role="model", parts=parts),
-      usage_metadata=types.GenerateContentResponseUsageMetadata(
-          prompt_token_count=input_tokens,
-          candidates_token_count=output_tokens,
-          total_token_count=input_tokens + output_tokens,
-          thoughts_token_count=reasoning_tokens or None,
-      ),
+      usage_metadata=usage_metadata,
+      finish_reason=mapped_finish_reason,
   )
 
 
 def _function_declaration_to_oci_tool(
     fn: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> Any:
   """Convert an ADK FunctionDeclaration to an OCI GenAI Tool."""
   import oci.generative_ai_inference.models as oci_models
@@ -336,10 +397,15 @@ def _function_declaration_to_oci_tool(
     if fn.parameters.required:
       parameters["required"] = fn.parameters.required
 
+  description = fn.description or ""
+  if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+    description = append_response_schema_to_description(
+        description, fn, fenced=fenced
+    )
   return oci_models.FunctionDefinition(
       type=oci_models.FunctionDefinition.TYPE_FUNCTION,
       name=fn.name,
-      description=fn.description or "",
+      description=description,
       parameters=parameters,
   )
 
@@ -510,8 +576,11 @@ class OCIGenAILlm(BaseLlm):
           isinstance(first_tool, types.Tool)
           and first_tool.function_declarations
       ):
+        fenced_names = fenced_tool_names(llm_request)
         oci_tools = [
-            _function_declaration_to_oci_tool(fn)
+            _function_declaration_to_oci_tool(
+                fn, fenced=fn.name in fenced_names
+            )
             for fn in first_tool.function_declarations
         ]
 
@@ -623,8 +692,13 @@ class OCIGenAILlm(BaseLlm):
     input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
+    finish_reason: str | None = None
 
     for chunk in chunks:
+      # The finish reason can come in a chunk that has no message.
+      if chunk.get("finishReason"):
+        finish_reason = chunk["finishReason"]
+
       # Usage chunk (camelCase per OCI GenAI /20231130/ schema).
       usage = chunk.get("usage")
       if usage:
@@ -690,13 +764,12 @@ class OCIGenAILlm(BaseLlm):
         part.function_call.id = tc["id"]
       all_parts.append(part)
 
-    yield LlmResponse(
-        content=types.Content(role="model", parts=all_parts),
-        usage_metadata=types.GenerateContentResponseUsageMetadata(
-            prompt_token_count=input_tokens,
-            candidates_token_count=output_tokens,
-            total_token_count=input_tokens + output_tokens,
-            thoughts_token_count=reasoning_tokens or None,
-        ),
-        partial=False,
+    final_response = _final_llm_response(
+        parts=all_parts,
+        finish_reason=finish_reason,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
     )
+    final_response.partial = False
+    yield final_response

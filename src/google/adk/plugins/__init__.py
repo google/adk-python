@@ -31,6 +31,7 @@ if TYPE_CHECKING:
   from ._reflect_retry_model_plugin import ReflectAndRetryModelPlugin
   from ._tool_call_integrity_plugin import ToolCallIntegrityError
   from ._tool_call_integrity_plugin import ToolCallIntegrityPlugin
+  from ._tool_output_clipping_plugin import ToolOutputClippingPlugin
   from .auto_tracing_plugin import AutoTracingPlugin
   from .bigquery_agent_analytics_plugin import BigQueryAgentAnalyticsPlugin
   from .context_filter_plugin import ContextFilterPlugin
@@ -56,6 +57,7 @@ __all__ = [
     "SaveFilesAsArtifactsPlugin",
     "ToolCallIntegrityError",
     "ToolCallIntegrityPlugin",
+    "ToolOutputClippingPlugin",
     "ToolResultClassification",
     "ToolResultClassifier",
     "build_eval_session_query_sql",
@@ -78,6 +80,7 @@ _LAZY_MEMBERS: dict[str, str] = {
     "SaveFilesAsArtifactsPlugin": "save_files_as_artifacts_plugin",
     "ToolCallIntegrityError": "_tool_call_integrity_plugin",
     "ToolCallIntegrityPlugin": "_tool_call_integrity_plugin",
+    "ToolOutputClippingPlugin": "_tool_output_clipping_plugin",
     "ToolResultClassification": "_callback_helpers",
     "ToolResultClassifier": "_callback_helpers",
     # Need only the standard library, unlike BigQueryAgentAnalyticsPlugin.

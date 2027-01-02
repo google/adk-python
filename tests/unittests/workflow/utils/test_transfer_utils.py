@@ -18,7 +18,10 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+from google.adk.agents.base_agent import BaseAgent
+from google.adk.agents.context import Context
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.workflow._errors import WorkflowDataError
 from google.adk.workflow.utils._transfer_utils import resolve_and_derive_transfer_context
 import pytest
 
@@ -255,3 +258,182 @@ def test_resolve_and_derive_transfer_context_rejects_namesake_parent_child():
   # Assert
   assert resolved_agent is undeclared
   assert derived_ctx is None
+
+
+@pytest.mark.parametrize('mode', ['task', 'single_turn'])
+def test_resolve_and_derive_transfer_context_rejects_delegated_task_child(
+    mode: str,
+) -> None:
+  """A sub-agent in a delegated task mode cannot be targeted via transfer."""
+  target = LlmAgent(name='target', mode=mode)
+  current = LlmAgent(name='current', sub_agents=[target])
+  root = LlmAgent(name='root', sub_agents=[current])
+
+  with pytest.raises(WorkflowDataError, match=f"mode '{mode}'"):
+    resolve_and_derive_transfer_context(
+        'target', current, root, MagicMock(spec=Context), None
+    )
+
+
+@pytest.mark.parametrize('mode', ['task', 'single_turn'])
+def test_resolve_and_derive_transfer_context_rejects_delegated_task_peer(
+    mode: str,
+) -> None:
+  """A peer in a delegated task mode cannot be targeted via transfer."""
+  current = LlmAgent(name='current')
+  target = LlmAgent(name='target', mode=mode)
+  root = LlmAgent(name='root', sub_agents=[current, target])
+
+  with pytest.raises(WorkflowDataError, match=f"mode '{mode}'"):
+    resolve_and_derive_transfer_context(
+        'target',
+        current,
+        root,
+        MagicMock(spec=Context),
+        MagicMock(spec=Context),
+    )
+
+
+def test_resolve_and_derive_transfer_context_rejects_non_llm_parent() -> None:
+  """Transferring to a parent without transfer support is rejected."""
+  current = LlmAgent(name='current')
+  parent = BaseAgent(name='parent', sub_agents=[current])
+  root = LlmAgent(name='root', sub_agents=[parent])
+  curr_ctx = MagicMock(spec=Context)
+  curr_ctx.node = None
+  curr_ctx.parent_ctx = None
+
+  with pytest.raises(
+      WorkflowDataError,
+      match="Cannot transfer from 'current' to parent agent 'parent'",
+  ):
+    resolve_and_derive_transfer_context('parent', current, root, curr_ctx, None)
+
+
+def test_resolve_and_derive_transfer_context_rejects_peer_under_non_llm_parent() -> (
+    None
+):
+  """Transferring to a peer under a parent without transfer support is rejected."""
+  current = LlmAgent(name='current')
+  peer = LlmAgent(name='peer')
+  parent = BaseAgent(name='parent', sub_agents=[current, peer])
+  root = LlmAgent(name='root', sub_agents=[parent])
+
+  with pytest.raises(
+      WorkflowDataError,
+      match="Cannot transfer from 'current' to peer agent 'peer'",
+  ):
+    resolve_and_derive_transfer_context(
+        'peer',
+        current,
+        root,
+        MagicMock(spec=Context),
+        MagicMock(spec=Context),
+    )
+
+
+def test_resolve_and_derive_transfer_context_allows_non_llm_child_and_peer() -> (
+    None
+):
+  """Non-LLM sub-agents and peers under an LlmAgent parent remain routable."""
+  custom_child = BaseAgent(name='custom_child')
+  custom_peer = BaseAgent(name='custom_peer')
+  current = LlmAgent(name='current', sub_agents=[custom_child])
+  root = LlmAgent(name='root', sub_agents=[current, custom_peer])
+  curr_ctx = MagicMock(spec=Context)
+  parent_ctx = MagicMock(spec=Context)
+
+  child_agent, child_parent_ctx = resolve_and_derive_transfer_context(
+      'custom_child', current, root, curr_ctx, parent_ctx
+  )
+  peer_agent, peer_parent_ctx = resolve_and_derive_transfer_context(
+      'custom_peer', current, root, curr_ctx, parent_ctx
+  )
+
+  assert child_agent is custom_child
+  assert child_parent_ctx is curr_ctx
+  assert peer_agent is custom_peer
+  assert peer_parent_ctx is parent_ctx
+
+
+def test_resolve_and_derive_transfer_context_allows_child_under_non_llm_parent() -> (
+    None
+):
+  """An agent under a non-LLM parent can still transfer to its own chat child."""
+  child = LlmAgent(name='child')
+  current = LlmAgent(name='current', sub_agents=[child])
+  parent = BaseAgent(name='parent', sub_agents=[current])
+  curr_ctx = MagicMock(spec=Context)
+
+  resolved_agent, derived_ctx = resolve_and_derive_transfer_context(
+      'child', current, parent, curr_ctx, MagicMock(spec=Context)
+  )
+
+  assert resolved_agent is child
+  assert derived_ctx is curr_ctx
+
+
+def test_resolve_and_derive_transfer_context_allows_transfer_back_to_task_parent() -> (
+    None
+):
+  """A chat sub-agent can still transfer back to a task-mode LlmAgent parent."""
+  root_ctx = MagicMock(spec=Context)
+  root_ctx.node = None
+  root_ctx.parent_ctx = None
+
+  child = LlmAgent(name='child')
+  parent = LlmAgent(name='parent', mode='task', sub_agents=[child])
+  root = LlmAgent(name='root', sub_agents=[parent])
+
+  child_ctx = MagicMock(spec=Context)
+  child_ctx.node = child
+  child_ctx.parent_ctx = root_ctx
+
+  resolved_agent, derived_ctx = resolve_and_derive_transfer_context(
+      'parent', child, root, child_ctx, None
+  )
+
+  assert resolved_agent is parent
+  assert derived_ctx is root_ctx
+
+
+def test_resolve_and_derive_transfer_context_delegated_child_does_not_shadow_parent() -> (
+    None
+):
+  """A delegated-task child sharing the parent's name does not block parent transfer."""
+  root_ctx = MagicMock(spec=Context)
+  root_ctx.node = None
+  root_ctx.parent_ctx = None
+
+  delegated_child = LlmAgent(name='shared', mode='task')
+  current = LlmAgent(name='current', sub_agents=[delegated_child])
+  parent = LlmAgent(name='shared', sub_agents=[current])
+
+  curr_ctx = MagicMock(spec=Context)
+  curr_ctx.node = current
+  curr_ctx.parent_ctx = root_ctx
+
+  resolved_agent, derived_ctx = resolve_and_derive_transfer_context(
+      'shared', current, parent, curr_ctx, None
+  )
+
+  assert resolved_agent is parent
+  assert derived_ctx is root_ctx
+
+
+def test_resolve_and_derive_transfer_context_delegated_child_does_not_shadow_peer() -> (
+    None
+):
+  """A delegated-task child sharing a peer's name does not block peer transfer."""
+  delegated_child = LlmAgent(name='shared', mode='task')
+  current = LlmAgent(name='current', sub_agents=[delegated_child])
+  peer = LlmAgent(name='shared')
+  root = LlmAgent(name='root', sub_agents=[current, peer])
+  parent_ctx = MagicMock(spec=Context)
+
+  resolved_agent, derived_ctx = resolve_and_derive_transfer_context(
+      'shared', current, root, MagicMock(spec=Context), parent_ctx
+  )
+
+  assert resolved_agent is peer
+  assert derived_ctx is parent_ctx

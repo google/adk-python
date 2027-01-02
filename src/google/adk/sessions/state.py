@@ -14,10 +14,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from collections.abc import Iterator
 import copy
 import functools
+from itertools import count
 import logging
+from threading import Lock
 from typing import Any
 from typing import TYPE_CHECKING
 
@@ -83,6 +86,15 @@ def _equals_its_json_form(value: Any) -> bool:
     return False
 
 
+class _StateAccesses:
+  """Per-call state access provenance with a write order shared by the batch."""
+
+  def __init__(self, lock: Lock, sequence: count[int]) -> None:
+    self.lock = lock
+    self.sequence = sequence
+    self.writes: dict[str, tuple[int, Any]] = {}
+
+
 class State:
   """A state dict that maintains the current value and the pending-commit delta.
 
@@ -91,6 +103,8 @@ class State:
   is recorded even where `tags` is declared `list[str]`. A container with no
   JSON form equal to it, as when it holds a protobuf message or a datetime, is
   left out of the delta, along with writes into it this state recorded earlier.
+  If the same held container becomes JSON data again, tracking resumes and its
+  final value is recorded.
   """
 
   APP_PREFIX = "app:"
@@ -114,9 +128,54 @@ class State:
     self._delta = delta
     self._schema = schema
     self._snapshots: dict[str, tuple[Any, Any]] = {}
+    self._accesses: _StateAccesses | None = None
     # TODO: recorded keys are per State, so a container another context over
     # the same event re-records or makes non-JSON is not withdrawn.
     self._recorded_nested_keys: set[str] = set()
+    # Snapshot keys whose container currently has no JSON form equal to it.
+    # The snapshot is kept so tracking resumes if the same held container
+    # becomes JSON data again. Withdrawn keys were recorded before, so a
+    # JSON-equal return to their snapshot still owes the delta their
+    # withdrawal took; non-JSON keys were never recorded.
+    self._withdrawn_nested_keys: set[str] = set()
+    self._non_json_nested_keys: set[str] = set()
+    # Tracks values this State wrote to _value/_delta so another context
+    # updating the shared session dict supersedes our stale pending delta.
+    self._written_values: dict[str, Any] = {}
+
+  def _drop_superseded_deltas(self, keys: Collection[str]) -> None:
+    """Drops superseded pending deltas and refreshes snapshots for keys."""
+    if keys:
+      for k in [k for k in self._written_values if k in keys]:
+        written = self._written_values[k]
+        if k not in self._delta or self._delta[k] is not written:
+          self._written_values.pop(k, None)
+          continue
+        if k not in self._value or self._value[k] is not written:
+          self._delta.pop(k, None)
+          self._written_values.pop(k, None)
+          self._snapshots.pop(k, None)
+          self._recorded_nested_keys.discard(k)
+          self._withdrawn_nested_keys.discard(k)
+    # Evict snapshots whose live object changed so later reads re-snapshot it,
+    # and refresh same-object snapshots for keys the child wrote so later
+    # rollbacks (including via a held reference) are still detected.
+    for k, (handed_out, _) in list(self._snapshots.items()):
+      if k in self._delta:
+        current = self._delta[k]
+      elif k in self._value:
+        current = self._value[k]
+      else:
+        del self._snapshots[k]
+        self._recorded_nested_keys.discard(k)
+        self._withdrawn_nested_keys.discard(k)
+        continue
+      if current is not handed_out:
+        del self._snapshots[k]
+        self._recorded_nested_keys.discard(k)
+        self._withdrawn_nested_keys.discard(k)
+      elif k in keys and self._value.get(k) is current:
+        self._take_snapshot(k, current)
 
   def __getitem__(self, key: str) -> Any:
     """Returns the value of the state dict for the given key."""
@@ -134,10 +193,30 @@ class State:
       _validate_state_entry(self._schema, key, value)
     # TODO: make new change only store in delta, so that self._value is only
     #   updated at the storage commit time.
-    self._value[key] = value
-    self._delta[key] = value
-    self._snapshots.pop(key, None)
-    self._recorded_nested_keys.discard(key)
+    self._assign({key: value})
+
+  def _track_writes(self, lock: Lock, sequence: count[int]) -> None:
+    """Records later assignments in a write order shared with other states."""
+    self._accesses = _StateAccesses(lock, sequence)
+
+  def _assign(self, updates: dict[str, Any]) -> None:
+    accesses = self._accesses
+    if accesses is None:
+      self._value.update(updates)
+      self._delta.update(updates)
+    else:
+      # Synchronous tools may run on different worker threads. Keep the
+      # sequence and the shared state update in the same critical section.
+      with accesses.lock:
+        self._value.update(updates)
+        self._delta.update(updates)
+        for key, value in updates.items():
+          accesses.writes[key] = (next(accesses.sequence), value)
+    for key, value in updates.items():
+      self._written_values[key] = value
+      self._snapshots.pop(key, None)
+      self._recorded_nested_keys.discard(key)
+      self._withdrawn_nested_keys.discard(key)
 
   def _take_snapshot(self, key: str, value: Any) -> None:
     """Keeps the container a read handed out beside a copy to compare it with.
@@ -147,6 +226,8 @@ class State:
     than recorded by every read.
     """
     self._snapshots.pop(key, None)
+    self._withdrawn_nested_keys.discard(key)
+    self._non_json_nested_keys.discard(key)
     try:
       snapshot = copy.deepcopy(value)
       if bool(value != snapshot):
@@ -163,7 +244,10 @@ class State:
     with the copy taken when it was read. Every container a read handed out is
     compared on every call, so a caller that reads the delta repeatedly pays
     that comparison each time. A changed container with no JSON form equal to
-    it is not recorded, and one this state recorded earlier leaves the delta.
+    it is not recorded, and one this state recorded earlier leaves the delta. A
+    container left out for having no JSON form stays snapshot-tracked, so it is
+    recorded again once it holds JSON data, unless it returns to its snapshot
+    value.
     """
     for key, (handed_out, snapshot) in list(self._snapshots.items()):
       if key in self._delta:
@@ -173,40 +257,64 @@ class State:
       else:
         del self._snapshots[key]
         self._recorded_nested_keys.discard(key)
+        self._withdrawn_nested_keys.discard(key)
         continue
       # Another context may have assigned the key since the read, and its
       # value wins; only the container this state handed out is tracked.
       if current is not handed_out:
         del self._snapshots[key]
         self._recorded_nested_keys.discard(key)
+        self._withdrawn_nested_keys.discard(key)
         continue
       try:
         changed = bool(current != snapshot)
       except Exception:  # pylint: disable=broad-exception-caught
         changed = True
-      if changed:
-        if not _equals_its_json_form(current):
-          del self._snapshots[key]
-          if key in self._recorded_nested_keys:
-            self._recorded_nested_keys.remove(key)
+      # A withdrawn write is still owed when its container is back to the
+      # snapshot value.
+      if not changed and key not in self._withdrawn_nested_keys:
+        self._non_json_nested_keys.discard(key)
+        continue
+      if not _equals_its_json_form(current):
+        # Keep the snapshot: if the same held container becomes JSON
+        # data again, a later pass records its final value. Only the
+        # transition is logged and withdrawn.
+        if key in self._recorded_nested_keys:
+          self._recorded_nested_keys.remove(key)
+          if key in self._delta:
+            self._withdrawn_nested_keys.add(key)
             self._delta.pop(key, None)
+            self._written_values.pop(key, None)
             logger.debug(
                 "Nested write to state key %r withdrawn from the delta: its"
                 " container has no JSON form equal to it.",
                 key,
             )
-          else:
-            logger.debug(
-                "Nested write to state key %r not recorded: its container has"
-                " no JSON form equal to it.",
-                key,
-            )
+            continue
+        # An assigned value is in the delta as is, so a later write into it
+        # is compared with its current value, not the one assigned.
+        if key in self._delta:
+          self._take_snapshot(key, current)
           continue
-        if key not in self._delta:
-          self._recorded_nested_keys.add(key)
-        self._value[key] = current
-        self._delta[key] = current
-        self._take_snapshot(key, current)
+        if (
+            key not in self._non_json_nested_keys
+            and key not in self._withdrawn_nested_keys
+        ):
+          self._non_json_nested_keys.add(key)
+          logger.debug(
+              "Nested write to state key %r not recorded: its container has"
+              " no JSON form equal to it.",
+              key,
+          )
+        continue
+      self._withdrawn_nested_keys.discard(key)
+      self._non_json_nested_keys.discard(key)
+      if key not in self._delta:
+        self._recorded_nested_keys.add(key)
+      self._value[key] = current
+      self._delta[key] = current
+      self._written_values[key] = current
+      self._take_snapshot(key, current)
 
   def __contains__(self, key: object) -> bool:
     """Whether the state dict contains the given key."""
@@ -246,11 +354,7 @@ class State:
     if self._schema is not None and isinstance(self._schema, type):
       for key, value in delta.items():
         _validate_state_entry(self._schema, key, value)
-    self._value.update(delta)
-    self._delta.update(delta)
-    for key in delta:
-      self._snapshots.pop(key, None)
-      self._recorded_nested_keys.discard(key)
+    self._assign(delta)
 
   def to_dict(self) -> dict[str, Any]:
     """Returns the state dict."""

@@ -29,7 +29,7 @@ from google.adk.workflow._base_node import BaseNode
 from google.adk.workflow._dynamic_node_scheduler import DynamicNodeRun
 from google.adk.workflow._node_state import NodeState
 from google.adk.workflow._node_status import NodeStatus
-from google.adk.workflow.utils._rehydration_utils import _ChildScanState
+from google.adk.workflow.utils._rehydration_utils import ChildScanState
 from google.adk.workflow.utils._replay_interceptor import check_interception
 from google.adk.workflow.utils._replay_interceptor import create_mock_context
 from google.adk.workflow.utils._replay_interceptor import InterceptionResult
@@ -84,7 +84,7 @@ def test_same_turn_failed_run_reruns_with_resolved_responses():
   would complete a node that does not rerun on resume with the answer
   instead of running it. A static run falls through to its recovered events.
   """
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       interrupt_ids={'fc-1'},
       resolved_ids={'fc-1'},
@@ -121,7 +121,7 @@ def test_same_turn_failed_run_reruns_with_resolved_responses():
 def test_cross_turn_unresolved_interrupts_no_rerun():
   """Cross-turn unresolved interrupts keep waiting without rerun."""
   # Given unresolved interrupts and node without rerun_on_resume
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       interrupt_ids={'fc-1', 'fc-2'},
       resolved_ids={'fc-1'},
@@ -142,7 +142,7 @@ def test_cross_turn_unresolved_interrupts_no_rerun():
 def test_cross_turn_unresolved_interrupts_rerun():
   """Cross-turn unresolved interrupts with rerun resolves progress and reruns."""
   # Given unresolved interrupts and node with rerun_on_resume
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       interrupt_ids={'fc-1', 'fc-2'},
       resolved_ids={'fc-1'},
@@ -164,7 +164,7 @@ def test_cross_turn_unresolved_interrupts_rerun():
 def test_cross_turn_completed():
   """Cross-turn completed run fast-forwards output and route."""
   # Given a completed run from history
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       output='past-out',
       route='route-a',
@@ -186,7 +186,7 @@ def test_cross_turn_completed():
 def test_cross_turn_failed_reruns():
   """Cross-turn failed run is executed again instead of fast-forwarded."""
   # Given a run that raised in a prior turn
-  recovered = _ChildScanState(run_id='1', error_code='ValueError')
+  recovered = ChildScanState(run_id='1', error_code='ValueError')
   node = BaseNode(name='node')
 
   # When checked
@@ -203,7 +203,7 @@ def test_cross_turn_failed_reruns():
 def test_cross_turn_failed_after_partial_output_reruns():
   """A failure outranks output recorded before it, so the node reruns."""
   # Given a run that emitted output and then raised
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       output='partial-out',
       error_code='ValueError',
@@ -224,7 +224,7 @@ def test_cross_turn_failed_after_partial_output_reruns():
 def test_cross_turn_failed_with_unresolved_interrupts_keeps_waiting():
   """A failure must not pull a node out of waiting for the user."""
   # Given a failed run that is still waiting on human input
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       error_code='ValueError',
       interrupt_ids={'fc-1'},
@@ -245,7 +245,7 @@ def test_cross_turn_failed_with_unresolved_interrupts_keeps_waiting():
 def test_cross_turn_failed_reruns_with_resolved_responses():
   """A node that answered its interrupts then failed reruns with them."""
   # Given a failed run whose interrupts were all resolved
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       error_code='ValueError',
       interrupt_ids={'fc-1'},
@@ -268,7 +268,7 @@ def test_cross_turn_failed_reruns_with_resolved_responses():
 def test_cross_turn_all_resolved_no_rerun():
   """Cross-turn all resolved run without rerun auto-completes with responses."""
   # Given all resolved interrupts and node without rerun_on_resume
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       interrupt_ids={'fc-1'},
       resolved_ids={'fc-1'},
@@ -290,7 +290,7 @@ def test_cross_turn_all_resolved_no_rerun():
 def test_cross_turn_all_resolved_rerun():
   """Cross-turn all resolved run with rerun triggers rerun with responses."""
   # Given all resolved interrupts and node with rerun_on_resume
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       interrupt_ids={'fc-1'},
       resolved_ids={'fc-1'},
@@ -314,7 +314,7 @@ def test_cross_turn_no_outcome_static_vs_dynamic_run(
     finished_after_resume: bool,
 ):
   """Case 6 fast-forwards static runs with no outcome but reruns dynamic runs."""
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1', finished_after_resume=finished_after_resume
   )
   node = BaseNode(name='node', rerun_on_resume=False, wait_for_output=False)
@@ -361,7 +361,7 @@ def test_cross_turn_no_outcome_wait_for_output_node_like_plain_node(
   Its next trigger starts a new run, so a static run is fast-forwarded rather
   than rerun with the input it already handled. A dynamic run still reruns.
   """
-  recovered = _ChildScanState(run_id='1')
+  recovered = ChildScanState(run_id='1')
   node = BaseNode(name='node', wait_for_output=True)
   run = DynamicNodeRun(
       state=NodeState(run_id='1'),
@@ -386,7 +386,7 @@ def test_cross_turn_no_outcome_waiting_agent_or_rerun_node_reruns(
     node: BaseNode,
 ):
   """Case 6 reruns a waiting agent or rerun_on_resume node to take new input."""
-  recovered = _ChildScanState(run_id='1')
+  recovered = ChildScanState(run_id='1')
   run = DynamicNodeRun(
       state=NodeState(run_id='1'), recovered_state=recovered, is_static=True
   )
@@ -486,7 +486,7 @@ def test_cross_turn_tool_node_completed_without_output_fast_forwards(
   """A rerun_on_resume node that returned None in a prior turn is not rerun."""
   # Given a node whose prior turn emitted a direct completion event with no
   # output, route, or interrupt
-  recovered = _ChildScanState(run_id='1', finished_after_resume=True)
+  recovered = ChildScanState(run_id='1', finished_after_resume=True)
   node = BaseNode(name='dummy', rerun_on_resume=True)
   current_run = DynamicNodeRun(state=NodeState()) if is_dynamic else None
 
@@ -512,7 +512,7 @@ def test_cross_turn_tool_node_resolved_interrupts(
   """A rerun_on_resume node that already reran with its answers is not rerun again."""
   # Given a node whose interrupt was answered, and which either reran and
   # returned None or has not rerun yet
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       interrupt_ids={'confirm'},
       resolved_ids={'confirm'},
@@ -556,7 +556,7 @@ def test_cross_turn_partial_resume_finished_after_resume(
     expected_resume_inputs: dict[str, str] | None,
 ) -> None:
   """A partially resumed rerun_on_resume node fast-forwards once finished."""
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       output=output,
       interrupt_ids={'fc-1', 'fc-2'},

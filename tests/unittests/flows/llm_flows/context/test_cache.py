@@ -26,6 +26,7 @@ from google.adk.models.cache_metadata import CacheMetadata
 from google.adk.models.llm_request import LlmRequest
 from google.adk.sessions.base_session_service import BaseSessionService
 from google.adk.sessions.session import Session
+from google.genai import _extra_utils as genai_extra_utils
 from google.genai import types
 import pytest
 
@@ -644,3 +645,77 @@ class TestContextCacheRequestProcessor:
     assert llm_request.cache_metadata is not None
     assert llm_request.cache_metadata.invocations_used == 6  # 5 + 1
     assert llm_request.cacheable_contents_token_count == 1024
+
+  async def _run_with_events(self, events: list[Event]) -> LlmRequest:
+    """Runs the processor with test_agent and returns the mutated LlmRequest."""
+    invocation_context = self.create_invocation_context(
+        LlmAgent(name="test_agent"),
+        context_cache_config=self.cache_config,
+        session_events=events,
+    )
+    llm_request = LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[types.Content(role="user", parts=[types.Part(text="Hello")])],
+    )
+    async for _ in self.processor.run_async(invocation_context, llm_request):
+      pass
+    return llm_request
+
+  async def test_multihop_continuation_uses_first_hop_prompt_tokens(self):
+    """Sizes context cache from hop 0 prompt tokens instead of the hop sum."""
+    hop0 = types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=512,
+        candidates_token_count=388,
+        total_token_count=900,
+    )
+    hop1 = types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=900,
+        candidates_token_count=300,
+        total_token_count=1200,
+    )
+    merged_usage = genai_extra_utils.merge_pydantic_models(hop0, hop1)
+
+    llm_request = await self._run_with_events(
+        [Event(author="test_agent", usage_metadata=merged_usage)]
+    )
+
+    assert merged_usage.prompt_token_count == 1412
+    assert llm_request.cacheable_contents_token_count == 512
+
+  @pytest.mark.parametrize(
+      ("latest_usage", "expected_tokens"),
+      [
+          pytest.param(
+              types.GenerateContentResponseUsageMetadata(
+                  prompt_token_count=None,
+                  candidates_token_count=100,
+              ),
+              512,
+              id="none_falls_back_to_earlier_event",
+          ),
+          pytest.param(
+              types.GenerateContentResponseUsageMetadata(prompt_token_count=0),
+              0,
+              id="zero_is_preserved_without_fallback",
+          ),
+      ],
+  )
+  async def test_prompt_token_count_fallback_boundaries(
+      self,
+      latest_usage: types.GenerateContentResponseUsageMetadata,
+      expected_tokens: int,
+  ):
+    """Skips None prompt counts to an earlier event while preserving zero."""
+    events = [
+        Event(
+            author="test_agent",
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=512
+            ),
+        ),
+        Event(author="test_agent", usage_metadata=latest_usage),
+    ]
+
+    llm_request = await self._run_with_events(events)
+
+    assert llm_request.cacheable_contents_token_count == expected_tokens

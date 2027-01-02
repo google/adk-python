@@ -20,7 +20,7 @@ from google.adk.telemetry import _gcp_resource
 from google.adk.telemetry import google_cloud
 from google.adk.telemetry._agent_engine import telemetry_user_agent_headers
 from google.adk.telemetry._agent_engine_metric_exporter import MIN_EXPORT_INTERVAL_MS
-from google.adk.telemetry._gcp_resource import _Project
+from google.adk.telemetry._gcp_resource import Project
 from google.adk.telemetry.google_cloud import _DEFAULT_MTLS_TELEMETRY_LOGS_ENDPOINT
 from google.adk.telemetry.google_cloud import _DEFAULT_MTLS_TELEMETRY_METRICS_ENDPOINT
 from google.adk.telemetry.google_cloud import _DEFAULT_MTLS_TELEMETRY_TRACES_ENDPOINT
@@ -50,31 +50,22 @@ import pytest
 def mock_fetch_project():
   """Keeps the Resource Manager lookup off the network in every test."""
 
-  def fake_fetch_project(project: str | None, credentials=None) -> _Project:
+  def fake_fetch_project(project: str | None, credentials=None) -> Project:
     """Mirrors the real contract: what went in comes back, the rest is faked."""
     del credentials  # The real lookup keys its memo on the project alone.
     if not project:
-      return _Project(id="", number="")
+      return Project(id="", number="")
     if project.isdecimal():
-      return _Project(id=f"{project}-id", number=project)
-    return _Project(id=project, number=f"{project}-number")
+      return Project(id=f"{project}-id", number=project)
+    return Project(id=project, number=f"{project}-number")
 
-  # Both modules hold their own reference to it.
-  with (
-      mock.patch.object(
-          google_cloud,
-          "_fetch_project",
-          autospec=True,
-          side_effect=fake_fetch_project,
-      ),
-      mock.patch.object(
-          _gcp_resource,
-          "_fetch_project",
-          autospec=True,
-          side_effect=fake_fetch_project,
-      ),
-  ):
-    yield
+  with mock.patch.object(
+      _gcp_resource,
+      "fetch_project",
+      autospec=True,
+      side_effect=fake_fetch_project,
+  ) as fetch_project:
+    yield fetch_project
 
 
 @pytest.mark.parametrize("enable_cloud_tracing", [True, False])
@@ -565,9 +556,9 @@ def test_get_gcp_metrics_exporter_none_when_otlp_unavailable(
 @pytest.fixture(autouse=True)
 def _clear_agent_engine_metrics_cache():
   """The memoized agent-engine metrics builder must not leak across tests."""
-  _agent_engine._get_agent_engine_metrics_setup.cache_clear()
+  _agent_engine.get_agent_engine_metrics_setup.cache_clear()
   yield
-  _agent_engine._get_agent_engine_metrics_setup.cache_clear()
+  _agent_engine.get_agent_engine_metrics_setup.cache_clear()
 
 
 def test_agent_engine_uses_only_request_driven_reader(
@@ -581,7 +572,7 @@ def test_agent_engine_uses_only_request_driven_reader(
   )
   fake_state = mock.MagicMock(name="metrics_state")
   monkeypatch.setattr(
-      "google.adk.telemetry.google_cloud._get_agent_engine_metrics_setup",
+      "google.adk.telemetry._agent_engine.get_agent_engine_metrics_setup",
       lambda: fake_state,
   )
   monkeypatch.setattr(

@@ -903,7 +903,7 @@ async def test_request_confirmation_processor_dynamic_success():
             [],
             {"param1": "test"},
             {"param1": "test"},
-            "is not registered",
+            r"^Tool 'mock_tool' is not registered\.$",
         ),
         (
             [FunctionTool(mock_tool, require_confirmation=False)],

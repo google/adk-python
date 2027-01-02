@@ -73,8 +73,8 @@ class _Harness:
   def __init__(self, period_s: float = _PERIOD_S, floor_s: float = _FLOOR_S):
     self.t: list[float] = [0.0]
     self.exporter: _RecordingExporter = _RecordingExporter(self.t)
-    self.reader: _metrics._RequestDrivenMetricReader = (
-        _metrics._RequestDrivenMetricReader(
+    self.reader: _metrics.RequestDrivenMetricReader = (
+        _metrics.RequestDrivenMetricReader(
             self.exporter,
             export_interval_millis=period_s * 1000.0,
             floor_millis=floor_s * 1000.0,

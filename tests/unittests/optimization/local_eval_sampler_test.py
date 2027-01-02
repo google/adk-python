@@ -303,7 +303,8 @@ def test_init_registers_custom_metrics(mocker):
 
 
 @pytest.mark.asyncio
-async def test_evaluate_agent(mocker):
+@pytest.mark.parametrize("enable_sse_streaming", [False, True])
+async def test_evaluate_agent(mocker, enable_sse_streaming):
   # Mocking LocalEvalService and its methods
   mock_eval_service_cls = mocker.patch(
       "google.adk.optimization.local_eval_sampler.LocalEvalService"
@@ -337,7 +338,7 @@ async def test_evaluate_agent(mocker):
 
   # Initialize Interface
   config = LocalEvalSamplerConfig(
-      eval_config=EvalConfig(),
+      eval_config=EvalConfig(enable_sse_streaming=enable_sse_streaming),
       app_name="test_app",
       train_eval_set="train_set",
       train_eval_case_ids=["t1"],
@@ -355,7 +356,9 @@ async def test_evaluate_agent(mocker):
           app_name="test_app",
           eval_set_id="train_set",
           eval_case_ids=["t1"],
-          inference_config=InferenceConfig(),
+          inference_config=InferenceConfig(
+              enable_sse_streaming=enable_sse_streaming
+          ),
       )
   )
   mock_eval_service.evaluate.assert_called_once_with(

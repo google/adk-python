@@ -91,11 +91,13 @@ no effect and produces no warning.
 The following details decide whether an action reaches the agent that should
 react to it:
 
-*   A callback can lose its actions. In a `before_agent_callback` or an
-    `after_agent_callback`, ADK emits an event only when the callback returns
-    content or writes to `ctx.state`. ADK drops an action set by a callback
-    that does neither, because no event carries it, so set actions from a tool
-    when you can.
+*   In a `before_agent_callback` or an `after_agent_callback`, ADK emits an
+    event that carries the actions the callback sets, even when the callback
+    returns no content and does not write to `ctx.state`. Setting `escalate`
+    in a `before_agent_callback` does not skip the agent: an enclosing
+    `LoopAgent` lets the agent run once and then stops. A `ParallelAgent`
+    whose direct sub-agent escalates cancels all of its branches, that one
+    included. To skip the agent, return content from the callback.
 *   When the model calls several tools in one step, ADK merges their responses
     into one event and merges their actions as well. A field set by one tool
     then applies to the whole merged event. If one of three tools sets

@@ -69,6 +69,12 @@ logger = logging.getLogger("google_adk." + __name__)
 AGENT_REGISTRY_BASE_URL = "https://agentregistry.googleapis.com/v1"
 AGENT_REGISTRY_MTLS_BASE_URL = "https://agentregistry.mtls.googleapis.com/v1"
 
+# WIF (external_account), impersonated, and service-account credentials have
+# requires_scopes=True and no default scopes, so google.auth.default() must be
+# given a scope explicitly or token refresh fails with 400 INVALID_ARGUMENT /
+# invalid_scope.
+_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+
 _TRANSPORT_MAPPING = {
     "HTTP_JSON": _compat.TP_HTTP_JSON,
     "JSONRPC": _compat.TP_JSONRPC,
@@ -385,7 +391,7 @@ class AgentRegistry:
   def _connect(self) -> None:
     """Loads default credentials and configures the session that uses them."""
     try:
-      credentials, _ = google.auth.default()
+      credentials, _ = google.auth.default(scopes=[_CLOUD_PLATFORM_SCOPE])
     except google.auth.exceptions.DefaultCredentialsError as e:
       raise RuntimeError(
           f"Failed to get default Google Cloud credentials: {e}"
@@ -705,6 +711,11 @@ class AgentRegistry:
       clean = "_" + clean
     return clean
 
+  def _clean_agent_name(self, name: str) -> str:
+    """Cleans a name and avoids "user", which BaseAgent reserves."""
+    clean = self._clean_name(name)
+    return "agent_user" if clean == "user" else clean
+
   # --- MCP Server Methods ---
 
   def list_mcp_servers(
@@ -982,7 +993,7 @@ class AgentRegistry:
     if card.get("type") == "A2A_AGENT_CARD" and card_content:
       agent_card = _compat.parse_agent_card(card_content)
       # Clean the name to be a valid identifier
-      name = self._clean_name(agent_card.name)
+      name = self._clean_agent_name(agent_card.name)
 
       return RemoteA2aAgent(
           name=name,
@@ -993,7 +1004,7 @@ class AgentRegistry:
           auth_credential=auth_credential,
       )
 
-    name = self._clean_name(agent_info.get("displayName", agent_name))
+    name = self._clean_agent_name(agent_info.get("displayName", agent_name))
     description = agent_info.get("description", "")
     version = agent_info.get("version", "")
 

@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 
 from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import InvocationContext
-from google.adk.events._abort_events import _build_abort_events
+from google.adk.events._abort_events import build_abort_events
 from google.adk.events._node_path_builder import NodePathBuilder
 from google.adk.events.event import Event
 from google.adk.events.event import NodeInfo
@@ -1397,7 +1397,7 @@ def test_abort_seal_rehydrates_static_and_dynamic_children() -> None:
       node_info=NodeInfo(path="wf@1/other_branch@1/peer@1", run_id="1"),
   )
   history = [partial_out, interrupt_ev, sibling_ev, peer_ev]
-  seals = _build_abort_events(
+  seals = build_abort_events(
       history,
       invocation_id="inv-1",
       root_agent_name="wf",
