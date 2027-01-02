@@ -2501,6 +2501,380 @@ def test_delete_session(test_app, create_test_session):
   logger.info("Session deleted successfully")
 
 
+async def test_delete_session_aborts_active_run(
+    create_test_session,
+    mock_session_service,
+    mock_agent_loader,
+    mock_eval_sets_manager,
+    mock_eval_set_results_manager,
+    monkeypatch,
+):
+  """Deleting a session while /run is active aborts the live run first."""
+  info = create_test_session
+  captured_contexts = []
+  call_order: list[str] = []
+  side_effect_ran = False
+  tool_in_flight = asyncio.Event()
+
+  monkeypatch.setattr(Runner, "run_async", _ORIGINAL_RUNNER_RUN_ASYNC)
+
+  original_delete_session = mock_session_service.delete_session
+
+  async def recording_delete_session(*args, **kwargs):
+    call_order.append("delete_session")
+    return await original_delete_session(*args, **kwargs)
+
+  monkeypatch.setattr(
+      mock_session_service, "delete_session", recording_delete_session
+  )
+
+  class SlowToolAgent(BaseAgent):
+
+    async def _run_async_impl(self, invocation_context):
+      nonlocal side_effect_ran
+      captured_contexts.append(invocation_context)
+      fc = types.Part.from_function_call(name="slow_tool", args={"q": "test"})
+      fc.function_call.id = "call_run_delete"
+      yield Event(
+          invocation_id=invocation_context.invocation_id,
+          author=self.name,
+          content=types.Content(role="model", parts=[fc]),
+      )
+      tool_in_flight.set()
+      try:
+        await asyncio.wait_for(
+            invocation_context._abort_signal.wait(), timeout=1.0
+        )
+      except asyncio.TimeoutError:
+        pass
+      if invocation_context.is_aborted:
+        call_order.append("run_aborted")
+      else:
+        side_effect_ran = True
+        yield Event(
+            invocation_id=invocation_context.invocation_id,
+            author=self.name,
+            content=types.Content(
+                role="model", parts=[types.Part.from_text(text="DONE.")]
+            ),
+        )
+
+  slow_agent = SlowToolAgent(name="slow_tool_agent", sub_agents=[])
+  monkeypatch.setattr(
+      mock_agent_loader, "load_agent", lambda app_name: slow_agent
+  )
+
+  client = _create_test_client(
+      mock_session_service,
+      InMemoryArtifactService(),
+      InMemoryMemoryService(),
+      mock_agent_loader,
+      mock_eval_sets_manager,
+      mock_eval_set_results_manager,
+  )
+  app = client.app
+  run_handler = None
+  delete_handler = None
+  for route in app.routes:
+    if route.path == "/run":
+      run_handler = route.endpoint
+    elif (
+        route.path == "/apps/{app_name}/users/{user_id}/sessions/{session_id}"
+        and "DELETE" in getattr(route, "methods", set())
+    ):
+      delete_handler = route.endpoint
+  assert run_handler is not None
+  assert delete_handler is not None
+
+  req = RunAgentRequest(
+      app_name=info["app_name"],
+      user_id=info["user_id"],
+      session_id=info["session_id"],
+      new_message={"role": "user", "parts": [{"text": "Run slow tool"}]},
+      streaming=False,
+  )
+
+  async def receive():
+    await asyncio.Event().wait()
+
+  request = starlette.requests.Request(
+      {
+          "type": "http",
+          "method": "POST",
+          "path": "/run",
+          "headers": [],
+          "asgi": {"spec_version": "2.1"},
+      },
+      receive=receive,
+  )
+
+  run_task = asyncio.create_task(run_handler(req, request))
+  await tool_in_flight.wait()
+
+  await delete_handler(
+      app_name=info["app_name"],
+      user_id=info["user_id"],
+      session_id=info["session_id"],
+  )
+  run_response = await run_task
+
+  assert run_response.status_code == 200
+  assert len(captured_contexts) == 1
+  assert captured_contexts[0].is_aborted is True
+  assert side_effect_ran is False
+  assert call_order == ["run_aborted", "delete_session"]
+  assert (
+      await mock_session_service.get_session(
+          app_name=info["app_name"],
+          user_id=info["user_id"],
+          session_id=info["session_id"],
+      )
+      is None
+  )
+
+
+async def test_delete_session_aborts_active_run_sse(
+    create_test_session,
+    mock_session_service,
+    mock_agent_loader,
+    mock_eval_sets_manager,
+    mock_eval_set_results_manager,
+    monkeypatch,
+):
+  """Deleting a session while /run_sse is active aborts the live run first."""
+  info = create_test_session
+  captured_contexts = []
+  call_order: list[str] = []
+  side_effect_ran = False
+  tool_in_flight = asyncio.Event()
+
+  monkeypatch.setattr(Runner, "run_async", _ORIGINAL_RUNNER_RUN_ASYNC)
+
+  original_delete_session = mock_session_service.delete_session
+
+  async def recording_delete_session(*args, **kwargs):
+    call_order.append("delete_session")
+    return await original_delete_session(*args, **kwargs)
+
+  monkeypatch.setattr(
+      mock_session_service, "delete_session", recording_delete_session
+  )
+
+  class SlowToolAgent(BaseAgent):
+
+    async def _run_async_impl(self, invocation_context):
+      nonlocal side_effect_ran
+      captured_contexts.append(invocation_context)
+      fc = types.Part.from_function_call(name="slow_tool", args={"q": "test"})
+      fc.function_call.id = "call_sse_delete"
+      yield Event(
+          invocation_id=invocation_context.invocation_id,
+          author=self.name,
+          content=types.Content(role="model", parts=[fc]),
+      )
+      tool_in_flight.set()
+      try:
+        await asyncio.wait_for(
+            invocation_context._abort_signal.wait(), timeout=1.0
+        )
+      except asyncio.TimeoutError:
+        pass
+      if invocation_context.is_aborted:
+        call_order.append("run_aborted")
+      else:
+        side_effect_ran = True
+        yield Event(
+            invocation_id=invocation_context.invocation_id,
+            author=self.name,
+            content=types.Content(
+                role="model", parts=[types.Part.from_text(text="DONE.")]
+            ),
+        )
+
+  slow_agent = SlowToolAgent(name="slow_tool_agent", sub_agents=[])
+  monkeypatch.setattr(
+      mock_agent_loader, "load_agent", lambda app_name: slow_agent
+  )
+
+  client = _create_test_client(
+      mock_session_service,
+      InMemoryArtifactService(),
+      InMemoryMemoryService(),
+      mock_agent_loader,
+      mock_eval_sets_manager,
+      mock_eval_set_results_manager,
+  )
+  app = client.app
+  run_sse_handler = None
+  delete_handler = None
+  for route in app.routes:
+    if route.path == "/run_sse":
+      run_sse_handler = route.endpoint
+    elif (
+        route.path == "/apps/{app_name}/users/{user_id}/sessions/{session_id}"
+        and "DELETE" in getattr(route, "methods", set())
+    ):
+      delete_handler = route.endpoint
+  assert run_sse_handler is not None
+  assert delete_handler is not None
+
+  req = RunAgentRequest(
+      app_name=info["app_name"],
+      user_id=info["user_id"],
+      session_id=info["session_id"],
+      new_message={"role": "user", "parts": [{"text": "Run slow tool"}]},
+      streaming=True,
+  )
+
+  async def receive():
+    await asyncio.Event().wait()
+
+  async def send(message):
+    del message
+
+  scope = {"type": "http", "asgi": {"spec_version": "2.1"}}
+  request = starlette.requests.Request(scope, receive=receive)
+  response = await run_sse_handler(req, request)
+
+  sse_task = asyncio.create_task(
+      response(
+          scope,
+          receive,
+          send,
+      )
+  )
+  await tool_in_flight.wait()
+
+  await delete_handler(
+      app_name=info["app_name"],
+      user_id=info["user_id"],
+      session_id=info["session_id"],
+  )
+  await sse_task
+
+  assert len(captured_contexts) == 1
+  assert captured_contexts[0].is_aborted is True
+  assert side_effect_ran is False
+  assert call_order == ["run_aborted", "delete_session"]
+  assert (
+      await mock_session_service.get_session(
+          app_name=info["app_name"],
+          user_id=info["user_id"],
+          session_id=info["session_id"],
+      )
+      is None
+  )
+
+
+async def test_delete_session_abort_timeout_returns_409(
+    create_test_session,
+    mock_session_service,
+    mock_agent_loader,
+    mock_eval_sets_manager,
+    mock_eval_set_results_manager,
+    monkeypatch,
+):
+  """Timing out waiting for a live run to abort leaves the session intact."""
+  info = create_test_session
+  tool_in_flight = asyncio.Event()
+  release_stuck_run = asyncio.Event()
+
+  monkeypatch.setattr(Runner, "run_async", _ORIGINAL_RUNNER_RUN_ASYNC)
+  monkeypatch.setattr(
+      api_server_module.ApiServer._abort_live_session_runs,
+      "__defaults__",
+      (0.01,),
+  )
+
+  class StuckToolAgent(BaseAgent):
+
+    async def _run_async_impl(self, invocation_context):
+      fc = types.Part.from_function_call(name="stuck_tool", args={"q": "test"})
+      fc.function_call.id = "call_sse_delete_stuck"
+      yield Event(
+          invocation_id=invocation_context.invocation_id,
+          author=self.name,
+          content=types.Content(role="model", parts=[fc]),
+      )
+      tool_in_flight.set()
+      await release_stuck_run.wait()
+
+  stuck_agent = StuckToolAgent(name="stuck_tool_agent", sub_agents=[])
+  monkeypatch.setattr(
+      mock_agent_loader, "load_agent", lambda app_name: stuck_agent
+  )
+
+  client = _create_test_client(
+      mock_session_service,
+      InMemoryArtifactService(),
+      InMemoryMemoryService(),
+      mock_agent_loader,
+      mock_eval_sets_manager,
+      mock_eval_set_results_manager,
+  )
+  app = client.app
+  run_sse_handler = None
+  delete_handler = None
+  for route in app.routes:
+    if route.path == "/run_sse":
+      run_sse_handler = route.endpoint
+    elif (
+        route.path == "/apps/{app_name}/users/{user_id}/sessions/{session_id}"
+        and "DELETE" in getattr(route, "methods", set())
+    ):
+      delete_handler = route.endpoint
+  assert run_sse_handler is not None
+  assert delete_handler is not None
+
+  req = RunAgentRequest(
+      app_name=info["app_name"],
+      user_id=info["user_id"],
+      session_id=info["session_id"],
+      new_message={"role": "user", "parts": [{"text": "Run stuck tool"}]},
+      streaming=True,
+  )
+
+  async def receive():
+    await asyncio.Event().wait()
+
+  async def send(message):
+    del message
+
+  scope = {"type": "http", "asgi": {"spec_version": "2.1"}}
+  request = starlette.requests.Request(scope, receive=receive)
+  response = await run_sse_handler(req, request)
+
+  sse_task = asyncio.create_task(
+      response(
+          scope,
+          receive,
+          send,
+      )
+  )
+  await tool_in_flight.wait()
+
+  try:
+    with pytest.raises(HTTPException) as delete_exc:
+      await delete_handler(
+          app_name=info["app_name"],
+          user_id=info["user_id"],
+          session_id=info["session_id"],
+      )
+    assert delete_exc.value.status_code == 409
+    assert "Timed out waiting for live runs to abort" in delete_exc.value.detail
+    assert (
+        await mock_session_service.get_session(
+            app_name=info["app_name"],
+            user_id=info["user_id"],
+            session_id=info["session_id"],
+        )
+        is not None
+    )
+  finally:
+    release_stuck_run.set()
+    await sse_task
+
+
 def test_update_session(test_app, create_test_session):
   """Test patching a session state."""
   info = create_test_session

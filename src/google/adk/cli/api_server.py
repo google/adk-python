@@ -2068,6 +2068,7 @@ class ApiServer:
     async def delete_session(
         app_name: str, user_id: str, session_id: str
     ) -> None:
+      await self._abort_live_session_runs(app_name, user_id, session_id)
       await self.session_service.delete_session(
           app_name=app_name, user_id=user_id, session_id=session_id
       )
