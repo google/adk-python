@@ -83,7 +83,33 @@ def ensure_part(artifact: types.Part | dict[str, Any]) -> types.Part:
 
 
 class BaseArtifactService(ABC):
-  """Abstract base class for artifact services."""
+  """Abstract base class for artifact services.
+
+  Implementations share one behavioral contract, exercised by the shared
+  conformance suite:
+
+  * Artifacts are scoped by app, user, and optionally session. The same
+    filename in different scopes is independent. ``session_id=None`` addresses
+    the user scope shared with the ``user:`` filename prefix.
+  * Saving returns the new version, starting at 0 and incrementing by 1 for
+    each save. Missing artifacts, missing or out-of-range versions, and
+    negative version numbers are reported as ``None`` when loading metadata or
+    payloads, and as an empty list when listing versions.
+  * Deleting an artifact removes all of its versions and is a no-op when the
+    artifact does not exist.
+  * Payloads, ``custom_metadata``, MIME types, and display names survive a
+    save/load round trip. A part with no payload, or a ``file_data`` without a
+    ``file_uri``, raises ``InputValidationError``.
+  * ``file_data`` URIs with the ``artifact://`` scheme reference another
+    artifact. References are validated on save to stay within the caller's
+    app, user, and session scope, and resolved on load up to a bounded depth.
+    Self-references and chains past the depth limit raise
+    ``InputValidationError``.
+  * Flat-namespace backends reject a session ID whose first path segment is
+    the reserved value ``user``; backends with separate session and user
+    subtrees may accept it. Known divergences from this contract are recorded
+    in the conformance registry with a written reason.
+  """
 
   @abstractmethod
   async def save_artifact(
@@ -113,11 +139,18 @@ class BaseArtifactService(ABC):
         this method will associate the ``file_data`` with the artifact if
         necessary.
       session_id: The session ID. If `None`, the artifact is user-scoped.
+        Flat-namespace backends reject a session ID whose first path segment is
+        the reserved value ``user``.
       custom_metadata: custom metadata to associate with the artifact.
 
     Returns:
       The revision ID. The first version of the artifact has a revision ID of 0.
       This is incremented by 1 after each successful save.
+
+    Raises:
+      InputValidationError: If the artifact has no payload, a ``file_data``
+        part has no ``file_uri``, or an ``artifact://`` reference is malformed
+        or escapes the caller's scope.
     """
 
   @abstractmethod
@@ -144,7 +177,14 @@ class BaseArtifactService(ABC):
         returned.
 
     Returns:
-      The artifact or None if not found.
+      The artifact or None if the artifact or requested version is not found,
+      including when ``version`` is negative. An ``artifact://`` reference is
+      resolved to its target.
+
+    Raises:
+      InputValidationError: If an ``artifact://`` reference is malformed,
+        escapes the caller's scope, points at itself, or exceeds the maximum
+        reference depth.
     """
 
   @abstractmethod
@@ -182,7 +222,9 @@ class BaseArtifactService(ABC):
       filename: str,
       session_id: str | None = None,
   ) -> None:
-    """Deletes an artifact.
+    """Deletes every version of an artifact.
+
+    Deleting an artifact that does not exist is a no-op.
 
     Args:
         app_name: The name of the application.
@@ -211,7 +253,8 @@ class BaseArtifactService(ABC):
           artifacts versions.
 
     Returns:
-        A list of all available versions of the artifact.
+        All available versions of the artifact, in ascending order. Returns an
+        empty list if the artifact does not exist.
     """
 
   @abstractmethod
@@ -234,8 +277,9 @@ class BaseArtifactService(ABC):
         the specified session.
 
     Returns:
-      A list of ArtifactVersion objects, each representing a version of the
-      artifact and its associated metadata.
+      A list of ArtifactVersion objects in ascending version order, each
+      representing a version of the artifact and its associated metadata.
+      Returns an empty list if the artifact does not exist.
     """
 
   @abstractmethod
@@ -262,5 +306,6 @@ class BaseArtifactService(ABC):
 
     Returns:
       An ArtifactVersion object containing the metadata of the specified
-      artifact version, or `None` if the artifact version is not found.
+      artifact version, or `None` if the artifact or version is not found,
+      including when ``version`` is negative.
     """
