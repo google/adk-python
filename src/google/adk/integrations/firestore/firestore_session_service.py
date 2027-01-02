@@ -621,11 +621,8 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
       if snap.exists:
         transaction.update(session_ref, {"status": "DELETING"})
 
-    try:
-      transaction_obj = self.client.transaction()
-      await _mark_deleting_txn(transaction_obj)
-    except Exception:
-      pass
+    transaction_obj = self.client.transaction()
+    await _mark_deleting_txn(transaction_obj)
 
     events_ref = session_ref.collection(self.events_collection)
 

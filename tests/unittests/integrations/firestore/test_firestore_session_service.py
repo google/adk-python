@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 import contextlib
+import copy
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
@@ -38,6 +40,7 @@ from google.adk.integrations.firestore.firestore_session_service import Firestor
 from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.sessions.session import Session
 from google.adk.utils import _client_labels_utils
+from google.api_core.exceptions import ServiceUnavailable
 from google.api_core.gapic_v1 import client_info as gapic_client_info
 from google.cloud import firestore
 from google.cloud.firestore_v1 import _helpers as firestore_helpers
@@ -261,9 +264,10 @@ async def test_delete_session(mock_firestore_client):
 
   events_ref.stream.return_value = to_async_iter([event_doc])
 
-  await service.delete_session(
-      app_name=app_name, user_id=user_id, session_id=session_id
-  )
+  with mock.patch("google.cloud.firestore.async_transactional", lambda x: x):
+    await service.delete_session(
+        app_name=app_name, user_id=user_id, session_id=session_id
+    )
 
   events_ref.stream.assert_called_once()
   mock_firestore_client.batch.assert_called_once()
@@ -1446,9 +1450,10 @@ async def test_delete_session_batching(mock_firestore_client):
 
   batch = mock_firestore_client.batch.return_value
 
-  await service.delete_session(
-      app_name=app_name, user_id=user_id, session_id=session_id
-  )
+  with mock.patch("google.cloud.firestore.async_transactional", lambda x: x):
+    await service.delete_session(
+        app_name=app_name, user_id=user_id, session_id=session_id
+    )
 
   assert batch.commit.call_count == 2
   assert batch.delete.call_count == 501
@@ -2013,3 +2018,250 @@ def test_init_default_client_ignores_scoped_client_label_context(
       f"google-adk/{version.__version__} "
       f"google-adk-firestore-session/{version.__version__}"
   )
+
+
+class _DeleteGuardFakeSnapshot:
+
+  def __init__(self, exists: bool, data: dict[str, object] | None = None):
+    self.exists = exists
+    self._data = copy.deepcopy(data)
+
+  def to_dict(self) -> dict[str, object] | None:
+    return copy.deepcopy(self._data)
+
+
+class _DeleteGuardFakeEventRef:
+
+  def __init__(self, backend: "_DeleteGuardFakeBackend", event_id: str):
+    self.backend = backend
+    self.id = event_id
+
+
+class _DeleteGuardFakeEventSnap:
+
+  def __init__(self, reference: _DeleteGuardFakeEventRef):
+    self.reference = reference
+
+
+class _DeleteGuardFakeEventsCollection:
+
+  def __init__(self, backend: "_DeleteGuardFakeBackend"):
+    self.backend = backend
+
+  def document(self, event_id: str) -> _DeleteGuardFakeEventRef:
+    return _DeleteGuardFakeEventRef(self.backend, event_id)
+
+  async def stream(self):
+    self.backend.stream_calls += 1
+    for event_id in list(self.backend.events):
+      yield _DeleteGuardFakeEventSnap(self.document(event_id))
+
+
+class _DeleteGuardFakeSessionRef:
+
+  def __init__(self, backend: "_DeleteGuardFakeBackend"):
+    self.backend = backend
+
+  def collection(self, name: str) -> _DeleteGuardFakeEventsCollection:
+    assert name == "events"
+    return self.backend.event_collection
+
+  async def get(self, transaction=None) -> _DeleteGuardFakeSnapshot:
+    del transaction
+    return _DeleteGuardFakeSnapshot(
+        self.backend.session_exists, self.backend.session_doc
+    )
+
+  async def delete(self) -> None:
+    self.backend.parent_delete_started.set()
+    await self.backend.allow_parent_delete.wait()
+    self.backend.session_exists = False
+    self.backend.session_doc = None
+
+
+class _DeleteGuardFakeGenericRef:
+
+  def collection(self, name: str) -> "_DeleteGuardFakeGenericRef":
+    del name
+    return _DeleteGuardFakeGenericRef()
+
+  def document(self, name: str) -> "_DeleteGuardFakeGenericRef":
+    del name
+    return _DeleteGuardFakeGenericRef()
+
+
+class _DeleteGuardFakeCollection:
+
+  def __init__(
+      self, backend: "_DeleteGuardFakeBackend", path: tuple[str, ...] = ()
+  ):
+    self.backend = backend
+    self.path = path
+
+  def document(self, name: str):
+    next_path = self.path + (name,)
+    if next_path == (
+        "adk-session",
+        "app",
+        "users",
+        "user",
+        "sessions",
+        "session",
+    ):
+      return self.backend.session_ref
+    if next_path[0] == "adk-session":
+      return _DeleteGuardFakeCollection(self.backend, next_path)
+    return _DeleteGuardFakeGenericRef()
+
+  def collection(self, name: str) -> "_DeleteGuardFakeCollection":
+    return _DeleteGuardFakeCollection(self.backend, self.path + (name,))
+
+
+class _DeleteGuardFakeBatch:
+
+  def __init__(self, backend: "_DeleteGuardFakeBackend"):
+    self.backend = backend
+    self.deletions: list[_DeleteGuardFakeEventRef] = []
+
+  def delete(self, reference: _DeleteGuardFakeEventRef) -> None:
+    self.deletions.append(reference)
+
+  async def commit(self) -> None:
+    for reference in self.deletions:
+      self.backend.events.pop(reference.id, None)
+
+
+class _DeleteGuardFakeTransaction:
+  _max_attempts = 1
+  _read_only = False
+
+  def __init__(self, backend: "_DeleteGuardFakeBackend", number: int):
+    self.backend = backend
+    self.number = number
+    self.updates: list[tuple[object, dict[str, object]]] = []
+    self.sets: list[tuple[object, dict[str, object]]] = []
+    self._id: str | None = None
+
+  def _clean_up(self) -> None:
+    self.updates.clear()
+    self.sets.clear()
+
+  async def _begin(self, retry_id=None) -> str:
+    del retry_id
+    self._id = f"txn-{self.number}"
+    return self._id
+
+  def update(self, reference: object, values: dict[str, object]) -> None:
+    self.updates.append((reference, copy.deepcopy(values)))
+
+  def set(self, reference: object, values: dict[str, object]) -> None:
+    self.sets.append((reference, copy.deepcopy(values)))
+
+  async def _commit(self) -> None:
+    if self.backend.fail_delete_guard and self.number == 1:
+      raise ServiceUnavailable("failed to mark session DELETING")
+    for reference, values in self.updates:
+      if reference is self.backend.session_ref:
+        assert self.backend.session_doc is not None
+        self.backend.session_doc.update(values)
+    for reference, values in self.sets:
+      if isinstance(reference, _DeleteGuardFakeEventRef):
+        self.backend.events[reference.id] = copy.deepcopy(values)
+
+  async def _rollback(self) -> None:
+    self._clean_up()
+
+
+class _DeleteGuardFakeBackend:
+
+  def __init__(self, *, fail_delete_guard: bool, session_exists: bool = True):
+    self.fail_delete_guard = fail_delete_guard
+    self.session_exists = session_exists
+    self.session_doc: dict[str, object] | None = (
+        {"revision": 0} if session_exists else None
+    )
+    self.events: dict[str, dict[str, object]] = {
+        "old-event": {"event_data": "old"}
+    }
+    self.stream_calls = 0
+    self.parent_delete_started = asyncio.Event()
+    self.allow_parent_delete = asyncio.Event()
+    self.event_collection = _DeleteGuardFakeEventsCollection(self)
+    self.session_ref = _DeleteGuardFakeSessionRef(self)
+    self.transaction_count = 0
+
+  def collection(self, name: str) -> _DeleteGuardFakeCollection:
+    return _DeleteGuardFakeCollection(self, (name,))
+
+  def batch(self) -> _DeleteGuardFakeBatch:
+    return _DeleteGuardFakeBatch(self)
+
+  def transaction(self) -> _DeleteGuardFakeTransaction:
+    self.transaction_count += 1
+    return _DeleteGuardFakeTransaction(self, self.transaction_count)
+
+
+@pytest.mark.asyncio
+async def test_delete_session_aborts_when_deleting_guard_fails():
+  """A failed DELETING-guard transaction aborts delete_session without deleting."""
+  backend = _DeleteGuardFakeBackend(fail_delete_guard=True)
+  backend.allow_parent_delete.set()
+  service = FirestoreSessionService(client=backend)
+
+  with pytest.raises(
+      ServiceUnavailable, match="failed to mark session DELETING"
+  ):
+    await service.delete_session(
+        app_name="app", user_id="user", session_id="session"
+    )
+
+  assert backend.session_exists is True
+  assert backend.session_doc == {"revision": 0}
+  assert backend.stream_calls == 0
+  assert list(backend.events) == ["old-event"]
+
+
+@pytest.mark.asyncio
+async def test_delete_session_guard_blocks_concurrent_append():
+  """When the DELETING guard commits, a concurrent append fails and leaves no orphan."""
+  backend = _DeleteGuardFakeBackend(fail_delete_guard=False)
+  service = FirestoreSessionService(client=backend)
+  session = Session(id="session", app_name="app", user_id="user")
+
+  delete_task = asyncio.create_task(
+      service.delete_session(
+          app_name="app", user_id="user", session_id="session"
+      )
+  )
+  await asyncio.wait_for(backend.parent_delete_started.wait(), timeout=2)
+  assert not backend.events
+
+  with pytest.raises(ValueError, match="currently being deleted"):
+    await service.append_event(
+        session,
+        Event(id="new-event", invocation_id="invocation", author="user"),
+    )
+
+  backend.allow_parent_delete.set()
+  await asyncio.wait_for(delete_task, timeout=2)
+
+  assert backend.session_exists is False
+  assert not backend.events
+
+
+@pytest.mark.asyncio
+async def test_delete_session_nonexistent_session_cleans_up_idempotently():
+  """Deleting a missing session does not fail the guard and still sweeps events."""
+  backend = _DeleteGuardFakeBackend(
+      fail_delete_guard=False, session_exists=False
+  )
+  backend.allow_parent_delete.set()
+  service = FirestoreSessionService(client=backend)
+
+  await service.delete_session(
+      app_name="app", user_id="user", session_id="session"
+  )
+
+  assert backend.session_exists is False
+  assert backend.stream_calls == 1
+  assert not backend.events
