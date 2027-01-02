@@ -132,8 +132,8 @@ class SequentialAgent(BaseAgent):
           if ctx.should_pause_invocation(event):
             pause_invocation = True
 
-      # Skip the rest of the sub-agents if the invocation is paused.
-      if pause_invocation:
+      # Skip the rest of the sub-agents if the invocation is paused or ended.
+      if pause_invocation or ctx.end_invocation:
         return
 
       # Reset the flag for the next sub-agent.
@@ -215,3 +215,5 @@ class SequentialAgent(BaseAgent):
       async with Aclosing(sub_agent.run_live(ctx)) as agen:
         async for event in agen:
           yield event
+      if ctx.end_invocation:
+        return

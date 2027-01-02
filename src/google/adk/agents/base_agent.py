@@ -431,12 +431,15 @@ class BaseAgent(BaseNode, abc.ABC):
     async def _run() -> AsyncGenerator[Event, None]:
       before_callback_completed = False
       after_callback_called = False
+      bypassed_by_callback = False
       try:
         event = await self._handle_before_agent_callback(ctx)
         before_callback_completed = True
         if event:
           yield event
         if ctx.end_invocation:
+          # Content returned by before_agent_callback only skips this agent.
+          bypassed_by_callback = event is not None and event.content is not None
           return
 
         async with Aclosing(impl_fn(ctx)) as agen:
@@ -468,6 +471,9 @@ class BaseAgent(BaseNode, abc.ABC):
       except Exception as e:
         await self._handle_agent_error_callback(ctx, e)
         raise
+      finally:
+        if ctx.end_invocation and not bypassed_by_callback:
+          parent_context.end_invocation = True
 
     # The scope is entered out here rather than inside `_run`, so that its
     # span is not opened and closed by whoever happens to drive the generator,
