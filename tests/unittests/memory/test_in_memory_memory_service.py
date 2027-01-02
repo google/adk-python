@@ -19,6 +19,7 @@ import unicodedata
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.memory import SqliteMemoryService
+from google.adk.memory import in_memory_memory_service
 from google.adk.memory.base_memory_service import BaseMemoryService
 from google.adk.memory.base_memory_service import SearchMemoryResponse
 from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
@@ -1810,3 +1811,44 @@ async def test_rewind_of_a_turn_stored_ahead_of_older_turns_keeps_them():
   assert await _texts_for(memory_service, 'baker') == [
       'address is baker street'
   ]
+
+
+@pytest.mark.asyncio
+async def test_search_memory_builds_only_the_entries_it_returns(monkeypatch):
+  """Searching ranks every match but materializes only the ten it returns."""
+  memory_service = InMemoryMemoryService()
+  events = [
+      Event(
+          author='user',
+          content=types.Content(
+              parts=[types.Part(text=f'note {i} about python testing')]
+          ),
+      )
+      for i in range(50)
+  ]
+  await memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, events=events
+  )
+
+  built = []
+  entry = in_memory_memory_service.MemoryEntry
+
+  def counting_entry(**kwargs):
+    built.append(kwargs['id'])
+    return entry(**kwargs)
+
+  monkeypatch.setattr(in_memory_memory_service, 'MemoryEntry', counting_entry)
+  response = await memory_service.search_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, query='python testing'
+  )
+  monkeypatch.undo()
+
+  assert len(response.memories) == 10
+  assert len(built) == 10
+
+  # The returned entries stay independent of stored memory.
+  response.memories[0].content.parts[0].text = 'changed'
+  again = await memory_service.search_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, query='python testing'
+  )
+  assert again.memories[0].content.parts[0].text != 'changed'
