@@ -81,6 +81,7 @@ from ..artifacts.base_artifact_service import BaseArtifactService
 from ..auth.auth_credential import _redact_credential_secrets
 from ..auth.credential_service.base_credential_service import BaseCredentialService
 from ..errors._invocation_not_found_error import InvocationNotFoundError
+from ..errors._session_persistence_error import SessionPersistenceError
 from ..errors._stale_session_error import StaleSessionError
 from ..errors.already_exists_error import AlreadyExistsError
 from ..errors.input_validation_error import InputValidationError
@@ -2475,6 +2476,14 @@ class ApiServer:
             return [public_event(event) async for event in agen]
         except SessionNotFoundError as e:
           raise HTTPException(status_code=404, detail=str(e)) from e
+        except StaleSessionError as e:
+          raise HTTPException(status_code=409, detail=str(e)) from e
+        except SessionPersistenceError as e:
+          if isinstance(e.__cause__, StaleSessionError):
+            raise HTTPException(
+                status_code=409, detail=str(e) or str(e.__cause__)
+            ) from e
+          raise
         finally:
           live_run.finished.set()
           self._unregister_live_session_run(
