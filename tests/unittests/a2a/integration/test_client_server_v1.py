@@ -16,9 +16,12 @@
 
 from __future__ import annotations
 
+import json
+
 from a2a.types import Artifact
 from a2a.types import TaskArtifactUpdateEvent
 from google.adk.a2a import _compat
+from google.adk.a2a.agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from google.adk.a2a.executor.config import A2aAgentExecutorConfig
 from google.adk.a2a.executor.interceptors.include_artifacts_in_a2a_event import include_artifacts_in_a2a_event_interceptor
 from google.adk.agents.remote_a2a_agent import A2A_METADATA_PREFIX
@@ -218,6 +221,7 @@ async def _run_client(agent, *, message_text: str = "Hi"):
       parts=[types.Part(text=message_text)], role="user"
   )
 
+  events = []
   texts = []
   artifact_deltas = []
   func_calls = []
@@ -225,6 +229,7 @@ async def _run_client(agent, *, message_text: str = "Hi"):
   async for event in client_runner.run_async(
       user_id="test_user", session_id="test_session", new_message=new_message
   ):
+    events.append(event)
     if event.content and event.content.parts:
       for part in event.content.parts:
         if part.text:
@@ -235,6 +240,7 @@ async def _run_client(agent, *, message_text: str = "Hi"):
     if event.actions and event.actions.artifact_delta:
       artifact_deltas.append(event.actions.artifact_delta)
   return {
+      "events": events,
       "texts": texts,
       "artifact_deltas": artifact_deltas,
       "func_calls": func_calls,
@@ -847,3 +853,76 @@ async def test_make_stream_normalizer_accumulates_status_history():
   # the latest status is applied to the running task.
   final_task, _ = results[2]
   assert final_task.status.state == pb.TASK_STATE_COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["unary", "streaming"])
+@pytest.mark.parametrize("use_legacy", [False, True], ids=["new", "legacy"])
+async def test_non_legacy_client_activates_new_integration_executor(
+    streaming: bool, use_legacy: bool
+):
+  """Non-legacy RemoteA2aAgent activates the new executor on a 1.x server."""
+  from a2a.client.client_factory import ClientFactory
+  from a2a.server.tasks import InMemoryTaskStore
+  from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
+  from google.adk.agents.remote_a2a_agent import RemoteA2aAgent
+  import httpx
+  from starlette.applications import Starlette
+
+  from .server import FakeRunnerV1
+
+  received = []
+  card = _compat.build_agent_card(
+      name="remote_agent",
+      description="remote agent",
+      version="0.0.1",
+      url="http://test",
+      protocol_binding=_compat.TP_JSONRPC,
+      capabilities={"streaming": streaming, "push_notifications": False},
+  )
+  app = Starlette()
+  _compat.attach_a2a_routes_to_app(
+      app,
+      agent_card=card,
+      agent_executor=A2aAgentExecutor(
+          runner=FakeRunnerV1(_non_streaming_run_async(received)),
+          force_new_version=False,
+      ),
+      task_store=InMemoryTaskStore(),
+  )
+  rpc_methods: list[str] = []
+
+  async def record_method(request: httpx.Request) -> None:
+    if request.method == "POST":
+      rpc_methods.append(json.loads(request.content)["method"])
+
+  async with app.router.lifespan_context(app):
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        event_hooks={"request": [record_method]},
+    ) as http_client:
+      factory = ClientFactory(
+          config=_compat.make_client_config(
+              httpx_client=http_client, streaming=streaming, polling=False
+          )
+      )
+      agent = RemoteA2aAgent(
+          name="remote_agent",
+          agent_card=card,
+          a2a_client_factory=factory,
+          use_legacy=use_legacy,
+      )
+      result = await _run_client(agent)
+
+  assert len(received) == 1
+  assert rpc_methods == ["SendStreamingMessage" if streaming else "SendMessage"]
+  assert "Hello world" in result["texts"]
+  has_v2 = any(
+      _NEW_A2A_ADK_INTEGRATION_EXTENSION
+      in (e.custom_metadata or {})
+      .get(A2A_METADATA_PREFIX + "response", {})
+      .get("metadata", {})
+      for e in result["events"]
+  )
+  assert has_v2 is (not use_legacy)
