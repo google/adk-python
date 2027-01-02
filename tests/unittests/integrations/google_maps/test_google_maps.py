@@ -121,6 +121,8 @@ class TestCompassBearingAndCoordinates(unittest.TestCase):
     self.assertFalse(validate_coordinates(95.0, -122.0))
     self.assertFalse(validate_coordinates(37.0, -190.0))
     self.assertFalse(validate_coordinates(math.nan, -122.0))
+    self.assertFalse(validate_coordinates(True, -122.0))
+    self.assertFalse(validate_coordinates(37.0, False))
     self.assertIsNone(
         calculate_compass_bearing(95.0, -122.0, 37.4220, -122.0841)
     )
