@@ -164,12 +164,15 @@ async def run_input_file(
           if text := ''.join(part.text or '' for part in event.content.parts):
             click.echo(f'[{event.author}]: {text}')
 
+  seconds = None
+  if timeout and input_file.queries:
+    try:
+      seconds = _parse_timeout(timeout)
+    except ValueError as e:
+      raise click.ClickException(str(e)) from e
+
   for query in input_file.queries:
-    if timeout:
-      try:
-        seconds = _parse_timeout(timeout)
-      except ValueError as e:
-        raise click.ClickException(str(e)) from e
+    if seconds is not None:
       try:
         await asyncio.wait_for(execute_query(query), timeout=seconds)
       except asyncio.TimeoutError:
