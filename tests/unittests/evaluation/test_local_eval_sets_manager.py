@@ -823,3 +823,71 @@ class TestLocalEvalSetsManager:
       local_eval_sets_manager.delete_eval_case(
           app_name, eval_set_id, eval_case_id
       )
+
+  def test_local_eval_sets_manager_with_adk_evals_dir_env(
+      self, tmp_path, monkeypatch
+  ):
+    app_name = "my_agent"
+    eval_set_id = "smoke_eval"
+    monkeypatch.setenv("ADK_EVALS_DIR", "evals")
+    manager = LocalEvalSetsManager(agents_dir=str(tmp_path))
+
+    # Missing evals directory raises NotFoundError on list.
+    with pytest.raises(NotFoundError, match=app_name):
+      manager.list_eval_sets(app_name)
+
+    created = manager.create_eval_set(app_name, eval_set_id)
+    assert created.eval_set_id == eval_set_id
+    expected_file = tmp_path / app_name / "evals" / f"{eval_set_id}.evalset.json"
+    assert expected_file.is_file()
+    assert manager.list_eval_sets(app_name) == [eval_set_id]
+    loaded = manager.get_eval_set(app_name, eval_set_id)
+    assert loaded is not None
+    assert loaded.eval_set_id == eval_set_id
+
+  def test_local_eval_sets_manager_with_nested_evals_subdir(self, tmp_path):
+    app_name = "my_agent"
+    eval_dir = tmp_path / app_name / "eval" / "unit"
+    eval_dir.mkdir(parents=True)
+    eval_set = EvalSet(eval_set_id="nested_set", eval_cases=[])
+    (eval_dir / "nested_set.evalset.json").write_text(
+        eval_set.model_dump_json(), encoding="utf-8"
+    )
+
+    manager = LocalEvalSetsManager(
+        agents_dir=str(tmp_path), evals_subdir="eval/unit"
+    )
+    assert manager.list_eval_sets(app_name) == ["nested_set"]
+    assert manager.get_eval_set(app_name, "nested_set") is not None
+
+  @pytest.mark.parametrize(
+      "bad_subdir",
+      [
+          "/tmp/evals",
+          "../outside",
+          "eval/../outside",
+          ".",
+          "C:evals",
+          "nested/C:outside",
+          "a\x00b",
+      ],
+  )
+  def test_local_eval_sets_manager_rejects_invalid_evals_subdir(
+      self, tmp_path, bad_subdir
+  ):
+    with pytest.raises(ValueError, match="ADK_EVALS_DIR"):
+      LocalEvalSetsManager(agents_dir=str(tmp_path), evals_subdir=bad_subdir)
+
+  def test_local_eval_sets_manager_rejects_symlink_escape(
+      self, tmp_path, monkeypatch
+  ):
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    app_dir = tmp_path / "agents" / "my_agent"
+    app_dir.mkdir(parents=True)
+    (app_dir / "evals").symlink_to(outside_dir)
+
+    monkeypatch.setenv("ADK_EVALS_DIR", "evals")
+    manager = LocalEvalSetsManager(agents_dir=str(tmp_path / "agents"))
+    with pytest.raises(ValueError, match="escapes app directory"):
+      manager.list_eval_sets("my_agent")
