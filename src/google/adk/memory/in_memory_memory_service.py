@@ -151,6 +151,20 @@ def _merge_events(
   return merged
 
 
+def _memory_entry(event: Event) -> MemoryEntry:
+    """Returns an independent copy of a matching event, as a search result."""
+    visible_parts = [part for part in event.content.parts if not part.thought]
+    return MemoryEntry(
+        id=event.id,
+        content=event.content.model_copy(
+            deep=True,
+            update={"parts": [part.model_copy(deep=True) for part in visible_parts]},
+        ),
+        author=event.author,
+        timestamp=_utils.format_timestamp(event.timestamp),
+    )
+
+
 class InMemoryMemoryService(BaseMemoryService):
   """An in-memory memory service for prototyping purpose only.
 
@@ -252,7 +266,7 @@ class InMemoryMemoryService(BaseMemoryService):
 
     whole_words_in_query = _extract_words_lower(query)
     words_in_query = _extract_searchable_words(query)
-    scored_memories: list[tuple[int, float, MemoryEntry]] = []
+    scored_memories: list[tuple[int, float, Event]] = []
 
     for session_events in session_event_lists:
       for event in session_events:
@@ -282,24 +296,7 @@ class InMemoryMemoryService(BaseMemoryService):
             )
         )
         if matched_words:
-          scored_memories.append((
-              matched_words,
-              event.timestamp,
-              MemoryEntry(
-                  id=event.id,
-                  content=event.content.model_copy(
-                      deep=True,
-                      update={
-                          "parts": [
-                              part.model_copy(deep=True)
-                              for part in visible_parts
-                          ]
-                      },
-                  ),
-                  author=event.author,
-                  timestamp=_utils.format_timestamp(event.timestamp),
-              ),
-          ))
+          scored_memories.append((matched_words, event.timestamp, event))
 
     # Almost any two sentences share a word, so returning every event that
     # matches at least one query word returns most of the store, and callers
@@ -309,7 +306,8 @@ class InMemoryMemoryService(BaseMemoryService):
     scored_memories.sort(key=lambda scored: (-scored[0], -scored[1]))
     return SearchMemoryResponse(
         memories=[
-            memory for _, _, memory in scored_memories[:_MAX_SEARCH_RESULTS]
+            _memory_entry(event)
+            for _, _, event in scored_memories[:_MAX_SEARCH_RESULTS]
         ]
     )
 
