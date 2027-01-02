@@ -133,6 +133,7 @@ async def run_input_file(
     credential_service: BaseCredentialService,
     input_path: str,
     memory_service: BaseMemoryService | None = None,
+    timeout: str | None = None,
 ) -> Session:
   app = _to_app(agent_or_app, app_name)
   runner = Runner(
@@ -149,7 +150,8 @@ async def run_input_file(
   session = await session_service.create_session(
       app_name=app_name, user_id=user_id, state=input_file.state
   )
-  for query in input_file.queries:
+
+  async def execute_query(query: str) -> None:
     click.echo(f'[user]: {query}')
     content = types.Content(role='user', parts=[types.Part(text=query)])
     async with Aclosing(
@@ -161,6 +163,24 @@ async def run_input_file(
         if event.content and event.content.parts:
           if text := ''.join(part.text or '' for part in event.content.parts):
             click.echo(f'[{event.author}]: {text}')
+
+  seconds = None
+  if timeout and input_file.queries:
+    try:
+      seconds = _parse_timeout(timeout)
+    except ValueError as e:
+      raise click.ClickException(str(e)) from e
+
+  for query in input_file.queries:
+    if seconds is not None:
+      try:
+        await asyncio.wait_for(execute_query(query), timeout=seconds)
+      except asyncio.TimeoutError:
+        raise click.ClickException(
+            f'Command timed out after {timeout}'
+        ) from None
+    else:
+      await execute_query(query)
   return session
 
 
@@ -686,6 +706,7 @@ async def run_cli(
           memory_service=memory_service,
           credential_service=credential_service,
           input_path=input_file,
+          timeout=timeout,
       )
     elif saved_session_file:
       # Load the saved session from file
