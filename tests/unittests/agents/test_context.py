@@ -361,13 +361,17 @@ class TestContextGetAuthResponse:
         auth_handler, "AuthHandler", autospec=True
     ) as mock_auth_handler:
       mock_handler_instance = mock_auth_handler.return_value
-      mock_handler_instance.get_auth_response.return_value = "auth-response"
+      mock_handler_instance._get_auth_response_sync.return_value = (
+          "auth-response"
+      )
 
       result = context.get_auth_response(mock_auth_config)
 
       mock_auth_handler.assert_called_once_with(mock_auth_config)
-      mock_handler_instance.get_auth_response.assert_called_once_with(
-          context.state
+      session = mock_invocation_context.session
+      mock_handler_instance._get_auth_response_sync.assert_called_once_with(
+          context.state,
+          lock_scope=(session.app_name, session.user_id, session.id),
       )
       assert result == "auth-response"
 

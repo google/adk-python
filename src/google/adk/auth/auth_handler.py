@@ -85,6 +85,49 @@ def _get_credential_lock(
     return lock
 
 
+class _CredentialThreadLock:
+  """A weak-referenceable thread lock for the sync exchange path."""
+
+  def __init__(self) -> None:
+    self.lock = threading.Lock()
+
+  def __enter__(self) -> None:
+    self.lock.acquire()
+
+  def __exit__(self, *exc_info: object) -> None:
+    self.lock.release()
+
+
+# Sync tools run in worker threads, so they cannot wait on the event-loop-bound
+# ``asyncio.Lock`` above. They get a thread lock per credential instead, keyed
+# the same way, so two sessions do not wait on each other's token request.
+_sync_credential_locks: weakref.WeakValueDictionary[
+    tuple[str, tuple[str, ...]], _CredentialThreadLock
+] = weakref.WeakValueDictionary()
+_sync_credential_locks_guard = threading.Lock()
+
+
+def _get_sync_credential_lock(
+    credential_key: str,
+    lock_scope: tuple[str, ...] = (),
+) -> _CredentialThreadLock:
+  """Returns the thread lock that guards one stored credential's exchange.
+
+  Args:
+    credential_key: The key of the credential being exchanged.
+    lock_scope: Identifies the owner of the credential, like the argument of
+      `_get_credential_lock`. Two credentials of different owners are
+      exchanged independently.
+  """
+  lock_key = (credential_key, lock_scope)
+  with _sync_credential_locks_guard:
+    lock = _sync_credential_locks.get(lock_key)
+    if lock is None:
+      lock = _CredentialThreadLock()
+      _sync_credential_locks[lock_key] = lock
+    return lock
+
+
 def _normalize_oauth_scopes(
     scopes: dict[str, str] | list[str] | None,
 ) -> list[str]:
@@ -291,11 +334,23 @@ class AuthHandler:
     The token request blocks the calling thread. Callers that can await should
     let `CredentialManager` do the exchange instead.
     """
+    return self._get_auth_response_sync(state)
+
+  def _get_auth_response_sync(
+      self, state: State, *, lock_scope: tuple[str, ...] = ()
+  ) -> AuthCredential | None:
+    """Same as `get_auth_response`, serializing exchanges per credential.
+
+    Args:
+      state: The session state holding the stored auth response.
+      lock_scope: Identifies the session that owns the credential, so that
+        exchanges in different sessions do not wait on each other.
+    """
     stored = self._read_stored_credential(state)
     if stored is None:
       return None
 
-    key, stored_credential = stored
+    _, stored_credential = stored
     credential = _with_configured_client(
         credential=stored_credential,
         raw_credential=self.auth_config.raw_auth_credential,
@@ -303,11 +358,28 @@ class AuthHandler:
     if not self._is_exchangeable(credential, allow_public=True):
       return credential
 
-    exchange_result = OAuth2CredentialExchanger()._exchange_sync(
-        credential, self.auth_config.auth_scheme
-    )
-    state[key] = _credential_without_client_secret(exchange_result.credential)
-    return exchange_result.credential
+    with _get_sync_credential_lock(
+        self.auth_config.credential_key or "", lock_scope
+    ):
+      # Re-read under the lock: another caller may have redeemed the code
+      # while this one was waiting for the lock.
+      stored = self._read_stored_credential(state)
+      if stored is None:
+        return None
+
+      key, credential = stored
+      credential = _with_configured_client(
+          credential=credential,
+          raw_credential=self.auth_config.raw_auth_credential,
+      )
+      if not self._is_exchangeable(credential, allow_public=True):
+        return credential
+
+      exchange_result = OAuth2CredentialExchanger()._exchange_sync(
+          credential, self.auth_config.auth_scheme
+      )
+      state[key] = _credential_without_client_secret(exchange_result.credential)
+      return exchange_result.credential
 
   async def _get_auth_response_async(
       self,

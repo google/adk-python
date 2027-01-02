@@ -682,7 +682,11 @@ class Context(ReadonlyContext):
     """
     from ..auth.auth_handler import AuthHandler
 
-    return AuthHandler(auth_config).get_auth_response(self.state)
+    session = self.session
+    return AuthHandler(auth_config)._get_auth_response_sync(
+        self.state,
+        lock_scope=(session.app_name, session.user_id, session.id),
+    )
 
   async def _get_auth_response_async(
       self, auth_config: AuthConfig

@@ -1115,6 +1115,181 @@ class TestGetAuthResponse:
         == "public-code-verifier"
     )
 
+  @patch("google.adk.auth.oauth2_credential_util.OAuth2Session")
+  def test_concurrent_callers_of_one_scope_redeem_the_code_once(
+      self,
+      mock_oauth2_session,
+      auth_config,
+      oauth2_credentials_with_auth_code,
+  ):
+    """Two threads sharing a credential must not both redeem the auth code."""
+    stored = oauth2_credentials_with_auth_code.model_copy(deep=True)
+    state = MockState()
+    credential_key = "temp:" + auth_config.credential_key
+    state[credential_key] = stored
+
+    mock_client = Mock()
+    mock_oauth2_session.return_value = mock_client
+    token_calls = []
+    exchanging = threading.Event()
+    release = threading.Event()
+
+    def fetch_token(*args, **kwargs):
+      call_index = len(token_calls)
+      token_calls.append(kwargs)
+      if call_index:
+        raise ValueError("invalid_grant: code already used")
+      exchanging.set()
+      assert release.wait(timeout=10)
+      return OAuth2Token({"access_token": "concurrent_access_token"})
+
+    mock_client.fetch_token.side_effect = fetch_token
+
+    handler = AuthHandler(auth_config)
+    scope = ("app", "user", "session")
+    results, errors = [], []
+
+    def call():
+      try:
+        results.append(handler._get_auth_response_sync(state, lock_scope=scope))
+      except BaseException as e:  # pylint: disable=broad-exception-caught
+        errors.append(e)
+
+    first = threading.Thread(target=call)
+    first.start()
+    second = None
+    try:
+      assert exchanging.wait(timeout=10)
+      second = threading.Thread(target=call)
+      second.start()
+      # Let the second caller reach the lock while the first still holds it.
+      time.sleep(0.05)
+      release.set()
+      first.join(timeout=10)
+      second.join(timeout=10)
+    finally:
+      release.set()
+
+    assert not errors
+    assert len(token_calls) == 1
+    assert sorted(r.oauth2.access_token for r in results) == [
+        "concurrent_access_token",
+        "concurrent_access_token",
+    ]
+    assert (
+        state[credential_key].oauth2.access_token == "concurrent_access_token"
+    )
+
+  @patch("google.adk.auth.oauth2_credential_util.OAuth2Session")
+  def test_concurrent_callers_seeing_different_state_keys_redeem_once(
+      self,
+      mock_oauth2_session,
+      auth_config,
+      oauth2_credentials_with_auth_code,
+  ):
+    """A code moved to the fallback state key is still redeemed once."""
+    state = MockState()
+    temp_key = "temp:" + auth_config.credential_key
+    fallback_key = auth_config.credential_key
+    state[temp_key] = oauth2_credentials_with_auth_code.model_copy(deep=True)
+
+    mock_client = Mock()
+    mock_oauth2_session.return_value = mock_client
+    token_calls = []
+    exchanging = threading.Event()
+    release = threading.Event()
+
+    def fetch_token(*args, **kwargs):
+      call_index = len(token_calls)
+      token_calls.append(kwargs)
+      if call_index:
+        raise ValueError("invalid_grant: code already used")
+      exchanging.set()
+      assert release.wait(timeout=10)
+      return OAuth2Token({"access_token": "first_access_token"})
+
+    mock_client.fetch_token.side_effect = fetch_token
+
+    handler = AuthHandler(auth_config)
+    scope = ("app", "user", "session")
+    results, errors = [], []
+
+    def call():
+      try:
+        results.append(handler._get_auth_response_sync(state, lock_scope=scope))
+      except BaseException as e:  # pylint: disable=broad-exception-caught
+        errors.append(e)
+
+    first = threading.Thread(target=call)
+    first.start()
+    second = None
+    try:
+      assert exchanging.wait(timeout=10)
+      state[fallback_key] = state.pop(temp_key)
+      second = threading.Thread(target=call)
+      second.start()
+      time.sleep(0.05)
+      release.set()
+      first.join(timeout=10)
+      second.join(timeout=10)
+    finally:
+      release.set()
+
+    assert not errors
+    assert len(token_calls) == 1
+    assert results[0].oauth2.access_token == "first_access_token"
+    assert results[1].oauth2.access_token == "first_access_token"
+
+  @patch("google.adk.auth.oauth2_credential_util.OAuth2Session")
+  def test_concurrent_callers_of_different_scopes_exchange_concurrently(
+      self,
+      mock_oauth2_session,
+      auth_config,
+      oauth2_credentials_with_auth_code,
+  ):
+    """Credentials of different sessions must be exchanged independently.
+
+    Each caller holds its own session in ``lock_scope``; a lock shared across
+    sessions would serialize the two token requests and break the barrier.
+    """
+    mock_client = Mock()
+    mock_oauth2_session.return_value = mock_client
+    barrier = threading.Barrier(2, timeout=10)
+
+    def fetch_token(*args, **kwargs):
+      barrier.wait()
+      return OAuth2Token({"access_token": "access_token"})
+
+    mock_client.fetch_token.side_effect = fetch_token
+
+    handler = AuthHandler(auth_config)
+    results, errors = [], []
+
+    def call(state, scope):
+      try:
+        results.append(handler._get_auth_response_sync(state, lock_scope=scope))
+      except BaseException as e:  # pylint: disable=broad-exception-caught
+        errors.append(e)
+
+    for scope in (
+        ("app", "user", "session-1"),
+        ("app", "user", "session-2"),
+    ):
+      state = MockState()
+      state["temp:" + auth_config.credential_key] = (
+          oauth2_credentials_with_auth_code.model_copy(deep=True)
+      )
+      threading.Thread(target=call, args=(state, scope)).start()
+    # Give both threads time to pass or fail the barrier.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and len(results) + len(errors) < 2:
+      time.sleep(0.05)
+    assert not errors
+    assert sorted(r.oauth2.access_token for r in results) == [
+        "access_token",
+        "access_token",
+    ]
+
   @pytest.mark.asyncio
   @patch("google.adk.auth.oauth2_credential_util.OAuth2Session")
   async def test_async_exchange_does_not_use_the_sync_helper(
