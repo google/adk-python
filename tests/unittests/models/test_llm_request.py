@@ -21,6 +21,8 @@ from unittest import mock
 
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.sequential_agent import SequentialAgent
+from google.adk.models._transient_user_content import append_tool_content
+from google.adk.models._transient_user_content import is_tool_appended_content
 from google.adk.models.llm_request import _is_transient_user_content
 from google.adk.models.llm_request import _last_non_transient_content
 from google.adk.models.llm_request import LlmRequest
@@ -962,17 +964,57 @@ def test_insert_transient_user_content_keeps_static_prefix_non_transient():
   assert not _is_transient_user_content(request, request.contents[2])
 
 
+def test_append_tool_content_preserves_order_and_identity():
+  function_response = types.Content(
+      role='user',
+      parts=[
+          types.Part(
+              function_response=types.FunctionResponse(
+                  name='load_artifacts', response={'artifact_names': ['a.pdf']}
+              )
+          )
+      ],
+  )
+  first = _user_text('Artifact a.pdf is:')
+  second = _user_text('Resource res1 is:')
+  request = LlmRequest(contents=[function_response])
+
+  append_tool_content(request, first)
+  append_tool_content(request, second)
+
+  assert request.contents == [function_response, first, second]
+  assert is_tool_appended_content(request, first)
+  assert is_tool_appended_content(request, second)
+  assert not _is_transient_user_content(request, first)
+  assert not _is_transient_user_content(request, second)
+  assert _last_non_transient_content(request) is second
+
+  copied = request.model_copy(deep=True)
+  assert is_tool_appended_content(copied, copied.contents[1])
+  assert is_tool_appended_content(copied, copied.contents[2])
+  assert not _is_transient_user_content(copied, copied.contents[1])
+  assert not _is_transient_user_content(copied, copied.contents[2])
+  assert _last_non_transient_content(copied) is copied.contents[2]
+
+
 def test_transient_helpers_handle_mock_and_duck_typed_requests():
   content = _user_text('hello')
+  appended = _user_text('attached')
   spec_mock = mock.Mock(spec=LlmRequest)
   spec_mock.contents = [content]
   spec_set_mock = mock.Mock(spec_set=['contents'])
   spec_set_mock.contents = [content]
   non_list_attr = SimpleNamespace(
-      contents=[content], _transient_user_contents=object()
+      contents=[content],
+      _transient_user_contents=object(),
+      _tool_appended_contents=object(),
   )
   namespace = SimpleNamespace(contents=[content])
 
   for request in (spec_mock, spec_set_mock, non_list_attr, namespace):
     assert not _is_transient_user_content(request, content)
+    assert not is_tool_appended_content(request, content)
     assert _last_non_transient_content(request) is content
+    append_tool_content(request, appended)
+    assert request.contents == [content, appended]
+    assert not is_tool_appended_content(request, appended)

@@ -127,7 +127,7 @@ is discarded and matching continues with the next pattern.
 `before_model_callback` receives the same object.
 
 *   `model` is the resolved model's own name, which the flow copies from
-    `canonical_model`. Built-in implementations read it in preference to
+    `canonical_model_async`. Built-in implementations read it in preference to
     `self.model`.
 *   `contents` is the conversation as a `list[types.Content]`.
 *   `config` is a `types.GenerateContentConfig` carrying the system

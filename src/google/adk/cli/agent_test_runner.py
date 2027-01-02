@@ -498,7 +498,9 @@ def _remap_ids_in_args(value: Any, id_map: Mapping[str | None, str]) -> None:
     "agent_dir, test_file",
     get_test_files(),
 )
-def test_agent_replay(agent_dir, test_file, monkeypatch):
+def test_agent_replay(
+    agent_dir: Path, test_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
   # Add agent_dir.parent to sys.path so relative imports work
   import sys
 

@@ -29,6 +29,7 @@ from opentelemetry.sdk.trace import Event
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter
 from opentelemetry.sdk.trace.export import SpanExportResult
+from opentelemetry.trace import Link
 from opentelemetry.trace import SpanContext
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace import Status
@@ -73,6 +74,7 @@ _MIGRATIONS: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE spans ADD COLUMN status_description TEXT",
         "ALTER TABLE spans ADD COLUMN events_json TEXT",
     ),
+    ("ALTER TABLE spans ADD COLUMN links_json TEXT NOT NULL DEFAULT '[]'",),
 )
 
 _INSERT_SPAN = """
@@ -89,8 +91,9 @@ INSERT OR REPLACE INTO spans (
   kind,
   status_code,
   status_description,
-  events_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  events_json,
+  links_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 """
 
 _DEFAULT_TIMEOUT_SECONDS = 30.0
@@ -125,8 +128,9 @@ class SqliteSpanExporter(SpanExporter):
   This is intended for local development (e.g. `adk web`) to allow reloading
   traces for older sessions after process restart.
 
-  Span kinds survive export and reload. Existing databases are upgraded in
-  place; spans saved before kind persistence retain the INTERNAL default.
+  Span kinds and links survive export and reload. Existing databases are
+  upgraded in place; spans saved before kind persistence retain the INTERNAL
+  default, and spans saved before link persistence have no links.
   """
 
   def __init__(self, *, db_path: str):
@@ -234,6 +238,70 @@ class SqliteSpanExporter(SpanExporter):
       return Status(code, status_description)
     return Status(code)
 
+  def _serialize_links(self, links: Sequence[Link]) -> str:
+    try:
+      return json.dumps(
+          [
+              {
+                  "trace_id": format(link.context.trace_id, "032x"),
+                  "span_id": format(link.context.span_id, "016x"),
+                  "is_remote": link.context.is_remote,
+                  "trace_flags": int(link.context.trace_flags),
+                  "trace_state": link.context.trace_state.to_header(),
+                  "attributes": (
+                      dict(link.attributes)
+                      if link.attributes is not None
+                      else None
+                  ),
+              }
+              for link in links
+          ],
+          ensure_ascii=False,
+          default=lambda o: "<not serializable>",
+      )
+    except (TypeError, ValueError) as e:
+      logger.debug("Failed to serialize span links: %r", e)
+      return "[]"
+
+  def _deserialize_links(self, links_json: object) -> list[Link]:
+    if not isinstance(links_json, (str, bytes, bytearray)):
+      return []
+    try:
+      decoded: object = json.loads(links_json)
+    except (json.JSONDecodeError, TypeError) as e:
+      logger.debug("Failed to deserialize span links: %r", e)
+      return []
+    if not isinstance(decoded, list):
+      return []
+    links: list[Link] = []
+    for item in decoded:
+      if not isinstance(item, dict):
+        continue
+      try:
+        context = SpanContext(
+            trace_id=int(item["trace_id"], 16),
+            span_id=int(item["span_id"], 16),
+            is_remote=item["is_remote"],
+            trace_flags=TraceFlags(item["trace_flags"]),
+            trace_state=TraceState.from_header([item["trace_state"]]),
+        )
+        attributes = item["attributes"]
+        links.append(
+            Link(
+                context,
+                attributes=attributes if isinstance(attributes, dict) else None,
+            )
+        )
+      except (
+          AttributeError,
+          KeyError,
+          OverflowError,
+          TypeError,
+          ValueError,
+      ) as e:
+        logger.debug("Failed to deserialize span link: %r", e)
+    return links
+
   def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
     try:
       with self._lock:
@@ -272,6 +340,7 @@ class SqliteSpanExporter(SpanExporter):
               span.status.status_code.name,
               span.status.description,
               self._serialize_events(span.events),
+              self._serialize_links(span.links),
           ))
         conn.executemany(_INSERT_SPAN, rows)
         conn.commit()
@@ -332,6 +401,7 @@ class SqliteSpanExporter(SpanExporter):
         ),
         events=self._deserialize_events(row["events_json"]),
         attributes=attributes,
+        links=self._deserialize_links(row["links_json"]),
         start_time=row["start_time_unix_nano"],
         end_time=row["end_time_unix_nano"],
     )

@@ -26,6 +26,7 @@ import functools
 import inspect
 import logging
 import sys
+from types import MethodType
 from types import UnionType
 import typing
 from typing import Any
@@ -124,6 +125,70 @@ def unwrap_callable(
     else:
       break
   return func
+
+
+_MISSING = object()
+
+
+def has_explicit_signature(obj: object) -> bool:
+  """Returns whether obj defines a non-None __signature__."""
+  if inspect.getattr_static(obj, "__signature__", _MISSING) is _MISSING:
+    return False
+  try:
+    return getattr(obj, "__signature__") is not None
+  except AttributeError:
+    return False
+  except (ValueError, TypeError):
+    # A __signature__ descriptor raising ValueError/TypeError also blocks
+    # inspect.signature from unwrapping past this object.
+    return True
+
+
+def unwrap_signature_chain(func: object) -> tuple[object, frozenset[str]]:
+  """Walks the signature chain, returning the target and partial keywords."""
+  keywords: set[str] = set()
+  seen: dict[int, object] = {}
+  max_depth = sys.getrecursionlimit()
+  curr: object = func
+  while curr is not None and id(curr) not in seen and len(seen) < max_depth:
+    seen[id(curr)] = curr
+    if isinstance(curr, type) or has_explicit_signature(curr):
+      break
+    if isinstance(curr, functools.partial):
+      if (
+          inspect.getattr_static(curr, "keywords", _MISSING) is _MISSING
+          or inspect.getattr_static(curr, "func", _MISSING) is _MISSING
+      ):
+        break
+      bound_keywords = curr.keywords
+      if not isinstance(bound_keywords, dict):
+        break
+      keywords.update(k for k in bound_keywords if isinstance(k, str))
+      curr = curr.func
+      continue
+    if isinstance(curr, MethodType):
+      if inspect.getattr_static(curr, "__func__", _MISSING) is _MISSING:
+        break
+      curr = curr.__func__
+      continue
+    # inspect.signature stops unwrapping at any __signature__, even None.
+    if (
+        inspect.getattr_static(curr, "__wrapped__", _MISSING) is not _MISSING
+        and inspect.getattr_static(curr, "__signature__", _MISSING) is _MISSING
+    ):
+      wrapped = getattr(curr, "__wrapped__", None)
+      if wrapped is not None and wrapped is not curr:
+        curr = wrapped
+        continue
+    if not is_routine(curr) and (
+        inspect.getattr_static(type(curr), "__call__", _MISSING) is not _MISSING
+    ):
+      call_method = getattr(curr, "__call__", None)
+      if call_method is not None and call_method is not curr:
+        curr = call_method
+        continue
+    break
+  return curr, frozenset(keywords)
 
 
 def get_callable_globals(func: Any) -> dict[str, Any]:

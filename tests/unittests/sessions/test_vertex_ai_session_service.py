@@ -16,6 +16,7 @@ import copy
 import datetime
 import decimal
 import json
+import logging
 import re
 import types
 from typing import Any
@@ -2196,3 +2197,44 @@ def test_get_api_client_merges_tracking_headers_with_http_options_override():
     assert http_options.base_url == 'https://example.com'
     assert 'x-goog-api-client' in http_options.headers
     assert 'google-adk/' in http_options.headers['x-goog-api-client']
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('mock_get_api_client')
+async def test_repeated_app_name_with_agent_engine_id_does_not_warn(caplog):
+  """Tests that repeating one app_name with agent_engine_id logs no warning."""
+  session_service = mock_vertex_ai_session_service(agent_engine_id='123')
+  logger_name = 'google_adk.google.adk.sessions.vertex_ai_session_service'
+  with caplog.at_level(logging.WARNING, logger=logger_name):
+    await session_service.create_session(app_name='app_a', user_id='user')
+    await session_service.list_sessions(app_name='app_a', user_id='user')
+  assert not [r for r in caplog.records if r.name == logger_name]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('mock_get_api_client')
+async def test_multiple_app_names_with_agent_engine_id_warns_once(caplog):
+  """Tests that distinct app_names with agent_engine_id warn exactly once."""
+  session_service = mock_vertex_ai_session_service(agent_engine_id='123')
+  logger_name = 'google_adk.google.adk.sessions.vertex_ai_session_service'
+  with caplog.at_level(logging.WARNING, logger=logger_name):
+    await session_service.create_session(app_name='app_a', user_id='user')
+    await session_service.list_sessions(app_name='app_b', user_id='user')
+    await session_service.list_sessions(app_name='app_c', user_id='user')
+  messages = [r.getMessage() for r in caplog.records if r.name == logger_name]
+  assert len(messages) == 1
+  assert '123' in messages[0]
+  assert 'app_a' in messages[0]
+  assert 'app_b' in messages[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('mock_get_api_client')
+async def test_multiple_app_names_without_agent_engine_id_does_not_warn(caplog):
+  """Tests that distinct app_names without agent_engine_id log no warning."""
+  session_service = mock_vertex_ai_session_service()
+  logger_name = 'google_adk.google.adk.sessions.vertex_ai_session_service'
+  with caplog.at_level(logging.WARNING, logger=logger_name):
+    await session_service.list_sessions(app_name='123', user_id='user')
+    await session_service.list_sessions(app_name='456', user_id='user')
+  assert not [r for r in caplog.records if r.name == logger_name]

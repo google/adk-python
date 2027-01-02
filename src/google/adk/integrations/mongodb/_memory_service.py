@@ -94,6 +94,8 @@ _DEFAULT_NUM_CANDIDATES = 100
 _MAX_NUM_CANDIDATES = 10_000
 # Texts per embed_content request; the embedding APIs cap inputs per request.
 _EMBED_BATCH_SIZE = 100
+# Concurrent single-text requests, for models that take one input per request.
+_EMBED_CONCURRENCY = 10
 # Server error code for creating a search index whose name is already taken.
 _INDEX_ALREADY_EXISTS_CODE = 68
 
@@ -311,6 +313,7 @@ class MongoDbMemoryService(BaseMemoryService):
     self._genai_client = genai_client
     self._embedding_model_name = embedding_model_name
     self._embedding_output_dimensionality = embedding_output_dimensionality
+    self._single_content_embeddings = False
     self._auto_embedding_model_name = auto_embedding_model_name
     self._vector_index_name = vector_index_name
     self._memory_ttl_days = memory_ttl_days
@@ -526,13 +529,19 @@ class MongoDbMemoryService(BaseMemoryService):
     if self._embedding_output_dimensionality:
       config.output_dimensionality = self._embedding_output_dimensionality
     client = self._genai_client or Client()
-    vectors: list[list[float]] = []
-    for start in range(0, len(texts), _EMBED_BATCH_SIZE):
-      batch = texts[start : start + _EMBED_BATCH_SIZE]
+    # One Content per text. A plain list of strings is read by some models
+    # (gemini-embedding-2) as the parts of a single input, which yields one
+    # combined vector for the whole batch.
+    contents = [
+        genai_types.Content(parts=[genai_types.Part(text=text)])
+        for text in texts
+    ]
+
+    async def embed(batch: list[genai_types.Content]) -> list[list[float]]:
       try:
         response = await client.aio.models.embed_content(
             model=self._embedding_model_name,
-            contents=list(batch),
+            contents=batch,
             config=config,
         )
       except Exception as ex:
@@ -543,9 +552,45 @@ class MongoDbMemoryService(BaseMemoryService):
             f" {len(response.embeddings or [])} embeddings for"
             f" {len(batch)} texts."
         )
-      vectors.extend(
-          [float(v) for v in e.values or []] for e in response.embeddings
-      )
+      return [[float(v) for v in e.values or []] for e in response.embeddings]
+
+    async def embed_individually(
+        batch: list[genai_types.Content],
+    ) -> list[list[float]]:
+      result: list[list[float]] = []
+      for start in range(0, len(batch), _EMBED_CONCURRENCY):
+        chunk = batch[start : start + _EMBED_CONCURRENCY]
+        # TaskGroup, not gather: a failed request cancels its siblings
+        # instead of leaving them running.
+        try:
+          async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(embed([c])) for c in chunk]
+        except ExceptionGroup as group_error:
+          first = group_error.exceptions[0]
+          raise first from first.__cause__
+        result.extend(vector for task in tasks for vector in task.result())
+      return result
+
+    if self._single_content_embeddings:
+      return await embed_individually(contents)
+
+    is_vertex = getattr(client, "vertexai", None) is True
+    vectors: list[list[float]] = []
+    for start in range(0, len(contents), _EMBED_BATCH_SIZE):
+      batch = contents[start : start + _EMBED_BATCH_SIZE]
+      try:
+        vectors.extend(await embed(batch))
+      except RuntimeError as err:
+        if (
+            is_vertex
+            and start == 0
+            and len(batch) > 1
+            and isinstance(err.__cause__, ValueError)
+        ):
+          result = await embed_individually(contents)
+          self._single_content_embeddings = True
+          return result
+        raise
     return vectors
 
   @override

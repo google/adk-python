@@ -119,7 +119,9 @@ def _build_mcp_toolset_with_credentials(
   ):
     registry = AgentRegistry(project_id="test-project", location="global")
     toolset = registry.get_mcp_toolset("test-mcp")
-  mock_default.assert_called_once_with()
+  mock_default.assert_called_once_with(
+      scopes=["https://www.googleapis.com/auth/cloud-platform"]
+  )
   return toolset
 
 
@@ -292,6 +294,24 @@ class TestAgentRegistry:
     ):
       registry = AgentRegistry(project_id="test-project", location="global")
       return registry
+
+  def test_connect_requests_cloud_platform_scope(self):
+    """Test that _connect passes cloud-platform scope to google.auth.default."""
+    mock_creds = MagicMock()
+    with (
+        patch(
+            "google.auth.default", return_value=(mock_creds, "project-id")
+        ) as mock_default,
+        patch(
+            "google.auth.transport.requests.AuthorizedSession",
+            autospec=True,
+        ),
+    ):
+      AgentRegistry(project_id="test-project", location="global")
+
+    mock_default.assert_called_once_with(
+        scopes=["https://www.googleapis.com/auth/cloud-platform"]
+    )
 
   @pytest.mark.asyncio
   @patch(
@@ -980,6 +1000,50 @@ class TestAgentRegistry:
 
     agent = registry.get_remote_a2a_agent("test-agent")
     _assert_preferred_transport(agent._agent_card, _compat.TP_JSONRPC)
+
+  @pytest.mark.parametrize("from_card", [False, True])
+  @pytest.mark.parametrize(
+      "name, expected",
+      [
+          ("user", "agent_user"),
+          ("用户 user", "agent_user"),
+          ("User", "User"),
+          ("user 2", "user_2"),
+      ],
+  )
+  def test_get_remote_a2a_agent_avoids_reserved_name(
+      self, registry, name, expected, from_card
+  ):
+    if from_card:
+      agent_info = {
+          "card": {
+              "type": "A2A_AGENT_CARD",
+              "content": {
+                  "name": name,
+                  "description": "CardDesc",
+                  "version": "1.0",
+                  "url": "https://my-agent.com",
+                  "skills": [],
+                  "capabilities": {},
+                  "defaultInputModes": ["text"],
+                  "defaultOutputModes": ["text"],
+              },
+          },
+      }
+    else:
+      agent_info = {
+          "displayName": name,
+          "protocols": [{
+              "type": _ProtocolType.A2A_AGENT,
+              "interfaces": [{"url": "https://my-agent.com"}],
+          }],
+      }
+    mock_response = MagicMock()
+    mock_response.json.return_value = agent_info
+    registry._session.get.return_value = mock_response
+
+    agent = registry.get_remote_a2a_agent("test-agent")
+    assert agent.name == expected
 
   def test_get_auth_headers(self, registry):
     registry._credentials.token = "fake-token"

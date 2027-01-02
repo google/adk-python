@@ -211,6 +211,13 @@ class LlmResponse(BaseModel):
   """
   ### END_GENERATED_CODE: LlmResponse
 
+  url_context_metadata: types.UrlContextMetadata | None = None
+  """The URLs the url_context tool retrieved, and the status of each retrieval.
+
+  A failed, unsafe or paywalled retrieval is reported here, so a caller can
+  tell whether the model actually read a page it was asked about.
+  """
+
   def get_function_calls(self) -> list[types.FunctionCall]:
     """Returns the function calls in the response."""
     func_calls = []
@@ -251,6 +258,7 @@ class LlmResponse(BaseModel):
         return LlmResponse(
             content=candidate.content,
             grounding_metadata=candidate.grounding_metadata,
+            url_context_metadata=candidate.url_context_metadata,
             usage_metadata=usage_metadata,
             finish_reason=candidate.finish_reason,
             citation_metadata=candidate.citation_metadata,
@@ -263,6 +271,7 @@ class LlmResponse(BaseModel):
             error_code=candidate.finish_reason,
             error_message=candidate.finish_message,
             citation_metadata=candidate.citation_metadata,
+            url_context_metadata=candidate.url_context_metadata,
             usage_metadata=usage_metadata,
             finish_reason=candidate.finish_reason,
             avg_logprobs=candidate.avg_logprobs,

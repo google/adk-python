@@ -29,6 +29,8 @@ from google.adk.models._capabilities import LlmCapabilities
 from google.adk.models._fallback_model import _SNAPSHOT_PRIVATE
 from google.adk.models._fallback_model import _status_code
 from google.adk.models._fallback_model import _UNSNAPSHOTTED_PRIVATE
+from google.adk.models._transient_user_content import append_tool_content
+from google.adk.models._transient_user_content import is_tool_appended_content
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.base_llm_connection import BaseLlmConnection
 from google.adk.models.google_llm import Gemini
@@ -340,13 +342,14 @@ async def test_string_entries_are_resolved_once(
 def test_default_status_codes_is_reachable_from_the_class():
   # The guide tells users to widen the defaults, so they need a public handle
   # on them without reaching into the private module.
-  widened = FallbackModel.DEFAULT_STATUS_CODES | {529}
+  widened = FallbackModel.DEFAULT_STATUS_CODES | {408}
   fallback = FallbackModel(
       models=['gemini-3.5-flash'], retriable_status_codes=widened
   )
 
-  assert 529 in fallback.retriable_status_codes
+  assert 408 in fallback.retriable_status_codes
   assert 429 in fallback.retriable_status_codes
+  assert 529 in fallback.retriable_status_codes
 
 
 def test_status_code_returns_none_without_one():
@@ -878,7 +881,7 @@ def test_default_status_codes_membership():
   # processed, and litellm reports client-side timeouts as 408. Pinning the
   # set so that reasoning cannot be undone by an unrelated edit.
   assert FallbackModel.DEFAULT_STATUS_CODES == frozenset(
-      {429, 500, 502, 503, 504}
+      {429, 500, 502, 503, 504, 529}
   )
 
 
@@ -1000,6 +1003,39 @@ async def test_rollback_preserves_transient_user_content_identity():
 
   assert len(responses) == 1
   assert transient_matches == [[True, False], [True, False]]
+
+
+@pytest.mark.asyncio
+async def test_rollback_preserves_tool_appended_content_identity():
+  appended_matches: list[list[bool]] = []
+
+  class _CheckingLlm(_MutatingLlm):
+
+    async def generate_content_async(self, llm_request, stream=False):
+      appended_matches.append([
+          is_tool_appended_content(llm_request, c) for c in llm_request.contents
+      ])
+      async for resp in super().generate_content_async(llm_request, stream):
+        yield resp
+
+  fallback = FallbackModel(
+      models=[
+          _CheckingLlm(model='primary', error=_rate_limited()),
+          _CheckingLlm(model='backup'),
+      ]
+  )
+  request = LlmRequest(
+      contents=[types.Content(role='user', parts=[types.Part(text='hello')])]
+  )
+  append_tool_content(
+      request,
+      types.Content(role='user', parts=[types.Part(text='hello')]),
+  )
+
+  responses = await _collect(fallback, request)
+
+  assert len(responses) == 1
+  assert appended_matches == [[False, True], [False, True]]
 
 
 def test_supports_dynamic_instruction_routing_requires_all_delegates():

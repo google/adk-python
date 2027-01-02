@@ -95,8 +95,8 @@ instance of that class, which the caller runs on a transport of their choice.
 
 | Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `agent` | `BaseAgent` | *required* | The agent to serve. Its model loop and all of its tools are exposed together as one MCP tool. |
-| `name` | `str \| None` | `None` | The MCP server and tool name. Defaults to the agent's name (or `"adk_agent"`). Set it when you want the tool to appear under a name other than the agent's. |
+| `agent` | `BaseAgent \| App` | *required* | The agent or `App` to serve. Its model loop and all of its tools are exposed together as one MCP tool. With the default runner, an `App` keeps its plugins and app-level configuration. |
+| `name` | `str \| None` | `None` | The MCP server and tool name. Defaults to the agent's or app's name (or `"adk_agent"`). Set it when you want the tool to appear under a name other than the agent's. |
 | `instructions` | `str \| None` | `None` | Optional server instructions an MCP host may surface to its model to describe how to use the tool. |
 | `runner` | `Runner \| None` | `None` | A pre-built `Runner`. If omitted, one is created with in-memory services. Supply your own to use persistent or custom session, artifact, memory, or credential services — this is the recommended path for a long-lived networked server. |
 

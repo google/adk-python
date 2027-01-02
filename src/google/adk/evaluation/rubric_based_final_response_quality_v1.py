@@ -327,9 +327,15 @@ class RubricBasedFinalResponseQualityV1Evaluator(RubricBasedEvaluator):
       elif app_details.agent_details:
         agent_name = next(iter(app_details.agent_details))
 
-      if agent_name:
+      if agent_name and agent_name in app_details.agent_details:
         developer_instructions = app_details.get_developer_instructions(
             agent_name=agent_name
+        )
+      elif agent_name:
+        logger.debug(
+            "No agent details for agent %r, e.g. a callback short-circuited"
+            " the model call; rating without developer instructions.",
+            agent_name,
         )
       tool_declarations = get_tool_declarations_as_json_str(app_details)
 

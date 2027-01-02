@@ -46,6 +46,7 @@ from sqlalchemy import create_engine
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.dialects import mysql
+from sqlalchemy.dialects.mysql import mariadb
 from sqlalchemy.orm import sessionmaker
 
 _EXECUTED_PAYLOAD_TAGS: list[str] = []
@@ -287,6 +288,40 @@ def test_load_dialect_impl_mysql(pickle_type):
   assert impl == mock_longblob_type
 
 
+def test_load_dialect_impl_compiles_to_longblob_on_mariadb(
+    pickle_type: DynamicPickleType,
+) -> None:
+  """MariaDB compiles DynamicPickleType to LONGBLOB."""
+  dialect = mariadb.MariaDBDialect()
+
+  impl = pickle_type.load_dialect_impl(dialect)
+
+  assert isinstance(impl, mysql.LONGBLOB)
+  assert str(impl.compile(dialect=dialect)) == "LONGBLOB"
+
+
+def test_mariadb_dialect_processors_roundtrip_event_actions(
+    pickle_type: DynamicPickleType,
+) -> None:
+  """MariaDB processors round-trip EventActions and block disallowed globals."""
+  dialect = mariadb.MariaDBDialect()
+  dialect_impl = pickle_type.dialect_impl(dialect)
+  actions = EventActions(state_delta={"key": "value"})
+
+  bind_processor = dialect_impl.bind_processor(dialect)
+  result_processor = dialect_impl.result_processor(dialect, None)
+
+  assert bind_processor is not None
+  assert result_processor is not None
+  bound = bind_processor(actions)
+  assert isinstance(bound, bytes)
+  assert pickle.loads(bound) == actions
+  assert result_processor(bound) == actions
+  with pytest.raises(pickle.UnpicklingError):
+    result_processor(pickle.dumps(_Payload()))
+  assert not _detonations
+
+
 def test_load_dialect_impl_spanner(pickle_type):
   """Test that Spanner dialect uses SpannerPickleType."""
   # Mock the spanner dialect
@@ -316,11 +351,12 @@ def test_load_dialect_impl_default(pickle_type):
     "dialect_name",
     [
         pytest.param("mysql", id="mysql"),
+        pytest.param("mariadb", id="mariadb"),
         pytest.param("spanner+spanner", id="spanner"),
     ],
 )
 def test_process_bind_param_pickle_dialects(pickle_type, dialect_name):
-  """Test that MySQL and Spanner dialects pickle the value."""
+  """Test that MySQL, MariaDB, and Spanner dialects pickle the value."""
   mock_dialect = mock.Mock()
   mock_dialect.name = dialect_name
 
@@ -358,11 +394,12 @@ def test_process_bind_param_none(pickle_type):
     "dialect_name",
     [
         pytest.param("mysql", id="mysql"),
+        pytest.param("mariadb", id="mariadb"),
         pytest.param("spanner+spanner", id="spanner"),
     ],
 )
 def test_process_result_value_pickle_dialects(pickle_type, dialect_name):
-  """Test that MySQL and Spanner dialects unpickle the value."""
+  """Test that MySQL, MariaDB, and Spanner dialects unpickle the value."""
   mock_dialect = mock.Mock()
   mock_dialect.name = dialect_name
 
@@ -400,11 +437,12 @@ def test_process_result_value_none(pickle_type):
     "dialect_name",
     [
         pytest.param("mysql", id="mysql"),
+        pytest.param("mariadb", id="mariadb"),
         pytest.param("spanner+spanner", id="spanner"),
     ],
 )
 def test_roundtrip_pickle_dialects(pickle_type, dialect_name):
-  """Test full roundtrip for MySQL and Spanner: bind -> result."""
+  """Test full roundtrip for MySQL, MariaDB, and Spanner: bind -> result."""
   mock_dialect = mock.Mock()
   mock_dialect.name = dialect_name
 
@@ -428,13 +466,14 @@ def test_roundtrip_pickle_dialects(pickle_type, dialect_name):
     "dialect_name",
     [
         pytest.param("mysql", id="mysql"),
+        pytest.param("mariadb", id="mariadb"),
         pytest.param("spanner+spanner", id="spanner"),
     ],
 )
 def test_process_result_value_rejects_disallowed_global(
     pickle_type, dialect_name, crafted_blob
 ):
-  """MySQL and Spanner blobs may only name globals on the allowlist."""
+  """MySQL, MariaDB, and Spanner blobs may only load allowlisted globals."""
   mock_dialect = mock.Mock()
   mock_dialect.name = dialect_name
 
@@ -497,6 +536,7 @@ def test_reading_event_still_loads_stored_actions():
     "dialect_name",
     [
         pytest.param("mysql", id="mysql"),
+        pytest.param("mariadb", id="mariadb"),
         pytest.param("spanner+spanner", id="spanner"),
     ],
 )
@@ -528,6 +568,7 @@ def test_default_dialect_impl_blocks_disallowed_global(pickle_type):
     "dialect_name",
     [
         pytest.param("mysql", id="mysql"),
+        pytest.param("mariadb", id="mariadb"),
         pytest.param("spanner+spanner", id="spanner"),
     ],
 )
@@ -563,6 +604,7 @@ def test_default_dialect_impl_roundtrips_event_actions(pickle_type):
     "dialect_name",
     [
         pytest.param("mysql", id="mysql"),
+        pytest.param("mariadb", id="mariadb"),
         pytest.param("spanner+spanner", id="spanner"),
     ],
 )
@@ -688,3 +730,47 @@ def test_defaultdict_factory_must_itself_be_allowlisted():
   """A `defaultdict` carries a callable, which the allowlist must cover too."""
   with pytest.raises(pickle.UnpicklingError):
     _restricted_pickle.loads(pickle.dumps(collections.defaultdict(os.system)))
+
+
+@pytest.mark.parametrize(
+    "global_opcodes",
+    [
+        pytest.param(b"\x8c\x07pathlib\x8c\rPurePosixPath\x93", id="class"),
+        pytest.param(
+            b"\x8c\x16fastapi.openapi.models\x8c\x0eSecurityScheme\x93",
+            id="union_alias",
+        ),
+    ],
+)
+def test_build_opcode_cannot_mutate_allowlisted_class_attributes(
+    global_opcodes,
+):
+  """A crafted BUILD opcode targeting an allowlisted global must be refused."""
+  # Protocol 4 payload: push the global onto the stack, then push
+  # (None, {"is_absolute": int}) and apply BUILD ('b') directly to it.
+  payload = (
+      b"\x80\x04"
+      + global_opcodes
+      + b"N}\x8c\x0bis_absolute\x8c\x08builtins\x8c\x03int\x93s\x86b."
+  )
+  original_is_absolute = pathlib.PurePosixPath.is_absolute
+
+  with pytest.raises(pickle.UnpicklingError, match="Refusing to apply BUILD"):
+    _restricted_pickle.loads(payload)
+
+  assert pathlib.PurePosixPath.is_absolute is original_is_absolute
+  assert not pathlib.PurePosixPath("relative/path.txt").is_absolute()
+
+
+def test_build_opcode_cannot_mutate_allowlisted_enum_member():
+  """BUILD on an enum member would mutate the process-wide singleton."""
+  member = AuthCredentialTypes.API_KEY
+  # Drops the trailing STOP and appends {"_value_": "EVIL"}, BUILD, STOP.
+  payload = (
+      pickle.dumps(member, protocol=4)[:-1] + b"}\x8c\x07_value_\x8c\x04EVILsb."
+  )
+
+  with pytest.raises(pickle.UnpicklingError, match="Refusing to apply BUILD"):
+    _restricted_pickle.loads(payload)
+
+  assert member.value == "apiKey"
