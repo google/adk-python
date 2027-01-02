@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import copy
 import logging
 from typing import Callable
 
@@ -170,7 +171,9 @@ class ContextFilterPlugin(BasePlugin):
           contents = contents[split_index:]
 
       if self._custom_filter:
-        contents = self._custom_filter(contents)
+        # Copy so in-place filter edits cannot mutate the request or shared
+        # session history, including when the filter later raises.
+        contents = self._custom_filter(copy.deepcopy(contents))
 
       llm_request.contents = contents
     except Exception:
