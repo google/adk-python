@@ -3202,3 +3202,82 @@ async def test_a_run_nobody_is_collecting_for_still_works():
 
   assert _about(busy.tool_seconds(), _SLICE)
   assert busy.model_seconds() == 0.0
+
+
+@pytest.mark.asyncio
+async def test_record_tool_execution_marks_cancelled_span_as_error(
+    telemetry: _Telemetry,
+):
+  """Cancelling a tool call marks the execute_tool span as ERROR with CancelledError."""
+  tool = mock.MagicMock()
+  tool.name = "slow_tool"
+  tool.description = "A slow tool"
+  tool.custom_metadata = None
+  agent = _agent()
+  ctx = await _invocation_context(agent)
+
+  started = asyncio.Event()
+
+  async def run_cancelled_tool() -> None:
+    async with _instrumentation.record_tool_execution(
+        tool=tool,
+        agent=agent,
+        function_args={},
+        invocation_context=ctx,
+    ):
+      started.set()
+      await asyncio.sleep(10)
+
+  with mock.patch.object(
+      _metrics, "record_tool_execution_duration"
+  ) as mock_record:
+    task = asyncio.create_task(run_cancelled_tool())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await task
+
+  spans = [
+      s for s in telemetry._span_exporter.get_finished_spans()
+      if s.name == "execute_tool slow_tool"
+  ]
+  assert len(spans) == 1
+  span = spans[0]
+  assert span.status.status_code == trace.StatusCode.ERROR
+  assert span.attributes["error.type"] == "CancelledError"
+
+  mock_record.assert_called_once()
+  assert isinstance(
+      mock_record.call_args.kwargs["error"], asyncio.CancelledError
+  )
+
+
+@pytest.mark.asyncio
+async def test_record_tool_execution_does_not_mark_generator_exit_as_error(
+    telemetry: _Telemetry,
+):
+  """GeneratorExit is not caught as a tool error."""
+  tool = mock.MagicMock()
+  tool.name = "gen_tool"
+  tool.description = "A generator tool"
+  tool.custom_metadata = None
+  agent = _agent()
+  ctx = await _invocation_context(agent)
+
+  with pytest.raises(GeneratorExit):
+    async with _instrumentation.record_tool_execution(
+        tool=tool,
+        agent=agent,
+        function_args={},
+        invocation_context=ctx,
+    ):
+      raise GeneratorExit()
+
+  spans = [
+      s for s in telemetry._span_exporter.get_finished_spans()
+      if s.name == "execute_tool gen_tool"
+  ]
+  assert len(spans) == 1
+  span = spans[0]
+  assert span.status.status_code != trace.StatusCode.ERROR
+  assert "error.type" not in (span.attributes or {})

@@ -312,7 +312,7 @@ def trace_tool_call(
     tool: BaseTool,
     args: dict[str, object],
     function_response_event: Event | None,
-    error: Exception | None = None,
+    error: BaseException | None = None,
     span: Span | None = None,
     error_type: str | None = None,
     invocation_context: InvocationContext | None = None,
