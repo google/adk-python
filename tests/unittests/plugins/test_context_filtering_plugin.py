@@ -192,6 +192,110 @@ async def test_filter_function_raises_exception():
   assert llm_request.contents == original_contents
 
 
+@pytest.mark.asyncio
+async def test_filter_in_place_text_edit_then_raise_leaves_text_unchanged():
+  """A raising filter that edits part text in place leaves the request text."""
+
+  def mutate_then_raise(contents):
+    contents[0].parts[0].text = "mutated"
+    raise ValueError("Filter error")
+
+  plugin = ContextFilterPlugin(custom_filter=mutate_then_raise)
+  contents = [
+      _create_content("user", "user_prompt_1"),
+      _create_content("model", "model_response_1"),
+  ]
+  llm_request = LlmRequest(contents=contents)
+
+  await plugin.before_model_callback(
+      callback_context=mock.create_autospec(CallbackContext, instance=True),
+      llm_request=llm_request,
+  )
+
+  assert llm_request.contents[0].parts[0].text == "user_prompt_1"
+  assert llm_request.contents[1].parts[0].text == "model_response_1"
+
+
+@pytest.mark.asyncio
+async def test_filter_in_place_function_response_edit_then_raise_leaves_dict():
+  """A raising filter that edits a nested tool response leaves that dict."""
+
+  def mutate_then_raise(contents):
+    contents[0].parts[0].function_response.response["result"] = "mutated"
+    raise ValueError("Filter error")
+
+  plugin = ContextFilterPlugin(custom_filter=mutate_then_raise)
+  response_content = _create_function_response_content(
+      "knowledge_base", "call_1"
+  )
+  llm_request = LlmRequest(contents=[response_content])
+  nested_response = llm_request.contents[0].parts[0].function_response.response
+
+  await plugin.before_model_callback(
+      callback_context=mock.create_autospec(CallbackContext, instance=True),
+      llm_request=llm_request,
+  )
+
+  assert nested_response == {"result": "ok"}
+  assert llm_request.contents[0].parts[0].function_response.response == {
+      "result": "ok"
+  }
+
+
+@pytest.mark.asyncio
+async def test_filter_in_place_edit_on_success_does_not_mutate_originals():
+  """A successful in-place filter updates the request and not shared originals."""
+
+  def mutate_and_return(contents):
+    contents[0].parts[0].text = "mutated_prompt"
+    contents[1].parts[0].function_response.response["result"] = "mutated"
+    return contents
+
+  plugin = ContextFilterPlugin(custom_filter=mutate_and_return)
+  user_content = _create_content("user", "user_prompt_1")
+  response_content = _create_function_response_content(
+      "knowledge_base", "call_1"
+  )
+  shared_response = response_content.parts[0].function_response.response
+  llm_request = LlmRequest(contents=[user_content, response_content])
+
+  await plugin.before_model_callback(
+      callback_context=mock.create_autospec(CallbackContext, instance=True),
+      llm_request=llm_request,
+  )
+
+  assert llm_request.contents[0].parts[0].text == "mutated_prompt"
+  assert llm_request.contents[1].parts[0].function_response.response == {
+      "result": "mutated"
+  }
+  assert user_content.parts[0].text == "user_prompt_1"
+  assert shared_response == {"result": "ok"}
+
+
+@pytest.mark.asyncio
+async def test_filter_clearing_contents_then_raise_leaves_request_unchanged():
+  """A raising filter that clears the contents list leaves the request intact."""
+
+  def clear_then_raise(contents):
+    contents.clear()
+    raise ValueError("Filter error")
+
+  plugin = ContextFilterPlugin(custom_filter=clear_then_raise)
+  contents = [
+      _create_content("user", "user_prompt_1"),
+      _create_content("model", "model_response_1"),
+  ]
+  llm_request = LlmRequest(contents=contents)
+  original_texts = [c.parts[0].text for c in llm_request.contents]
+
+  await plugin.before_model_callback(
+      callback_context=mock.create_autospec(CallbackContext, instance=True),
+      llm_request=llm_request,
+  )
+
+  assert [c.parts[0].text for c in llm_request.contents] == original_texts
+
+
 def _create_function_call_content(name: str, call_id: str) -> types.Content:
   """Creates a model content with a function call."""
   return types.Content(
